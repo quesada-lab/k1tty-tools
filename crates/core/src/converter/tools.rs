@@ -453,6 +453,26 @@ pub(super) fn basename(path: &str) -> String {
         .to_owned()
 }
 
+pub(super) fn api_tool_name(name: &str) -> String {
+    let safe: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if safe.trim_matches(['_', '-']).is_empty() {
+        "tool".to_owned()
+    } else {
+        safe
+    }
+}
+
 pub(super) fn shell_quote(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_owned();

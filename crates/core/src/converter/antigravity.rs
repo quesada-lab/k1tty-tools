@@ -236,7 +236,7 @@ fn map_ag_tool(
             "search",
         ),
         tools::CanonicalTool::Generic { name, args } => (
-            name.clone(),
+            tools::api_tool_name(name),
             if args.is_object() {
                 args.clone()
             } else {

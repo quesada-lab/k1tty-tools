@@ -308,7 +308,7 @@ pub(super) fn import(
                     json!({"truncated":false}),
                 ),
                 tools::CanonicalTool::Generic { name, args } => (
-                    name.to_ascii_lowercase(),
+                    tools::api_tool_name(&name).to_ascii_lowercase(),
                     if args.is_object() { args } else { json!({}) },
                     json!({"status":"completed","truncated":false}),
                 ),

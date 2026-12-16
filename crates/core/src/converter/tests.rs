@@ -717,9 +717,24 @@ fn native_tool_calls_format_properly_for_every_client() {
                 .as_str()
                 .is_some_and(|s| s.contains("cmake --build build"))
     }));
-    assert!(cx_rows
-        .iter()
-        .any(|r| r["type"] == "response_item" && r["payload"]["type"] == "reasoning"));
+    assert!(
+        !cx_rows.iter().any(|r| {
+            r["type"] == "response_item"
+                && r["payload"]["type"] == "reasoning"
+                && r["payload"]["encrypted_content"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+        }),
+        "Codex sends reasoning items to the API with store=false and rejects ones without encrypted_content"
+    );
+    assert!(cx_rows.iter().any(|r| {
+        r["type"] == "event_msg"
+            && r["payload"]["k1tty_thinking"] == true
+            && r["payload"]["item"]["type"] == "Reasoning"
+            && r["payload"]["item"]["summary_text"][0]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+    }));
     let cx_db = readonly(&cx_root.join("thread_history_1.sqlite")).unwrap();
     let mut item_types: Vec<(String, String)> = cx_db
         .prepare("SELECT item_type, item_json FROM thread_items WHERE thread_id=? ORDER BY rollout_ordinal")
@@ -874,4 +889,92 @@ fn native_tool_calls_format_properly_for_every_client() {
     );
     assert_eq!(tool_parts[6]["name"], "websearch");
     assert_eq!(tool_parts[7]["name"], "custom_lookup");
+}
+
+#[test]
+fn generic_tool_names_match_provider_api_patterns_in_every_client() {
+    let d = tempfile::tempdir().unwrap();
+    let workspace = d.path().join("proj");
+    fs::create_dir_all(&workspace).unwrap();
+    let mut doc = native_tool_sample(&workspace);
+    let entries = doc["entries"].as_array_mut().unwrap();
+    for e in entries.iter_mut() {
+        if e["tool"] == "custom_lookup" {
+            e["tool"] = json!("поиск.документов v2/beta");
+        }
+    }
+    let valid = regex::Regex::new(r"^[A-Za-z0-9_-]{1,64}$").unwrap();
+    assert_eq!(
+        tools::api_tool_name("поиск.документов v2/beta"),
+        "_________________v2_beta"
+    );
+    assert_eq!(tools::api_tool_name("сводка"), "tool");
+    assert_eq!(tools::api_tool_name(&"x".repeat(90)).len(), 64);
+    assert_eq!(
+        tools::api_tool_name("mcp__srv__look-up"),
+        "mcp__srv__look-up"
+    );
+
+    let cx_root = d.path().join("codex");
+    codex::import(&doc, &cx_root, None, true, false).unwrap();
+    let cx_rollout = recent_files(&cx_root.join("sessions"), 6, "jsonl").remove(0);
+    for row in crate::storage::read_jsonl(&cx_rollout).unwrap() {
+        if row["type"] == "response_item"
+            && matches!(
+                row["payload"]["type"].as_str(),
+                Some("function_call" | "custom_tool_call")
+            )
+        {
+            let name = row["payload"]["name"].as_str().unwrap();
+            assert!(valid.is_match(name), "Codex tool name: {name}");
+        }
+    }
+
+    let cl_root = d.path().join("claude");
+    claude::import(&doc, &cl_root, None, true, false, None).unwrap();
+    let cl_file = recent_files(&cl_root.join("projects"), 2, "jsonl").remove(0);
+    for row in crate::storage::read_jsonl(&cl_file).unwrap() {
+        for b in row["message"]["content"].as_array().into_iter().flatten() {
+            if b["type"] == "tool_use" {
+                let name = b["name"].as_str().unwrap();
+                assert!(valid.is_match(name), "Claude tool name: {name}");
+            }
+        }
+    }
+
+    let oc_db = d.path().join("opencode.db");
+    let oc_res = opencode::import(&doc, &oc_db, None, true).unwrap();
+    let oc = readonly(&oc_db).unwrap();
+    let rows: Vec<String> = oc
+        .prepare("SELECT data FROM session_message WHERE session_id=?")
+        .unwrap()
+        .query_map([oc_res["cid"].as_str().unwrap()], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for raw in rows {
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        for p in v["content"].as_array().into_iter().flatten() {
+            if p["type"] == "tool" {
+                let name = p["name"].as_str().unwrap();
+                assert!(valid.is_match(name), "OpenCode tool name: {name}");
+            }
+        }
+    }
+
+    let ag_root = d.path().join("antigravity");
+    let ag_res = antigravity::import(&doc, &ag_root, false, None, true).unwrap();
+    let ag_cid = ag_res["cid"].as_str().unwrap();
+    let ag_db = readonly(&ag_root.join("conversations").join(format!("{ag_cid}.db"))).unwrap();
+    let names: Vec<String> = ag_db
+        .prepare("SELECT step_payload FROM steps WHERE step_type=15 ORDER BY idx")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .filter_map(|row| crate::pbwire::string_at(&row.ok()?, &[20, 7, 2]))
+        .collect();
+    assert!(!names.is_empty());
+    for name in names {
+        assert!(valid.is_match(&name), "Antigravity tool name: {name}");
+    }
 }

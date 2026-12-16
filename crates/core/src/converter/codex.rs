@@ -445,13 +445,8 @@ pub(super) fn import(
                     continue;
                 }
                 let rid = format!("rs_{}", uuid_hex());
-                rollout.emit(
-                    &ts,
-                    "response_item",
-                    json!({"type":"reasoning","id":rid,"summary":[{"type":"summary_text","text":text}]}),
-                )?;
                 let (ord,_,_)=rollout.emit(&ts,"event_msg",json!({"type":"item_completed","thread_id":tid,"turn_id":turn,
-                    "item":{"type":"Reasoning","id":rid,"summary_text":[text],"raw_content":[]},"started_at_ms":ms,"completed_at_ms":ms}))?;
+                    "item":{"type":"Reasoning","id":rid,"summary_text":[text],"raw_content":[]},"started_at_ms":ms,"completed_at_ms":ms,"k1tty_thinking":true}))?;
                 proj_items.push(ProjItem {
                     turn: turn.clone(),
                     id: rid.clone(),
@@ -730,10 +725,11 @@ pub(super) fn import(
                             ("tools".to_owned(), name.clone())
                         };
                         let fn_args = serde_json::to_string(&args_obj)?;
+                        let api_name = tools::api_tool_name(&name);
                         rollout.emit(
                             &call_ts,
                             "response_item",
-                            json!({"type":"function_call","status":"completed","id":fc_id,"name":name,"arguments":fn_args,"call_id":call_id}),
+                            json!({"type":"function_call","status":"completed","id":fc_id,"name":api_name,"arguments":fn_args,"call_id":call_id}),
                         )?;
                         let ev_result = if inv.is_error {
                             Value::Null

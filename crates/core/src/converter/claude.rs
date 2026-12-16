@@ -614,22 +614,7 @@ pub(super) fn import(
                         ("WebSearch".into(), inp, tr.clone(), tr)
                     }
                     tools::CanonicalTool::Generic { name, args } => {
-                        let safe: String = name
-                            .chars()
-                            .map(|ch| {
-                                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                                    ch
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .take(64)
-                            .collect();
-                        let safe_name = if safe.is_empty() {
-                            "tool".to_owned()
-                        } else {
-                            safe
-                        };
+                        let safe_name = tools::api_tool_name(&name);
                         let inp = if args.as_object().is_some_and(|m| !m.is_empty()) {
                             args
                         } else {

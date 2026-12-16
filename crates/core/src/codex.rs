@@ -1379,6 +1379,11 @@ impl CodexProvider {
                 let Ok(obj) = serde_json::from_slice::<Value>(&raw) else {
                     continue;
                 };
+                if j::s(&obj, "type") == "event_msg" && local_reasoning(&obj["payload"]) {
+                    thinking_count += 1;
+                    thinking_bytes += raw.len();
+                    continue;
+                }
                 if j::s(&obj, "type") != "response_item" {
                     continue;
                 }
@@ -1473,6 +1478,13 @@ impl CodexProvider {
                     continue;
                 }
                 let mut modified = false;
+                if remove_thinking
+                    && j::s(&obj, "type") == "event_msg"
+                    && local_reasoning(&obj["payload"])
+                {
+                    thinking_removed += 1;
+                    continue;
+                }
                 if j::s(&obj, "type") == "response_item" {
                     let pt = j::s(&obj["payload"], "type").to_owned();
                     if remove_thinking && pt == "reasoning" {
@@ -1773,6 +1785,22 @@ fn output_text(v: &Value) -> String {
     j::text(v)
 }
 
+fn local_reasoning(pl: &Value) -> bool {
+    j::s(pl, "type") == "item_completed"
+        && pl["k1tty_thinking"] == true
+        && j::s(&pl["item"], "type") == "Reasoning"
+}
+fn local_reasoning_text(pl: &Value) -> String {
+    pl["item"]["summary_text"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn auto_injected(text: &str) -> bool {
     let t = text.trim_start();
     ["<environment_context", "<app-context", "<user_instructions"]
@@ -1807,6 +1835,9 @@ pub fn history_item(v: &Value, fi: usize, position: &str) -> Option<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or("interrupted");
                 json!({"kind":"system","subtype":"aborted","label":"Ход прерван","text":if reason=="interrupted"{"Генерация прервана пользователем"}else{reason},"turn_id":pl["turn_id"]})
+            }
+            "item_completed" if local_reasoning(pl) => {
+                json!({"kind":"tool","label":"reasoning","text":local_reasoning_text(pl)})
             }
             _ => return None,
         }
@@ -2414,6 +2445,11 @@ fn cut_candidate(path: &Path, dst: &mut File, ranges: &[CutRange], renumber: boo
     Ok(())
 }
 fn edit_info(v: &Value) -> Result<Value> {
+    if j::s(v, "type") == "event_msg" && local_reasoning(&v["payload"]) {
+        return Ok(
+            json!({"old":local_reasoning_text(&v["payload"]),"kind":"reasoning","label":"Размышления","role":null,"pt":"reasoning","mirror_events":false}),
+        );
+    }
     if j::s(v, "type") != "response_item" {
         bail!("Ключ не указывает на редактируемую запись истории")
     };
@@ -2477,6 +2513,9 @@ fn patch_item(pl: &mut Value, text: &str) -> Result<()> {
             let mut out = vec![json!({"type":kind,"text":text})];
             out.extend(a.into_iter().filter(|v| v.get("text").is_none()));
             pl["summary"] = json!(out);
+        }
+        "item_completed" if local_reasoning(pl) => {
+            pl["item"]["summary_text"] = json!([text]);
         }
         "custom_tool_call" | "function_call" => {
             let field = if pl.get("input").is_some() {
@@ -2784,6 +2823,78 @@ mod tests {
             backup_root: d.path().join("backups"),
         });
         (d, p, path, lines)
+    }
+    #[test]
+    fn local_reasoning_is_visible_editable_and_slimmable_without_api_items() {
+        let (_d, p, path, _) = fixture();
+        let mut rows: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        rows.remove(3);
+        rows.insert(
+            3,
+            json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"thread-one","turn_id":"turn-one","item":{"type":"Reasoning","id":"rs_local","summary_text":["local analysis"],"raw_content":[]},"k1tty_thinking":true}}),
+        );
+        for (i, row) in rows.iter_mut().enumerate() {
+            row["ordinal"] = json!(i);
+        }
+        let raw = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&path, raw).unwrap();
+        let view = p
+            .call(
+                "entries",
+                &json!({"cid":"thread-one","include_tools":true,"limit":80}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let items = view["turns"][0]["items"].as_array().unwrap();
+        let thinking = items
+            .iter()
+            .find(|it| it["text"] == "local analysis")
+            .expect("local reasoning entry is shown");
+        let key = thinking["key"].as_str().unwrap().to_owned();
+        let pre = p
+            .call(
+                "edit_preview",
+                &json!({"cid":"thread-one","key":key}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(pre["text"], "local analysis");
+        p.call(
+            "apply_edit",
+            &json!({"cid":"thread-one","key":key,"revision":pre["revision"],"text":"edited analysis"}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let edited = j::read_lines(&path).unwrap()[3].obj().unwrap();
+        assert_eq!(
+            edited["payload"]["item"]["summary_text"],
+            json!(["edited analysis"])
+        );
+        assert_eq!(edited["payload"]["k1tty_thinking"], true);
+        let preview = p
+            .call(
+                "preview_slim",
+                &json!({"cid":"thread-one","remove_thinking":true,"trim_heavy_tools":false}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(preview["thinking_count"], 1);
+        p.call(
+            "apply_slim",
+            &json!({"cid":"thread-one","remove_thinking":true,"trim_heavy_tools":false}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("k1tty_thinking"));
+        assert!(!after.contains("\"reasoning\""));
     }
     #[test]
     fn streaming_edit_mirrors_projection_and_restores_exactly() {
