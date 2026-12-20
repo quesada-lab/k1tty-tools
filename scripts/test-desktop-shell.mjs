@@ -11,6 +11,9 @@ const document = {
     if (!listeners.has(type)) listeners.set(type, []);
     listeners.get(type).push(callback);
   },
+  removeEventListener(type, callback) {
+    listeners.set(type, (listeners.get(type) || []).filter((item) => item !== callback));
+  },
   querySelector: () => modalOpen ? {} : null,
   getElementById: () => null,
 };
@@ -61,8 +64,14 @@ assert.equal(fire('keydown', { key: 'Backspace', target: input }).defaultPrevent
 assert.equal(fire('keydown', { key: 'Backspace' }).defaultPrevented, true);
 assert.equal(fire('contextmenu').defaultPrevented, true);
 assert.equal(fire('contextmenu').propagationStopped, false, 'Conversation menu still receives right click');
+fire('keyup', { key: 'Control' });
 assert.equal(fire('wheel').defaultPrevented, false);
+assert.equal((listeners.get('wheel') || []).length, 0, 'Plain scrolling must not pay for a blocking wheel listener');
+fire('keydown', { key: 'Control', ctrlKey: true });
 assert.equal(fire('wheel', { ctrlKey: true }).defaultPrevented, true);
+fire('keyup', { key: 'Control' });
+assert.equal((listeners.get('wheel') || []).length, 0, 'Wheel guard released with Ctrl');
+assert.equal(fire('wheel').defaultPrevented, false);
 assert.equal(fire('drop', { dataTransfer: { files: [{}] } }).defaultPrevented, true);
 assert.equal(fire('drop', { dataTransfer: { files: [{}] } }).propagationStopped, false, 'Import drop zone still receives files');
 assert.equal(fire('keydown', { code: 'KeyF', ctrlKey: true }).defaultPrevented, true);

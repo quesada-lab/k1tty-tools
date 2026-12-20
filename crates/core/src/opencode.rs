@@ -37,6 +37,203 @@ const BACKUP_TABLES: [(&str, &str); 9] = [
     ("schedule", "session_id"),
 ];
 
+const BACKUP_TABLES_V1: [(&str, &str); 4] = [
+    ("session", "id"),
+    ("message", "session_id"),
+    ("part", "session_id"),
+    ("todo", "session_id"),
+];
+
+fn is_v1_tables(tables: &[String]) -> bool {
+    ["session", "message", "part"]
+        .iter()
+        .all(|t| tables.iter().any(|x| x == t))
+}
+
+fn is_v1_db(c: &Connection) -> Result<bool> {
+    Ok(is_v1_tables(&table_names(c)?))
+}
+
+fn v1_message_from_parts(
+    id: String,
+    seq: i64,
+    created: i64,
+    msg_data: Value,
+    parts: Vec<(String, Value)>,
+) -> Option<Message> {
+    if !msg_data.is_object() {
+        return None;
+    }
+    let role = s(&msg_data["role"]);
+    if role == "user" {
+        let mut texts = Vec::new();
+        let mut is_compact = false;
+        let mut all_synthetic = true;
+        let mut has_text = false;
+        for (_, p) in &parts {
+            match s(&p["type"]) {
+                "compaction" => is_compact = true,
+                "text" => {
+                    has_text = true;
+                    if !p["synthetic"].as_bool().unwrap_or(false) {
+                        all_synthetic = false;
+                    }
+                    let t = text(&p["text"]);
+                    if !t.is_empty() {
+                        texts.push(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = texts.join("\n");
+        if is_compact {
+            return Some(Message {
+                id,
+                kind: "compaction".into(),
+                seq,
+                created,
+                data: json!({"summary": body}),
+            });
+        }
+        if has_text && all_synthetic {
+            return Some(Message {
+                id,
+                kind: "system".into(),
+                seq,
+                created,
+                data: json!({"text": body, "description": "Системное сообщение"}),
+            });
+        }
+        return Some(Message {
+            id,
+            kind: "user".into(),
+            seq,
+            created,
+            data: json!({"text": body, "metadata": {"displayText": body}}),
+        });
+    }
+    let mut content = Vec::new();
+    for (_, mut p) in parts {
+        if !p.is_object() {
+            continue;
+        }
+        let ptype = s(&p["type"]).to_owned();
+        if ptype == "tool" {
+            if p.get("name").is_none() {
+                let tname = text(&p["tool"]);
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("name".into(), json!(tname));
+                }
+            }
+            content.push(p);
+        } else if matches!(ptype.as_str(), "text" | "reasoning" | "thinking") {
+            content.push(p);
+        }
+    }
+    let mut err_val = Value::Null;
+    if truthy(&msg_data["error"]) {
+        let e = &msg_data["error"];
+        if let Some(msg) = e["data"]["message"].as_str().filter(|m| !m.is_empty()) {
+            err_val = json!({"message": msg});
+        } else {
+            err_val = e.clone();
+        }
+    }
+    Some(Message {
+        id,
+        kind: "assistant".into(),
+        seq,
+        created,
+        data: json!({"content": content, "error": err_val}),
+    })
+}
+
+fn load_v1_messages(c: &Connection, sid: &str) -> Result<Vec<Message>> {
+    let mut pq = c.prepare(
+        "SELECT id,message_id,data FROM part WHERE session_id=? ORDER BY time_created,id",
+    )?;
+    let mut by_msg: HashMap<String, Vec<(String, Value)>> = HashMap::new();
+    let mut prows = pq.query([sid])?;
+    while let Some(r) = prows.next()? {
+        let pid: String = r.get(0)?;
+        let mid: String = r.get(1)?;
+        let raw: String = r.get(2)?;
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if v.is_object() {
+                by_msg.entry(mid).or_default().push((pid, v));
+            }
+        }
+    }
+    let mut mq = c.prepare(
+        "SELECT id,time_created,data FROM message WHERE session_id=? ORDER BY time_created,id",
+    )?;
+    let mut mrows = mq.query([sid])?;
+    let mut out = Vec::new();
+    let mut seq = 1i64;
+    while let Some(r) = mrows.next()? {
+        let mid: String = r.get(0)?;
+        let created: i64 = r.get(1)?;
+        let raw: String = r.get(2)?;
+        let Ok(mdata) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let parts = by_msg.remove(&mid).unwrap_or_default();
+        if let Some(m) = v1_message_from_parts(mid, seq, created, mdata, parts) {
+            out.push(m);
+            seq += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn load_v1_single(c: &Connection, sid: &str, mid: &str) -> Result<Message> {
+    let (created, raw): (i64, String) = c
+        .query_row(
+            "SELECT time_created,data FROM message WHERE id=? AND session_id=?",
+            params![mid, sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .with_context(|| format!("Сообщение {mid} не найдено в сессии {sid}"))?;
+    let mdata: Value = serde_json::from_str(&raw)?;
+    let mut pq = c.prepare(
+        "SELECT id,data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created,id",
+    )?;
+    let parts = pq
+        .query_map(params![mid, sid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .filter_map(|r| r.ok())
+        .filter_map(|(pid, raw)| {
+            serde_json::from_str::<Value>(&raw)
+                .ok()
+                .filter(Value::is_object)
+                .map(|v| (pid, v))
+        })
+        .collect();
+    v1_message_from_parts(mid.to_owned(), 0, created, mdata, parts)
+        .with_context(|| format!("Некорректное сообщение OpenCode {mid}: ожидается JSON-объект"))
+}
+
+fn v1_displayable_parts(c: &Connection, sid: &str, mid: &str) -> Result<Vec<(String, Value)>> {
+    let mut pq = c.prepare(
+        "SELECT id,data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created,id",
+    )?;
+    let mut out = Vec::new();
+    let mut rows = pq.query(params![mid, sid])?;
+    while let Some(r) = rows.next()? {
+        let pid: String = r.get(0)?;
+        let raw: String = r.get(1)?;
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if v.is_object() && matches!(s(&v["type"]), "text" | "reasoning" | "thinking" | "tool")
+            {
+                out.push((pid, v));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -149,6 +346,9 @@ impl OpenCodeProvider {
             return Ok(vec![]);
         }
         let c = self.ro()?;
+        if is_v1_db(&c)? {
+            return self.sessions_v1(&c);
+        }
         let mut stat=c.prepare("SELECT session_id,COUNT(*),COALESCE(SUM(OCTET_LENGTH(data)),0) FROM session_message GROUP BY session_id")?;
         let stats = stat
             .query_map([], |r| {
@@ -202,11 +402,87 @@ impl OpenCodeProvider {
         }
         Ok(out)
     }
+    fn sessions_v1(&self, c: &Connection) -> Result<Vec<Value>> {
+        let mut mstat = c.prepare(
+            "SELECT session_id,COUNT(*),COALESCE(SUM(OCTET_LENGTH(data)),0) FROM message GROUP BY session_id",
+        )?;
+        let mut stats: BTreeMap<String, (i64, i64)> = mstat
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let mut pstat = c.prepare(
+            "SELECT session_id,COALESCE(SUM(OCTET_LENGTH(data)),0) FROM part GROUP BY session_id",
+        )?;
+        for row in pstat.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (sid, psz) = row?;
+            stats.entry(sid).or_insert((0, 0)).1 += psz;
+        }
+        let scols = columns(c, "session")?;
+        let archived_expr = if scols.iter().any(|x| x == "time_archived") {
+            "time_archived"
+        } else {
+            "NULL"
+        };
+        let mut query = c.prepare(&format!(
+            "SELECT id,parent_id,slug,directory,title,time_created,time_updated,{archived_expr} FROM session ORDER BY time_updated DESC"
+        ))?;
+        let records = query
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = vec![];
+        for (id, parent, slug, directory, title, created, updated, archived) in records {
+            let slug = slug.unwrap_or_default();
+            let directory = directory.unwrap_or_default();
+            let mut title = title.unwrap_or_default().trim().to_owned();
+            if title.is_empty() {
+                let raw: Option<String> = c
+                    .query_row(
+                        "SELECT p.data FROM part p JOIN message m ON p.message_id=m.id WHERE p.session_id=? AND json_extract(m.data,'$.role')='user' AND json_extract(p.data,'$.type')='text' ORDER BY p.time_created ASC LIMIT 1",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(v) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()) {
+                    let value = s(&v["text"]);
+                    title = chars(&value.split_whitespace().collect::<Vec<_>>().join(" "), 72);
+                }
+                if title.is_empty() {
+                    title = if !slug.is_empty() {
+                        slug.clone()
+                    } else {
+                        format!("Диалог {}", chars(&id, 10))
+                    };
+                }
+            }
+            let ts = updated.filter(|t| *t != 0).or(created).unwrap_or(0);
+            let (count, size) = stats.get(&id).cloned().unwrap_or((0, 0));
+            out.push(json!({"id":id,"parent_id":parent,"slug":slug,"directory":directory,"title":title,"msg_count":count,"size":size,"mtime_ts":ts as f64/1000.0,"mtime":if ts!=0{Local.timestamp_millis_opt(ts).single().map(|d|d.format("%d.%m.%Y %H:%M").to_string()).unwrap_or_default()}else{String::new()},"archived":archived.unwrap_or(0)!=0}));
+        }
+        Ok(out)
+    }
     fn messages(&self, sid: &str) -> Result<Vec<Message>> {
         if !self.db().is_file() {
             return Ok(vec![]);
         }
         let c = self.ro()?;
+        if is_v1_db(&c)? {
+            return load_v1_messages(&c, sid);
+        }
         let mut q=c.prepare("SELECT id,type,seq,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id")?;
         let rows = q
             .query_map([sid], |r| {
@@ -243,6 +519,59 @@ impl OpenCodeProvider {
             return Ok(Arc::new(Vec::new()));
         }
         let c = self.ro()?;
+        if is_v1_db(&c)? {
+            let sig: (i64, i64) = c.query_row(
+                "SELECT MAX(t), SUM(cnt) FROM (SELECT COALESCE(MAX(time_updated),0) AS t, COUNT(*) AS cnt FROM message WHERE session_id=?1 UNION ALL SELECT COALESCE(MAX(time_updated),0) AS t, COUNT(*) AS cnt FROM part WHERE session_id=?1)",
+                [sid],
+                |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+            )?;
+            let cache_key = (sid.to_owned(), include_tools);
+            {
+                let mut cache = self.items_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = cache.get_mut(&cache_key).filter(|e| e.sig == sig) {
+                    entry.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
+                    return Ok(Arc::clone(&entry.items));
+                }
+            }
+            let msgs = load_v1_messages(&c, sid)?;
+            let mut out = Vec::new();
+            for m in &msgs {
+                push_message_items(
+                    &m.id,
+                    &m.kind,
+                    m.seq,
+                    m.created,
+                    &m.data,
+                    false,
+                    include_tools,
+                    true,
+                    &mut out,
+                );
+            }
+            let items = Arc::new(out);
+            let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut cache = self.items_cache.lock().unwrap_or_else(|e| e.into_inner());
+            while cache.len() >= 4 {
+                if let Some(old_key) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&old_key);
+                } else {
+                    break;
+                }
+            }
+            cache.insert(
+                cache_key,
+                CachedSessionItems {
+                    sig,
+                    items: Arc::clone(&items),
+                    last_used: tick,
+                },
+            );
+            return Ok(items);
+        }
         let sig: (i64, i64) = c.query_row(
             "SELECT COALESCE(MAX(time_updated),0),COUNT(*) FROM session_message WHERE session_id=?",
             [sid],
@@ -308,6 +637,9 @@ impl OpenCodeProvider {
         Ok(items)
     }
     fn load(c: &Connection, sid: &str, mid: &str) -> Result<Message> {
+        if is_v1_db(c)? {
+            return load_v1_single(c, sid, mid);
+        }
         let(id,kind,seq,created,raw):(String,String,i64,i64,String)=c.query_row("SELECT id,type,seq,time_created,data FROM session_message WHERE id=? AND session_id=?",params![mid,sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).with_context(||format!("Сообщение {mid} не найдено в сессии {sid}"))?;
         let data: Value = serde_json::from_str(&raw)?;
         if !data.is_object() {
@@ -378,6 +710,104 @@ impl OpenCodeProvider {
     fn edit(&self, sid: &str, key: &str, body: &str) -> Result<Value> {
         let (k, mid, part) = parse_key(key)?;
         let mut c = self.rw()?;
+        if is_v1_db(&c)? {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = Utc::now().timestamp_millis();
+            match k {
+                "m" => {
+                    let mut pq = tx.prepare("SELECT id,data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created,id")?;
+                    let parts: Vec<(String, Value)> = pq
+                        .query_map(params![mid, sid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .filter_map(|r| r.ok())
+                        .filter_map(|(pid, raw)| {
+                            serde_json::from_str::<Value>(&raw).ok().map(|v| (pid, v))
+                        })
+                        .collect();
+                    drop(pq);
+                    let target = parts
+                        .into_iter()
+                        .find(|(_, v)| s(&v["type"]) == "text" && !v["synthetic"].as_bool().unwrap_or(false))
+                        .or_else(|| {
+                            tx.query_row(
+                                "SELECT id,data FROM part WHERE message_id=? AND session_id=? AND json_extract(data,'$.type')='text' ORDER BY time_created,id LIMIT 1",
+                                params![mid, sid],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .ok()
+                            .and_then(|(pid, raw)| serde_json::from_str::<Value>(&raw).ok().map(|v| (pid, v)))
+                        })
+                        .context("Текстовый фрагмент сообщения не найден")?;
+                    let (pid, mut pdata) = target;
+                    pdata["text"] = json!(body);
+                    tx.execute(
+                        "UPDATE part SET data=?,time_updated=? WHERE id=? AND session_id=?",
+                        params![serde_json::to_string(&pdata)?, now, pid, sid],
+                    )?;
+                }
+                "e" => {
+                    let raw: String = tx.query_row(
+                        "SELECT data FROM message WHERE id=? AND session_id=?",
+                        params![mid, sid],
+                        |r| r.get(0),
+                    )?;
+                    let mut mdata: Value = serde_json::from_str(&raw)?;
+                    if mdata["error"]["data"].is_object() {
+                        mdata["error"]["data"]["message"] = json!(body);
+                    } else if mdata["error"].is_object() {
+                        mdata["error"]["message"] = json!(body);
+                    } else {
+                        mdata["error"] = json!({"name":"UnknownError","data":{"message":body}});
+                    }
+                    tx.execute(
+                        "UPDATE message SET data=?,time_updated=? WHERE id=? AND session_id=?",
+                        params![serde_json::to_string(&mdata)?, now, mid, sid],
+                    )?;
+                }
+                _ => {
+                    let parts = v1_displayable_parts(&tx, sid, mid)?;
+                    let i = part.unwrap();
+                    let (pid, mut pdata) =
+                        parts.into_iter().nth(i).context("Фрагмент не найден")?;
+                    match s(&pdata["type"]) {
+                        "text" | "reasoning" | "thinking" => pdata["text"] = json!(body),
+                        "tool" => {
+                            let mode = tool_text(&pdata).1;
+                            if !pdata["state"].is_object() {
+                                pdata["state"] = json!({});
+                            }
+                            let st = &mut pdata["state"];
+                            match mode {
+                                "state_content" => {
+                                    st["content"] = json!([{"type":"text","text":body}])
+                                }
+                                "state_error_msg" => st["error"]["message"] = json!(body),
+                                "state_error_str" => st["error"] = json!(body),
+                                "state_input" => {
+                                    st["input"] = serde_json::from_str(body)
+                                        .unwrap_or_else(|_| json!({"value":body}))
+                                }
+                                _ => st["output"] = json!(body),
+                            }
+                        }
+                        other => bail!("Фрагмент типа {other} не поддерживает редактирование"),
+                    }
+                    tx.execute(
+                        "UPDATE part SET data=?,time_updated=? WHERE id=? AND session_id=?",
+                        params![serde_json::to_string(&pdata)?, now, pid, sid],
+                    )?;
+                }
+            }
+            tx.execute(
+                "UPDATE session SET time_updated=? WHERE id=?",
+                params![now, sid],
+            )?;
+            tx.commit()?;
+            wal_checkpoint(&c, false);
+            self.invalidate(Some(sid));
+            return Ok(json!({"session_id":sid,"key":key,"seq":0,"integrity_check":"ok"}));
+        }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut m = Self::load(&tx, sid, mid)?;
         let d = &mut m.data;
@@ -443,6 +873,94 @@ impl OpenCodeProvider {
     fn delete_single(&self, sid: &str, key: &str) -> Result<Value> {
         let (k, mid, part) = parse_key(key)?;
         let mut c = self.rw()?;
+        if is_v1_db(&c)? {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = Utc::now().timestamp_millis();
+            let deleted = match k {
+                "m" => {
+                    tx.execute(
+                        "DELETE FROM part WHERE message_id=? AND session_id=?",
+                        params![mid, sid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM message WHERE id=? AND session_id=?",
+                        params![mid, sid],
+                    )?;
+                    true
+                }
+                "e" => {
+                    let raw: String = tx.query_row(
+                        "SELECT data FROM message WHERE id=? AND session_id=?",
+                        params![mid, sid],
+                        |r| r.get(0),
+                    )?;
+                    let mut mdata: Value = serde_json::from_str(&raw)?;
+                    if let Some(obj) = mdata.as_object_mut() {
+                        obj.remove("error");
+                    }
+                    let rem: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM part WHERE message_id=? AND session_id=?",
+                        params![mid, sid],
+                        |r| r.get(0),
+                    )?;
+                    if rem == 0 {
+                        tx.execute(
+                            "DELETE FROM message WHERE id=? AND session_id=?",
+                            params![mid, sid],
+                        )?;
+                        true
+                    } else {
+                        tx.execute(
+                            "UPDATE message SET data=?,time_updated=? WHERE id=? AND session_id=?",
+                            params![serde_json::to_string(&mdata)?, now, mid, sid],
+                        )?;
+                        false
+                    }
+                }
+                _ => {
+                    let parts = v1_displayable_parts(&tx, sid, mid)?;
+                    let i = part.unwrap();
+                    let (pid, _) = parts
+                        .into_iter()
+                        .nth(i)
+                        .with_context(|| format!("Фрагмент #{i} не найден в сообщении {mid}"))?;
+                    tx.execute(
+                        "DELETE FROM part WHERE id=? AND session_id=?",
+                        params![pid, sid],
+                    )?;
+                    let rem = v1_displayable_parts(&tx, sid, mid)?.len();
+                    let raw: String = tx.query_row(
+                        "SELECT data FROM message WHERE id=? AND session_id=?",
+                        params![mid, sid],
+                        |r| r.get(0),
+                    )?;
+                    let has_err = serde_json::from_str::<Value>(&raw)
+                        .ok()
+                        .is_some_and(|v| truthy(&v["error"]));
+                    if rem == 0 && !has_err {
+                        tx.execute(
+                            "DELETE FROM part WHERE message_id=? AND session_id=?",
+                            params![mid, sid],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM message WHERE id=? AND session_id=?",
+                            params![mid, sid],
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            tx.execute(
+                "UPDATE session SET time_updated=? WHERE id=?",
+                params![now, sid],
+            )?;
+            tx.commit()?;
+            wal_checkpoint(&c, false);
+            self.invalidate(Some(sid));
+            return Ok(json!({"session_id":sid,"key":key,"seq":0,"deleted_row":deleted}));
+        }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut m = Self::load(&tx, sid, mid)?;
         let deleted = match k {
@@ -505,6 +1023,27 @@ impl OpenCodeProvider {
             ">="
         };
         let c = self.ro()?;
+        if is_v1_db(&c)? {
+            let msgs = load_v1_messages(&c, sid)?;
+            let cut_mids: Vec<&str> = msgs
+                .iter()
+                .filter(|m| match comparator {
+                    "<" => m.seq < seq,
+                    ">" => m.seq > seq,
+                    _ => m.seq >= seq,
+                })
+                .map(|m| m.id.as_str())
+                .collect();
+            let mut rows = cut_mids.len() as i64;
+            if mode == "tail" && k == "p" && part.unwrap_or(0) > 0 {
+                rows += 1;
+            }
+            let bytes: i64 = will.iter().map(|i| s(&i["text"]).len() as i64).sum();
+            let preview = will.iter().take(25).map(|i| json!({"key":format!("#{}",i["seq"]),"label":i["label"],"text":chars(&s(&i["text"]).replace('\n'," "),140)})).collect::<Vec<_>>();
+            return Ok(
+                json!({"report":{"provider":"opencode","mode":mode,"steps_count":will.len(),"raw_count":rows,"raw_label":"сообщений в БД","bytes":bytes,"steps_preview":preview},"revision":format!("{mode}:{key}"),"writable":true,"hint":""}),
+            );
+        }
         let(mut rows,bytes):(i64,i64)=c.query_row(&format!("SELECT COUNT(*),COALESCE(SUM(LENGTH(data)),0) FROM session_message WHERE session_id=? AND seq {comparator} ?"),params![sid,seq],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if mode == "tail" && k == "p" && part.unwrap_or(0) > 0 {
             rows += 1;
@@ -517,6 +1056,71 @@ impl OpenCodeProvider {
     fn cut(&self, sid: &str, key: &str, mode: &str) -> Result<Value> {
         let (k, mid, part) = parse_key(key)?;
         let mut c = self.rw()?;
+        if is_v1_db(&c)? {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = Utc::now().timestamp_millis();
+            let ordered: Vec<String> = {
+                let mut mq = tx.prepare(
+                    "SELECT id FROM message WHERE session_id=? ORDER BY time_created,id",
+                )?;
+                let list = mq
+                    .query_map([sid], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                list
+            };
+            let pos = ordered
+                .iter()
+                .position(|id| id == mid)
+                .with_context(|| format!("Сообщение {mid} не найдено в сессии {sid}"))?;
+            let to_delete: Vec<&str> = if mode == "head" {
+                ordered[..pos].iter().map(String::as_str).collect()
+            } else if k == "p" && part.unwrap_or(0) > 0 {
+                let parts = v1_displayable_parts(&tx, sid, mid)?;
+                for (pid, _) in parts.into_iter().skip(part.unwrap()) {
+                    tx.execute(
+                        "DELETE FROM part WHERE id=? AND session_id=?",
+                        params![pid, sid],
+                    )?;
+                }
+                ordered[pos + 1..].iter().map(String::as_str).collect()
+            } else {
+                ordered[pos..].iter().map(String::as_str).collect()
+            };
+            let mut removed = 0usize;
+            for did in to_delete {
+                tx.execute(
+                    "DELETE FROM part WHERE message_id=? AND session_id=?",
+                    params![did, sid],
+                )?;
+                removed += tx.execute(
+                    "DELETE FROM message WHERE id=? AND session_id=?",
+                    params![did, sid],
+                )?;
+            }
+            let scols = columns(&tx, "session")?;
+            if scols.iter().any(|x| x == "revert") {
+                tx.execute(
+                    "UPDATE session SET time_updated=?,revert=NULL WHERE id=?",
+                    params![now, sid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE session SET time_updated=? WHERE id=?",
+                    params![now, sid],
+                )?;
+            }
+            let left: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM message WHERE session_id=?",
+                [sid],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            wal_checkpoint(&c, false);
+            self.invalidate(Some(sid));
+            return Ok(
+                json!({"session_id":sid,"mode":mode,"removed_rows":removed,"rows_after":left,"integrity_check":"ok"}),
+            );
+        }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut m = Self::load(&tx, sid, mid)?;
         let now = Utc::now().timestamp_millis();
@@ -558,8 +1162,14 @@ impl OpenCodeProvider {
         let c = self.ro()?;
         c.execute_batch("BEGIN")?;
         let tables = table_names(&c)?;
+        let v1 = is_v1_tables(&tables);
+        let backup_spec: &[(&str, &str)] = if v1 {
+            &BACKUP_TABLES_V1
+        } else {
+            &BACKUP_TABLES
+        };
         let mut snap = Map::new();
-        for (name, id_col) in BACKUP_TABLES {
+        for &(name, id_col) in backup_spec {
             if !tables.iter().any(|t| t == name) {
                 continue;
             }
@@ -576,8 +1186,9 @@ impl OpenCodeProvider {
             snap.insert(name.into(), json!({"columns":cols,"rows":rows}));
         }
         c.execute_batch("COMMIT")?;
+        let sess_table = if v1 { "session" } else { "session_v2" };
         if snap
-            .get("session_v2")
+            .get(sess_table)
             .and_then(|v| v["rows"].as_array())
             .is_none_or(Vec::is_empty)
         {
@@ -610,14 +1221,26 @@ impl OpenCodeProvider {
         let validated = validate_snapshot(&snap, sid)?;
         let mut c = self.rw()?;
         let tables = table_names(&c)?;
-        if !["session_v2", "session_message"]
+        let v1_snap = validated.contains_key("session");
+        let sess_table = if v1_snap { "session" } else { "session_v2" };
+        let backup_spec: &[(&str, &str)] = if v1_snap {
+            &BACKUP_TABLES_V1
+        } else {
+            &BACKUP_TABLES
+        };
+        let req_tables: &[&str] = if v1_snap {
+            &["session", "message", "part"]
+        } else {
+            &["session_v2", "session_message"]
+        };
+        if !req_tables
             .iter()
             .all(|required| tables.iter().any(|t| t == required))
         {
             bail!("В базе OpenCode отсутствуют обязательные таблицы сессии");
         }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cur_seq = if tables.iter().any(|s| s == "event_sequence") {
+        let cur_seq = if !v1_snap && tables.iter().any(|s| s == "event_sequence") {
             tx.query_row(
                 "SELECT seq FROM event_sequence WHERE aggregate_id=?",
                 [sid],
@@ -628,8 +1251,8 @@ impl OpenCodeProvider {
         } else {
             0
         };
-        for (name, id_col) in BACKUP_TABLES.into_iter().rev() {
-            if name != "session_v2" && tables.iter().any(|t| t == name) {
+        for &(name, id_col) in backup_spec.iter().rev() {
+            if name != sess_table && tables.iter().any(|t| t == name) {
                 tx.execute(
                     &format!("DELETE FROM \"{name}\" WHERE \"{id_col}\"=?"),
                     [sid],
@@ -637,7 +1260,7 @@ impl OpenCodeProvider {
             }
         }
         let mut counts = Map::new();
-        for (name, _) in BACKUP_TABLES {
+        for &(name, _) in backup_spec {
             if !tables.iter().any(|t| t == name) {
                 continue;
             }
@@ -665,7 +1288,7 @@ impl OpenCodeProvider {
                     .join(","),
                 vec!["?"; keep.len()].join(",")
             );
-            if name == "session_v2" {
+            if name == sess_table {
                 let updates = keep
                     .iter()
                     .filter(|(_, c)| c != "id")
@@ -800,6 +1423,68 @@ impl OpenCodeProvider {
                                 created: row[i[3]].as_i64().unwrap_or(0),
                                 data: d,
                             });
+                        }
+                    }
+                }
+            }
+        }
+        if messages.is_empty() && snap["tables"].get("message").is_some() {
+            let mut by_msg: HashMap<String, Vec<(i64, String, Value)>> = HashMap::new();
+            let pt = &snap["tables"]["part"];
+            let pcols = pt["columns"].as_array().or_else(|| pt["cols"].as_array());
+            if let (Some(pcols), Some(prows)) = (pcols, pt["rows"].as_array()) {
+                let pnames = ["id", "message_id", "time_created", "data"];
+                if let Some(pi) = pnames
+                    .iter()
+                    .map(|n| pcols.iter().position(|c| c == n))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    for row in prows {
+                        if let Ok(d) = serde_json::from_str::<Value>(s(&row[pi[3]])) {
+                            if d.is_object() {
+                                by_msg.entry(text(&row[pi[1]])).or_default().push((
+                                    row[pi[2]].as_i64().unwrap_or(0),
+                                    text(&row[pi[0]]),
+                                    d,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for list in by_msg.values_mut() {
+                list.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            }
+            let mt = &snap["tables"]["message"];
+            let mcols = mt["columns"].as_array().or_else(|| mt["cols"].as_array());
+            if let (Some(mcols), Some(mrows)) = (mcols, mt["rows"].as_array()) {
+                let mnames = ["id", "time_created", "data"];
+                if let Some(mi) = mnames
+                    .iter()
+                    .map(|n| mcols.iter().position(|c| c == n))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    let mut ordered: Vec<(i64, String, Value)> = mrows
+                        .iter()
+                        .filter_map(|row| {
+                            serde_json::from_str::<Value>(s(&row[mi[2]]))
+                                .ok()
+                                .filter(Value::is_object)
+                                .map(|d| (row[mi[1]].as_i64().unwrap_or(0), text(&row[mi[0]]), d))
+                        })
+                        .collect();
+                    ordered.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                    for (idx, (created, mid, mdata)) in ordered.into_iter().enumerate() {
+                        let parts = by_msg
+                            .remove(&mid)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(_, pid, pd)| (pid, pd))
+                            .collect();
+                        if let Some(m) =
+                            v1_message_from_parts(mid, (idx + 1) as i64, created, mdata, parts)
+                        {
+                            messages.push(m);
                         }
                     }
                 }
@@ -1007,27 +1692,50 @@ impl OpenCodeProvider {
         let mut heavy_tool_bytes = 0usize;
         if self.db().is_file() {
             let c = self.ro()?;
-            let mut q = c.prepare(
-                "SELECT data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id",
-            )?;
-            let mut rows = q.query([sid])?;
-            while let Some(r) = rows.next()? {
-                let raw: String = r.get(0)?;
-                let Ok(mdata) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if let Some(parts) = mdata["content"].as_array() {
-                    for p in parts {
-                        let typ = s(&p["type"]);
-                        if matches!(typ, "reasoning" | "thinking") {
-                            let sz = json_serialized_len(p);
-                            thinking_count += 1;
-                            thinking_bytes += sz;
-                        } else if typ == "tool" {
-                            let sz = p["state"]["output"].as_str().map(str::len).unwrap_or(0);
-                            if sz > threshold {
-                                heavy_tool_count += 1;
-                                heavy_tool_bytes += sz.saturating_sub(48);
+            if is_v1_db(&c)? {
+                let mut q =
+                    c.prepare("SELECT data FROM part WHERE session_id=? ORDER BY time_created,id")?;
+                let mut rows = q.query([sid])?;
+                while let Some(r) = rows.next()? {
+                    let raw: String = r.get(0)?;
+                    let Ok(p) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    let typ = s(&p["type"]);
+                    if matches!(typ, "reasoning" | "thinking") {
+                        thinking_count += 1;
+                        thinking_bytes += raw.len();
+                    } else if typ == "tool" {
+                        let sz = p["state"]["output"].as_str().map(str::len).unwrap_or(0);
+                        if sz > threshold {
+                            heavy_tool_count += 1;
+                            heavy_tool_bytes += sz.saturating_sub(48);
+                        }
+                    }
+                }
+            } else {
+                let mut q = c.prepare(
+                    "SELECT data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id",
+                )?;
+                let mut rows = q.query([sid])?;
+                while let Some(r) = rows.next()? {
+                    let raw: String = r.get(0)?;
+                    let Ok(mdata) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    if let Some(parts) = mdata["content"].as_array() {
+                        for p in parts {
+                            let typ = s(&p["type"]);
+                            if matches!(typ, "reasoning" | "thinking") {
+                                let sz = json_serialized_len(p);
+                                thinking_count += 1;
+                                thinking_bytes += sz;
+                            } else if typ == "tool" {
+                                let sz = p["state"]["output"].as_str().map(str::len).unwrap_or(0);
+                                if sz > threshold {
+                                    heavy_tool_count += 1;
+                                    heavy_tool_bytes += sz.saturating_sub(48);
+                                }
                             }
                         }
                     }
@@ -1073,6 +1781,76 @@ impl OpenCodeProvider {
             bail!("Выберите хотя бы одну опцию очистки.");
         }
         let mut c = self.rw()?;
+        if is_v1_db(&c)? {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let rows: Vec<(String, String)> = {
+                let mut q = tx.prepare(
+                    "SELECT id,data FROM part WHERE session_id=? ORDER BY time_created,id",
+                )?;
+                let list = q
+                    .query_map([sid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                list
+            };
+            let now = Utc::now().timestamp_millis();
+            let mut thinking_removed = 0usize;
+            let mut tools_trimmed = 0usize;
+            let mut freed_bytes = 0usize;
+            for (pid, raw) in rows {
+                let Ok(mut p) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let typ = s(&p["type"]).to_owned();
+                if remove_thinking && matches!(typ.as_str(), "reasoning" | "thinking") {
+                    thinking_removed += 1;
+                    freed_bytes += raw.len();
+                    tx.execute(
+                        "DELETE FROM part WHERE id=? AND session_id=?",
+                        params![pid, sid],
+                    )?;
+                    continue;
+                }
+                if trim_heavy_tools && typ == "tool" {
+                    let sz = p["state"]["output"].as_str().map(str::len).unwrap_or(0);
+                    if sz > threshold {
+                        if let Some(st) = p.get_mut("state").and_then(Value::as_object_mut) {
+                            st.insert(
+                                "output".into(),
+                                json!(format!(
+                                    "[trimmed by K1tty Tools: {:.1} KB]",
+                                    sz as f64 / 1024.0
+                                )),
+                            );
+                            let serialized = serde_json::to_string(&p)?;
+                            freed_bytes += raw.len().saturating_sub(serialized.len());
+                            tools_trimmed += 1;
+                            tx.execute(
+                                "UPDATE part SET data=?,time_updated=? WHERE id=? AND session_id=?",
+                                params![serialized, now, pid, sid],
+                            )?;
+                        }
+                    }
+                }
+            }
+            if thinking_removed == 0 && tools_trimmed == 0 {
+                tx.rollback()?;
+                return Ok(
+                    json!({"provider":"opencode","cid":sid,"changed":false,"thinking_removed":0,"tools_trimmed":0,"freed_bytes":0,"freed_tokens":0}),
+                );
+            }
+            tx.execute(
+                "UPDATE session SET time_updated=? WHERE id=?",
+                params![now, sid],
+            )?;
+            tx.commit()?;
+            wal_checkpoint(&c, false);
+            self.invalidate(Some(sid));
+            return Ok(
+                json!({"provider":"opencode","cid":sid,"changed":true,"thinking_removed":thinking_removed,"tools_trimmed":tools_trimmed,"freed_bytes":freed_bytes,"freed_tokens":(freed_bytes + 3) / 4}),
+            );
+        }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows: Vec<(String, String)> = {
             let mut q = tx.prepare("SELECT id,data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id")?;
@@ -1197,6 +1975,14 @@ impl Provider for OpenCodeProvider {
             return Ok(());
         }
         let c = self.ro()?;
+        if is_v1_db(&c)? {
+            for m in load_v1_messages(&c, cid)? {
+                if !visit_message_entries(&m.id, &m.kind, m.created, &m.data, f) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let mut q = c.prepare(
             "SELECT id,type,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id",
         )?;
@@ -1386,8 +2172,15 @@ impl Provider for OpenCodeProvider {
                         let mut c = self.rw()?;
                         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         let tables = table_names(&tx)?;
-                        for (name, id_col) in BACKUP_TABLES.into_iter().rev() {
-                            if name == "session_v2" || !tables.iter().any(|t| t == name) {
+                        let v1 = is_v1_tables(&tables);
+                        let sess_table = if v1 { "session" } else { "session_v2" };
+                        let spec: &[(&str, &str)] = if v1 {
+                            &BACKUP_TABLES_V1
+                        } else {
+                            &BACKUP_TABLES
+                        };
+                        for &(name, id_col) in spec.iter().rev() {
+                            if name == sess_table || !tables.iter().any(|t| t == name) {
                                 continue;
                             }
                             tx.execute(
@@ -1395,7 +2188,9 @@ impl Provider for OpenCodeProvider {
                                 [sid],
                             )?;
                         }
-                        if tx.execute("DELETE FROM session_v2 WHERE id=?", [sid])? == 0 {
+                        if tx.execute(&format!("DELETE FROM \"{sess_table}\" WHERE id=?"), [sid])?
+                            == 0
+                        {
                             bail!("Сессия OpenCode {sid} не найдена");
                         }
                         tx.commit()?;
@@ -1989,13 +2784,25 @@ fn validate_snapshot<'a>(
     let tables = snap["tables"]
         .as_object()
         .context("Повреждена резервная копия OpenCode: отсутствуют таблицы")?;
-    for name in ["session_v2", "session_message"] {
-        if !tables.contains_key(name) {
+    let v1 = tables.contains_key("session") && !tables.contains_key("session_v2");
+    let req: &[&str] = if v1 {
+        &["session", "message", "part"]
+    } else {
+        &["session_v2", "session_message"]
+    };
+    let spec: &[(&str, &str)] = if v1 {
+        &BACKUP_TABLES_V1
+    } else {
+        &BACKUP_TABLES
+    };
+    let sess_table = if v1 { "session" } else { "session_v2" };
+    for name in req {
+        if !tables.contains_key(*name) {
             bail!("Повреждена резервная копия OpenCode: отсутствует {name}");
         }
     }
     let mut validated = BTreeMap::new();
-    for (name, owner) in BACKUP_TABLES {
+    for &(name, owner) in spec {
         let Some(data) = tables.get(name) else {
             continue;
         };
@@ -2022,7 +2829,7 @@ fn validate_snapshot<'a>(
         let raw_rows = data["rows"]
             .as_array()
             .with_context(|| format!("Повреждены строки резервной копии {name}"))?;
-        if name == "session_v2" && raw_rows.len() != 1 {
+        if name == sess_table && raw_rows.len() != 1 {
             bail!("Резервная копия должна содержать ровно одну сессию OpenCode");
         }
         let mut rows = Vec::new();
@@ -2086,7 +2893,7 @@ fn json_sql(v: &Value) -> Result<SqlValue> {
     })
 }
 fn snapshot_title_map(tables: &Map<String, Value>) -> String {
-    let Some(v) = tables.get("session_v2") else {
+    let Some(v) = tables.get("session_v2").or_else(|| tables.get("session")) else {
         return String::new();
     };
     let cols = v["columns"].as_array().or_else(|| v["cols"].as_array());
@@ -2372,5 +3179,190 @@ mod tests {
             p.preview_edit("one", "m:user").unwrap()["text"],
             "Привет 🌍"
         );
+    }
+
+    #[test]
+    fn v1_schema_import_list_edit_slim_backup_restore_and_stray_v2_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("opencode");
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE project (
+                id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT,
+                icon_url TEXT, icon_color TEXT, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, time_initialized INTEGER, sandboxes TEXT NOT NULL
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL,
+                directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL,
+                share_url TEXT, summary_additions INTEGER, summary_deletions INTEGER,
+                summary_files INTEGER, summary_diffs TEXT, revert TEXT, permission TEXT,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                time_compacting INTEGER, time_archived INTEGER
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+            INSERT INTO project(id,worktree,time_created,time_updated,sandboxes)
+                VALUES('p1','C:/work/demo',1700000000000,1700000000000,'[]');
+            INSERT INTO session(id,project_id,slug,directory,title,version,time_created,time_updated)
+                VALUES('ses_existing','p1','old','C:/work/demo','Old','1.4.2',1700000000000,1700000000000);
+            INSERT INTO message(id,session_id,time_created,time_updated,data)
+                VALUES('msg_1','ses_existing',1700000000000,1700000000000,'{\"role\":\"assistant\",\"agent\":\"build\",\"modelID\":\"gpt-5\",\"providerID\":\"openai\"}');",
+        )
+        .unwrap();
+        drop(c);
+
+        let paths = ProviderPaths {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            short: "OC".into(),
+            root: root.clone(),
+            backup_root: temp.path().join("backups"),
+        };
+        let doc = json!({
+            "meta": { "title": "Imported V1 Chat", "directory": "C:\\work\\demo\\" },
+            "entries": [
+                { "kind": "user", "text": "Hello v1", "ts": "2026-12-01T10:00:00Z" },
+                { "kind": "tool", "subtype": "thinking", "text": "secret thoughts", "ts": "2026-12-01T10:00:01Z" },
+                { "kind": "tool", "subtype": "tool_use", "tool": "bash", "text": "{\"command\":\"echo hi\"}", "ts": "2026-12-01T10:00:02Z" },
+                { "kind": "tool", "subtype": "tool_result", "tool": "bash", "text": "x".repeat(6000), "ts": "2026-12-01T10:00:03Z" },
+                { "kind": "assistant", "text": "Done v1", "ts": "2026-12-01T10:00:04Z" }
+            ]
+        });
+        let p = OpenCodeProvider::new(paths);
+        let imported = crate::converter::import_doc_to_provider(&doc, &p, None, true).unwrap();
+        let sid = imported["cid"].as_str().unwrap().to_owned();
+
+        let sessions = p.sessions().unwrap();
+        assert!(sessions
+            .iter()
+            .any(|s| s["id"] == sid && s["title"] == "Imported V1 Chat"));
+
+        let c = p.ro().unwrap();
+        let (proj_id, dir, ver): (String, String, String) = c
+            .query_row(
+                "SELECT project_id,directory,version FROM session WHERE id=?",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(proj_id, "p1");
+        assert_eq!(dir, "C:/work/demo");
+        assert_eq!(ver, "1.4.2");
+        let v2_cnt: i64 = c
+            .query_row("SELECT COUNT(*) FROM session_v2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2_cnt, 0);
+        drop(c);
+
+        let items = p.items(&sid).unwrap();
+        let user_key = items.iter().find(|i| i["kind"] == "user").unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(p.preview_edit(&sid, &user_key).unwrap()["text"], "Hello v1");
+
+        let bdir = p.backup(&sid, "v1").unwrap();
+        p.edit(&sid, &user_key, "Edited v1").unwrap();
+        assert_eq!(
+            p.preview_edit(&sid, &user_key).unwrap()["text"],
+            "Edited v1"
+        );
+
+        let slim = p
+            .apply_slim(
+                &sid,
+                &json!({"remove_thinking": true, "trim_heavy_tools": true, "tool_threshold_kb": 4}),
+            )
+            .unwrap();
+        assert_eq!(slim["thinking_removed"], 1);
+        assert_eq!(slim["tools_trimmed"], 1);
+
+        p.restore(&bdir).unwrap();
+        assert_eq!(p.preview_edit(&sid, &user_key).unwrap()["text"], "Hello v1");
+
+        let exported = p.export(&sid, true).unwrap();
+        assert!(exported["entries"].as_array().unwrap().len() >= 3);
+    }
+
+    #[test]
+    fn v2_import_skips_archived_projects_and_handles_minimal_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("opencode");
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE project (
+                id TEXT PRIMARY KEY, worktree TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, time_active INTEGER NOT NULL DEFAULT 0,
+                time_archived INTEGER, sandboxes TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL,
+                directory TEXT NOT NULL, title TEXT, version TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            INSERT INTO project(id,worktree,time_created,time_updated,time_active,time_archived)
+                VALUES('arch','C:/work/old',1700000000000,1700000000000,1700000009000,1700000010000);
+            INSERT INTO project(id,worktree,time_created,time_updated,time_active,time_archived)
+                VALUES('global','/',1700000000000,1700000000000,1700000008000,NULL);
+            INSERT INTO project(id,worktree,time_created,time_updated,time_active,time_archived)
+                VALUES('active','C:/work/current',1700000000000,1700000000000,1700000005000,NULL);",
+        )
+        .unwrap();
+        drop(c);
+
+        let paths = ProviderPaths {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            short: "OC".into(),
+            root: root.clone(),
+            backup_root: temp.path().join("backups"),
+        };
+        let doc = json!({
+            "meta": { "title": "Skip Archived", "directory": "C:/work/old" },
+            "entries": [
+                { "kind": "user", "text": "Hi", "ts": "2026-12-01T10:00:00Z" },
+                { "kind": "assistant", "text": "Hello", "ts": "2026-12-01T10:00:01Z" }
+            ]
+        });
+        let p = OpenCodeProvider::new(paths);
+        let imported = crate::converter::import_doc_to_provider(&doc, &p, None, true).unwrap();
+        let sid = imported["cid"].as_str().unwrap();
+
+        let c = Connection::open(&db).unwrap();
+        let (pid, dir): (String, String) = c
+            .query_row(
+                "SELECT project_id, directory FROM session_v2 WHERE id=?",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pid, "active");
+        assert_eq!(dir, "C:/work/current");
+        let active_ts: i64 = c
+            .query_row(
+                "SELECT time_active FROM project WHERE id='active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(active_ts > 1700000005000);
     }
 }

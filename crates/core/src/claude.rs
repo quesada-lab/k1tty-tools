@@ -1,6 +1,8 @@
 use crate::{
     jsonl as j,
-    provider::{truncate_preview_item, EntryRef, OpContext, Provider, ProviderPaths},
+    provider::{
+        truncate_preview_item, EntryRef, EntrySize, OpContext, Provider, ProviderPaths, SearchHint,
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
 use regex::Regex;
@@ -1592,11 +1594,31 @@ impl ClaudeProvider {
         }))
     }
 }
-impl Provider for ClaudeProvider {
-    fn paths(&self) -> &ProviderPaths {
-        &self.paths
-    }
-    fn visit_entries(&self, cid: &str, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> Result<()> {
+const CLAUDE_FIXED_TEXTS: [&str; 19] = [
+    "Conversation compacted",
+    "Результат инструмента",
+    "Уведомление безопасности (Safety Classifier)",
+    "Компакция (сводка)",
+    "Локальная команда",
+    "Сообщение агента (Peer)",
+    "Системная заметка (Meta)",
+    "Вы",
+    "Claude",
+    "Размышления (thinking)",
+    "Компакция",
+    "Информация Claude",
+    "Рекомендация Claude",
+    "Предупреждение Claude",
+    "Уведомление Claude (Notice)",
+    "Система",
+    "Инструмент",
+    "Ошибка",
+    "Прочее",
+];
+const CLAUDE_LABEL_PARTS: [&str; 3] = ["Вывод (", ")", "Команда: "];
+
+impl ClaudeProvider {
+    fn visit_lines(&self, cid: &str, f: &mut dyn FnMut(u64, &[u8]) -> bool) -> Result<()> {
         let path = self.session(cid)?;
         let mut reader = BufReader::with_capacity(256 * 1024, File::open(&path)?);
         let mut raw = Vec::new();
@@ -1607,38 +1629,281 @@ impl Provider for ClaudeProvider {
             if n == 0 {
                 break;
             }
-            if !claude_raw_may_be_entry(&raw) {
-                offset += n as u64;
-                continue;
-            }
-            if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                if let Some(it) = history_item(&v, offset) {
-                    let k = j::s(&it, "kind");
-                    let subtype = it.get("subtype").and_then(Value::as_str).unwrap_or(k);
-                    let default_label;
-                    let label = match it.get("label").and_then(Value::as_str) {
-                        Some(l) => l,
-                        None => {
-                            default_label = j::label(k, "Claude");
-                            &default_label
-                        }
-                    };
-                    let entry = EntryRef {
-                        key: j::s(&it, "key"),
-                        kind: k,
-                        subtype,
-                        label,
-                        ts: j::s(&it, "ts"),
-                        text: j::s(&it, "text"),
-                    };
-                    if !f(entry) {
-                        break;
-                    }
-                }
+            if claude_raw_may_be_entry(&raw) && !f(offset, &raw) {
+                return Ok(());
             }
             offset += n as u64;
         }
         Ok(())
+    }
+}
+
+fn claude_emit_entry(raw: &[u8], offset: u64, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return true;
+    };
+    let Some(it) = history_item(&v, offset) else {
+        return true;
+    };
+    let k = j::s(&it, "kind");
+    let subtype = it.get("subtype").and_then(Value::as_str).unwrap_or(k);
+    let default_label;
+    let label = match it.get("label").and_then(Value::as_str) {
+        Some(l) => l,
+        None => {
+            default_label = j::label(k, "Claude");
+            &default_label
+        }
+    };
+    f(EntryRef {
+        key: j::s(&it, "key"),
+        kind: k,
+        subtype,
+        label,
+        ts: j::s(&it, "ts"),
+        text: j::s(&it, "text"),
+    })
+}
+
+struct ClaudeToolSubLen(Option<usize>);
+
+impl<'de> Deserialize<'de> for ClaudeToolSubLen {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ClaudeToolSubLen;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("tool_result content item")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolSubLen(Some(v.len())))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut text_len = None;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k == "text" {
+                        if let j::RawLen::Str(n) = map.next_value::<j::RawLen>()? {
+                            if n > 0 {
+                                text_len = Some(n);
+                            }
+                        }
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(ClaudeToolSubLen(text_len))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolSubLen(None))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolSubLen(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolSubLen(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolSubLen(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolSubLen(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ClaudeToolSubLen(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct ClaudeToolContentLen {
+    bytes: usize,
+    parts: usize,
+}
+
+impl<'de> Deserialize<'de> for ClaudeToolContentLen {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ClaudeToolContentLen;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("tool_result content")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolContentLen {
+                    bytes: v.len(),
+                    parts: 1,
+                })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut bytes = 0usize;
+                let mut parts = 0usize;
+                while let Some(ClaudeToolSubLen(len)) = seq.next_element()? {
+                    if let Some(n) = len {
+                        bytes += n;
+                        parts += 1;
+                    }
+                }
+                Ok(ClaudeToolContentLen { bytes, parts })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolContentLen { bytes: 0, parts: 0 })
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolContentLen { bytes: 0, parts: 0 })
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolContentLen { bytes: 0, parts: 0 })
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolContentLen { bytes: 0, parts: 0 })
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ClaudeToolContentLen { bytes: 0, parts: 0 })
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ClaudeToolContentLen { bytes: 0, parts: 0 })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeToolBlock {
+    #[serde(rename = "type", default)]
+    typ: Option<String>,
+    #[serde(default)]
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    content: Option<ClaudeToolContentLen>,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeToolMessage {
+    #[serde(default)]
+    content: Option<Vec<ClaudeToolBlock>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeToolLine {
+    #[serde(rename = "type", default)]
+    typ: Option<String>,
+    #[serde(default)]
+    message: Option<ClaudeToolMessage>,
+}
+
+fn claude_tool_result_size(raw: &[u8]) -> Option<(String, usize)> {
+    if !contains_bytes(raw, b"\"tool_result\"") {
+        return None;
+    }
+    let line: ClaudeToolLine = serde_json::from_slice(raw).ok()?;
+    if line.typ.as_deref() != Some("user") {
+        return None;
+    }
+    let blocks = line.message?.content?;
+    let mut found = false;
+    let mut tool = String::new();
+    let mut bytes = 0usize;
+    let mut parts = 0usize;
+    for b in blocks {
+        if b.typ.as_deref() != Some("tool_result") {
+            continue;
+        }
+        found = true;
+        if let Some(id) = b.tool_use_id {
+            if !id.is_empty() {
+                tool = id;
+            }
+        }
+        if let Some(c) = b.content {
+            bytes += c.bytes;
+            parts += c.parts;
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some((tool, bytes + parts.saturating_sub(1)))
+}
+
+impl Provider for ClaudeProvider {
+    fn paths(&self) -> &ProviderPaths {
+        &self.paths
+    }
+    fn visit_entries(&self, cid: &str, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> Result<()> {
+        self.visit_lines(cid, &mut |offset, raw| claude_emit_entry(raw, offset, f))
+    }
+    fn visit_entries_hinted(
+        &self,
+        cid: &str,
+        hint: &SearchHint<'_>,
+        f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+    ) -> Result<()> {
+        let active = !CLAUDE_FIXED_TEXTS.iter().any(|t| (hint.text_may_match)(t))
+            && !CLAUDE_LABEL_PARTS.iter().any(|t| hint.shares_char(t));
+        self.visit_lines(cid, &mut |offset, raw| {
+            if active && !(hint.raw_may_match)(raw) {
+                return true;
+            }
+            claude_emit_entry(raw, offset, f)
+        })
+    }
+    fn visit_entry_sizes(&self, cid: &str, f: &mut dyn FnMut(EntrySize<'_>) -> bool) -> Result<()> {
+        self.visit_lines(cid, &mut |offset, raw| {
+            if let Some((tool, bytes)) = claude_tool_result_size(raw) {
+                let key = format!("b{offset}");
+                let label = if tool.is_empty() {
+                    "Результат инструмента".to_owned()
+                } else {
+                    format!("Вывод ({tool})")
+                };
+                return f(EntrySize {
+                    key: &key,
+                    kind: "tool",
+                    subtype: "tool_result",
+                    label: &label,
+                    bytes,
+                    text: None,
+                });
+            }
+            claude_emit_entry(raw, offset, &mut |e| {
+                f(EntrySize {
+                    key: e.key,
+                    kind: e.kind,
+                    subtype: e.subtype,
+                    label: e.label,
+                    bytes: e.text.len(),
+                    text: Some(e.text),
+                })
+            })
+        })
     }
     fn read_entry_text(&self, cid: &str, key: &str) -> Result<Option<String>> {
         let path = self.session(cid)?;
@@ -1757,6 +2022,16 @@ const NOTICE_TYPES: [&str; 5] = [
     "safety_classifier",
 ];
 const SAFETY_CLASSIFIER_PREFIX: &str = "Your response above was stopped by a safety classifier.";
+
+fn classifier_notice_text(text: &str) -> String {
+    if is_classifier_text(text) {
+        text.to_owned()
+    } else if text.trim().is_empty() {
+        SAFETY_CLASSIFIER_PREFIX.to_owned()
+    } else {
+        format!("{SAFETY_CLASSIFIER_PREFIX}\n\n{text}")
+    }
+}
 
 fn notice_counts() -> Value {
     json!({"info":0,"notice":0,"suggestion":0,"warning":0,"safety_classifier":0})
@@ -1987,15 +2262,8 @@ fn make_system_notice(cid: &str, lines: &[j::Line], kind: &str, text: &str) -> R
     row["subtype"] = json!("informational");
     row["isMeta"] = json!(false);
     if kind == "safety_classifier" {
-        let content = if is_classifier_text(text) {
-            text.to_owned()
-        } else if text.trim().is_empty() {
-            SAFETY_CLASSIFIER_PREFIX.to_owned()
-        } else {
-            format!("{SAFETY_CLASSIFIER_PREFIX}\n\n{text}")
-        };
         row["level"] = json!("warning");
-        row["content"] = json!(content);
+        row["content"] = json!(classifier_notice_text(text));
     } else {
         row["level"] = json!(kind);
         row["content"] = json!(text);

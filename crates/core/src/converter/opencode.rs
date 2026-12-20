@@ -1,6 +1,13 @@
 use super::*;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue};
 use sha1::{Digest, Sha1};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    V1,
+    V2,
+}
 
 fn id(prefix: &str, ts_ms: i64, counter: i64, descending: bool) -> String {
     let mut val = ((ts_ms as u64).wrapping_mul(4096) + (counter as u64 & 4095)) & 0xffffffffffff;
@@ -17,7 +24,33 @@ fn id(prefix: &str, ts_ms: i64, counter: i64, descending: bool) -> String {
         .collect();
     format!("{prefix}_{val:012x}{tail}")
 }
-fn ensure_schema(c: &Connection) -> Result<()> {
+
+fn table_set(c: &Connection) -> Result<HashSet<String>> {
+    let mut q = c.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let rows = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+fn table_cols(c: &Connection, table: &str) -> Result<HashSet<String>> {
+    let mut q = c.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let rows = q
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+fn detect_schema(c: &Connection) -> Result<Schema> {
+    let tables = table_set(c)?;
+    if tables.contains("session") && tables.contains("message") && tables.contains("part") {
+        Ok(Schema::V1)
+    } else {
+        Ok(Schema::V2)
+    }
+}
+
+fn ensure_schema_v2(c: &Connection) -> Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS project (
         id TEXT PRIMARY KEY,worktree TEXT NOT NULL,vcs TEXT,name TEXT,icon_url TEXT,icon_url_override TEXT,icon_color TEXT,
         time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL,time_initialized INTEGER,time_active INTEGER NOT NULL DEFAULT 0,
@@ -36,21 +69,245 @@ fn ensure_schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS event_sequence (aggregate_id TEXT PRIMARY KEY,seq INTEGER NOT NULL,owner_id TEXT);")?;
     Ok(())
 }
-fn template(c: &Connection) -> Value {
-    let mut tpl = json!({"version":"2.2.5","agent":"build","model_id":"nemotron-3.5-super-vl-free","provider_id":"opencode","variant":"default"});
-    if let Ok((version,agent,model))=c.query_row("SELECT version,agent,model FROM session_v2 WHERE agent IS NOT NULL AND model IS NOT NULL AND slug NOT LIKE 'imported-%' ORDER BY time_updated DESC LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))){
-        if !version.is_empty(){tpl["version"]=json!(version);}if !agent.is_empty(){tpl["agent"]=json!(agent);}
-        if let Ok(m)=serde_json::from_str::<Value>(&model){
-            if !s(&m,"id").is_empty(){tpl["model_id"]=m["id"].clone();}
-            if !s(&m,"providerID").is_empty(){tpl["provider_id"]=m["providerID"].clone();}
+
+fn norm_worktree(p: &str) -> String {
+    let s = strip_long(p).replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && !s.is_empty() {
+        "/".into()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+fn insert_cols(
+    c: &Connection,
+    table: &str,
+    existing: &HashSet<String>,
+    fields: Vec<(&str, SqlValue)>,
+) -> Result<()> {
+    let mut names = Vec::new();
+    let mut vals = Vec::new();
+    for (name, val) in fields {
+        if existing.contains(name) {
+            names.push(format!("\"{name}\""));
+            vals.push(val);
         }
     }
-    if let Ok(data)=c.query_row("SELECT data FROM session_message WHERE type='assistant' AND data LIKE '%\"variant\"%' ORDER BY time_created DESC LIMIT 1",[],|r|r.get::<_,String>(0)){
-        if let Ok(data)=serde_json::from_str::<Value>(&data){if !s(&data["model"],"variant").is_empty(){tpl["variant"]=data["model"]["variant"].clone();}}
+    let placeholders = vec!["?"; names.len()].join(",");
+    let sql = format!(
+        "INSERT INTO \"{table}\"({}) VALUES ({placeholders})",
+        names.join(",")
+    );
+    c.execute(&sql, rusqlite::params_from_iter(vals))?;
+    Ok(())
+}
+
+fn select_or_create_project(
+    tx: &Connection,
+    meta_dir: &str,
+    now_ms: i64,
+    prefer_native_sep: bool,
+) -> Result<(String, String, String)> {
+    let pcols = table_cols(tx, "project")?;
+    let active_expr = if pcols.contains("time_active") {
+        "COALESCE(time_active, 0)"
+    } else {
+        "0"
+    };
+    let archived_expr = if pcols.contains("time_archived") {
+        "time_archived"
+    } else {
+        "NULL"
+    };
+    let order_expr = if pcols.contains("time_active") {
+        "COALESCE(time_active, 0) DESC, time_updated DESC"
+    } else {
+        "time_updated DESC"
+    };
+    let sql = format!(
+        "SELECT id, worktree, {archived_expr}, {active_expr}, COALESCE(time_updated, 0) FROM project ORDER BY {order_expr}"
+    );
+    let mut q = tx.prepare(&sql)?;
+    let rows = q
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let meta_norm = if meta_dir.is_empty() {
+        String::new()
+    } else {
+        norm_worktree(meta_dir)
+    };
+
+    let mut picked: Option<(String, String)> = None;
+    if !meta_norm.is_empty() {
+        picked = rows
+            .iter()
+            .find(|(_, wt, arch, _, _)| arch.is_none() && norm_worktree(wt) == meta_norm)
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
+    }
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .find(|(id, wt, arch, _, _)| arch.is_none() && id != "global" && wt != "/")
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
+    }
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .find(|(_, _, arch, _, _)| arch.is_none())
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
+    }
+    if picked.is_none() {
+        picked = rows
+            .first()
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
+    }
+
+    let raw_fallback = if meta_dir.is_empty() {
+        home_dir().to_string_lossy().to_string()
+    } else {
+        meta_dir.to_string()
+    };
+    let fallback = if prefer_native_sep && cfg!(windows) {
+        raw_fallback.replace('/', "\\")
+    } else {
+        raw_fallback.replace('\\', "/")
+    };
+
+    if let Some((pid, worktree)) = picked {
+        let dir = if worktree.is_empty() || worktree == "/" {
+            fallback.clone()
+        } else {
+            worktree.clone()
+        };
+        if pcols.contains("time_active") {
+            let _ = tx.execute(
+                "UPDATE project SET time_updated = MAX(COALESCE(time_updated, 0), ?), time_active = MAX(COALESCE(time_active, 0), ?) WHERE id = ?",
+                params![now_ms, now_ms, pid],
+            );
+        } else if pcols.contains("time_updated") {
+            let _ = tx.execute(
+                "UPDATE project SET time_updated = MAX(COALESCE(time_updated, 0), ?) WHERE id = ?",
+                params![now_ms, pid],
+            );
+        }
+        let root = if worktree.is_empty() {
+            dir.clone()
+        } else {
+            worktree
+        };
+        Ok((pid, dir, root))
+    } else {
+        let pid = hex::encode(Sha1::digest(fallback.as_bytes()));
+        insert_cols(
+            tx,
+            "project",
+            &pcols,
+            vec![
+                ("id", SqlValue::Text(pid.clone())),
+                ("worktree", SqlValue::Text(fallback.clone())),
+                ("time_created", SqlValue::Integer(now_ms)),
+                ("time_updated", SqlValue::Integer(now_ms)),
+                ("time_active", SqlValue::Integer(now_ms)),
+                ("sandboxes", SqlValue::Text("[]".into())),
+            ],
+        )?;
+        Ok((pid, fallback.clone(), fallback))
+    }
+}
+
+fn template_v2(c: &Connection) -> Value {
+    let mut tpl = json!({"version":"2.2.5","agent":"build","model_id":"nemotron-3.5-super-vl-free","provider_id":"opencode","variant":"default"});
+    let scols = table_cols(c, "session_v2").unwrap_or_default();
+    if scols.contains("agent") && scols.contains("model") {
+        if let Ok((version, agent, model)) = c.query_row(
+            "SELECT version,agent,model FROM session_v2 WHERE agent IS NOT NULL AND model IS NOT NULL AND slug NOT LIKE 'imported-%' ORDER BY time_updated DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        ) {
+            if !version.is_empty() {
+                tpl["version"] = json!(version);
+            }
+            if !agent.is_empty() {
+                tpl["agent"] = json!(agent);
+            }
+            if let Ok(m) = serde_json::from_str::<Value>(&model) {
+                if !s(&m, "id").is_empty() {
+                    tpl["model_id"] = m["id"].clone();
+                }
+                if !s(&m, "providerID").is_empty() {
+                    tpl["provider_id"] = m["providerID"].clone();
+                }
+            }
+        }
+    } else if let Ok(version) = c.query_row(
+        "SELECT version FROM session_v2 WHERE slug NOT LIKE 'imported-%' ORDER BY time_updated DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        if !version.is_empty() {
+            tpl["version"] = json!(version);
+        }
+    }
+    if let Ok(data) = c.query_row(
+        "SELECT data FROM session_message WHERE type='assistant' AND data LIKE '%\"variant\"%' ORDER BY time_created DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Ok(data) = serde_json::from_str::<Value>(&data) {
+            if !s(&data["model"], "variant").is_empty() {
+                tpl["variant"] = data["model"]["variant"].clone();
+            }
+        }
     }
     tpl
 }
-struct Writer<'a> {
+
+fn template_v1(c: &Connection) -> Value {
+    let mut tpl = json!({"version":"1.4.0","agent":"build","model_id":"claude-sonnet-4-5","provider_id":"opencode"});
+    if let Ok(version) = c.query_row(
+        "SELECT version FROM session WHERE slug NOT LIKE 'imported-%' ORDER BY time_updated DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        if !version.is_empty() {
+            tpl["version"] = json!(version);
+        }
+    }
+    if let Ok(mut q) = c.prepare("SELECT data FROM message ORDER BY time_created DESC LIMIT 40") {
+        if let Ok(rows) = q.query_map([], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if !s(&v, "agent").is_empty() {
+                    tpl["agent"] = v["agent"].clone();
+                }
+                let mid =
+                    nonempty(s(&v, "modelID")).or_else(|| nonempty(s(&v["model"], "modelID")));
+                let pid = nonempty(s(&v, "providerID"))
+                    .or_else(|| nonempty(s(&v["model"], "providerID")));
+                if let (Some(m), Some(p)) = (mid, pid) {
+                    tpl["model_id"] = json!(m);
+                    tpl["provider_id"] = json!(p);
+                    break;
+                }
+            }
+        }
+    }
+    tpl
+}
+
+struct WriterV2<'a> {
     c: &'a Connection,
     sid: &'a str,
     agent: &'a str,
@@ -64,10 +321,13 @@ struct Writer<'a> {
     end: Option<i64>,
     first: i64,
 }
-impl Writer<'_> {
+
+impl WriterV2<'_> {
     fn insert(&mut self, mid: &str, kind: &str, start: i64, end: i64, data: &Value) -> Result<()> {
-        self.c.execute("INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES (?,?,?,?,?,?,?)",
-            params![mid,self.sid,kind,self.seq,start,end,serde_json::to_string(data)?])?;
+        self.c.execute(
+            "INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES (?,?,?,?,?,?,?)",
+            params![mid, self.sid, kind, self.seq, start, end, serde_json::to_string(data)?],
+        )?;
         self.seq += 1;
         self.prev = Some(mid.to_string());
         Ok(())
@@ -105,6 +365,204 @@ impl Writer<'_> {
         Ok(())
     }
 }
+
+struct WriterV1<'a> {
+    c: &'a Connection,
+    sid: &'a str,
+    agent: &'a str,
+    model_id: &'a str,
+    provider_id: &'a str,
+    directory: &'a str,
+    worktree: &'a str,
+    tokens: Value,
+    msg_counter: i64,
+    part_counter: i64,
+    last_user_id: String,
+    parts: Vec<(i64, i64, Value)>,
+    start: Option<i64>,
+    end: Option<i64>,
+    first: i64,
+}
+
+impl WriterV1<'_> {
+    fn next_msg_id(&mut self, ms: i64) -> String {
+        let out = id("msg", ms, self.msg_counter, false);
+        self.msg_counter += 1;
+        out
+    }
+    fn next_part_id(&mut self, ms: i64) -> String {
+        let out = id("prt", ms, self.part_counter, false);
+        self.part_counter += 1;
+        out
+    }
+    fn insert_msg(&self, mid: &str, start: i64, end: i64, data: &Value) -> Result<()> {
+        self.c.execute(
+            "INSERT INTO message(id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?)",
+            params![mid, self.sid, start, end, serde_json::to_string(data)?],
+        )?;
+        Ok(())
+    }
+    fn insert_part(&mut self, mid: &str, start: i64, end: i64, data: &Value) -> Result<()> {
+        let pid = self.next_part_id(start);
+        self.c.execute(
+            "INSERT INTO part(id,message_id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?,?)",
+            params![pid, mid, self.sid, start, end, serde_json::to_string(data)?],
+        )?;
+        Ok(())
+    }
+    fn push_part(&mut self, part: Value, start: i64, end: i64) {
+        if self.start.is_none() {
+            self.start = Some(start);
+        }
+        self.end = Some(self.end.map_or(end, |prev| prev.max(end)));
+        self.parts.push((start, end, part));
+    }
+    fn has_tool(&self) -> bool {
+        self.parts.iter().any(|(_, _, p)| p["type"] == "tool")
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.parts.is_empty() {
+            return Ok(());
+        }
+        let start = self.start.unwrap_or(self.first);
+        let end = self.end.unwrap_or(start);
+        let tool = self.has_tool();
+        let mid = self.next_msg_id(start);
+        let msg_data = json!({
+            "role": "assistant",
+            "time": { "created": start, "completed": end },
+            "parentID": self.last_user_id,
+            "modelID": self.model_id,
+            "providerID": self.provider_id,
+            "mode": self.agent,
+            "agent": self.agent,
+            "path": { "cwd": self.directory, "root": self.worktree },
+            "cost": 0,
+            "tokens": self.tokens,
+            "finish": if tool { "tool-calls" } else { "stop" }
+        });
+        self.insert_msg(&mid, start, end, &msg_data)?;
+        let pending = std::mem::take(&mut self.parts);
+        for (ps, pe, pdata) in pending {
+            self.insert_part(&mid, ps, pe, &pdata)?;
+        }
+        self.start = None;
+        self.end = None;
+        Ok(())
+    }
+}
+
+fn map_tool_fields(inv: &tools::ToolInvocation, v1: bool) -> (String, Value, Value) {
+    match &inv.canonical {
+        tools::CanonicalTool::Shell { command, .. } => (
+            if v1 { "bash".into() } else { "shell".into() },
+            json!({"command": command}),
+            json!({"status":"completed","truncated":false,"exit":if inv.is_error{1}else{0}}),
+        ),
+        tools::CanonicalTool::Read {
+            path,
+            start_line,
+            end_line,
+        } => {
+            let mut inp = if v1 {
+                json!({"filePath": path})
+            } else {
+                json!({"path": path})
+            };
+            if let Some(s) = *start_line {
+                inp["offset"] = json!(s);
+                if let Some(end) = end_line.filter(|end| *end >= s) {
+                    inp["limit"] = json!(end - s + 1);
+                }
+            }
+            ("read".into(), inp, json!({"truncated":false}))
+        }
+        tools::CanonicalTool::Write { path, content } => (
+            "write".into(),
+            if v1 {
+                json!({"filePath": path, "content": content})
+            } else {
+                json!({"path": path, "content": content})
+            },
+            json!({"truncated":false}),
+        ),
+        tools::CanonicalTool::Edit {
+            path,
+            old_string,
+            new_string,
+            diff,
+            content,
+        } => {
+            if !old_string.is_empty() {
+                let udiff = diff
+                    .clone()
+                    .unwrap_or_else(|| tools::build_unified_diff(old_string, new_string));
+                let (adds, dels) = tools::count_diff_stats(&udiff);
+                (
+                    "edit".into(),
+                    if v1 {
+                        json!({"filePath": path, "oldString": old_string, "newString": new_string})
+                    } else {
+                        json!({"path": path, "oldString": old_string, "newString": new_string})
+                    },
+                    json!({"files":[{"file":path,"patch":udiff,"status":"modified","additions":adds,"deletions":dels}],"truncated":false}),
+                )
+            } else {
+                let body = content.clone().unwrap_or_else(|| new_string.clone());
+                (
+                    "write".into(),
+                    if v1 {
+                        json!({"filePath": path, "content": body})
+                    } else {
+                        json!({"path": path, "content": body})
+                    },
+                    json!({"truncated":false}),
+                )
+            }
+        }
+        tools::CanonicalTool::Delete { path } => (
+            if v1 { "bash".into() } else { "shell".into() },
+            json!({"command": format!("rm -f {}", tools::shell_quote(path))}),
+            json!({"status":"completed","truncated":false,"exit":if inv.is_error{1}else{0}}),
+        ),
+        tools::CanonicalTool::ListDir { path, pattern } => (
+            "glob".into(),
+            json!({"pattern": pattern.clone().unwrap_or_else(|| "*".into()), "path": path}),
+            json!({"truncated":false}),
+        ),
+        tools::CanonicalTool::Grep { pattern, path } => {
+            let mut inp = json!({"pattern": pattern});
+            if let Some(p) = path.as_deref().filter(|s| !s.is_empty()) {
+                inp["path"] = json!(p);
+            }
+            let matches = inv
+                .result_text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            (
+                "grep".into(),
+                inp,
+                json!({"matches":matches,"truncated":false}),
+            )
+        }
+        tools::CanonicalTool::WebSearch { query } => (
+            "websearch".into(),
+            json!({"query": query}),
+            json!({"truncated":false}),
+        ),
+        tools::CanonicalTool::Generic { name, args } => (
+            tools::api_tool_name(name).to_ascii_lowercase(),
+            if args.is_object() {
+                args.clone()
+            } else {
+                json!({})
+            },
+            json!({"status":"completed","truncated":false}),
+        ),
+    }
+}
+
 pub(super) fn import(
     doc: &Value,
     db: &Path,
@@ -121,66 +579,82 @@ pub(super) fn import(
     let now_ms = (now * 1000.0) as i64;
     let times = timestamps(&entries, now);
     let first = (times[0] * 1000.0) as i64;
-    let mut last = first.max((times[times.len() - 1] * 1000.0) as i64);
+    let last = first.max((times[times.len() - 1] * 1000.0) as i64);
     let sid = id("ses", now_ms, 1, true);
     let slug = format!("imported-{}", &uuid_hex()[..8]);
     let mut c = connection(db)?;
-    ensure_schema(&c)?;
-    let tpl = template(&c);
-    let agent = s(&tpl, "agent");
-    let model_id = s(&tpl, "model_id");
-    let provider = s(&tpl, "provider_id");
+    let schema = detect_schema(&c)?;
+    let out = match schema {
+        Schema::V1 => import_v1(
+            &mut c, &entries, &times, &title, &meta_dir, &sid, &slug, first, last, now_ms,
+        )?,
+        Schema::V2 => import_v2(
+            &mut c, &entries, &times, &title, &meta_dir, &sid, &slug, first, last, now_ms,
+        )?,
+    };
+    let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_v2(
+    c: &mut Connection,
+    entries: &[Value],
+    times: &[f64],
+    title: &str,
+    meta_dir: &str,
+    sid: &str,
+    slug: &str,
+    first: i64,
+    mut last: i64,
+    now_ms: i64,
+) -> Result<Value> {
+    ensure_schema_v2(c)?;
+    let tables = table_set(c)?;
+    let scols = table_cols(c, "session_v2")?;
+    let tpl = template_v2(c);
+    let agent = s(&tpl, "agent").to_string();
+    let model_id = s(&tpl, "model_id").to_string();
+    let provider = s(&tpl, "provider_id").to_string();
     let model = json!({"id":model_id,"providerID":provider,"variant":tpl["variant"]});
     let user_model = json!({"modelID":model_id,"providerID":provider});
     let session_model = serde_json::to_string(&json!({"id":model_id,"providerID":provider}))?;
     let tokens = json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}});
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut project = None;
-    if !meta_dir.is_empty() {
-        project = tx
-            .query_row(
-                "SELECT id,worktree FROM project WHERE LOWER(worktree)=LOWER(?) LIMIT 1",
-                [&meta_dir],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-    }
-    if project.is_none() {
-        project=tx.query_row("SELECT id,worktree FROM project WHERE time_archived IS NULL ORDER BY time_active DESC,time_updated DESC LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-    }
-    if project.is_none() {
-        project = tx
-            .query_row(
-                "SELECT id,worktree FROM project ORDER BY time_updated DESC LIMIT 1",
-                [],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-    }
-    let fallback = if meta_dir.is_empty() {
-        home_dir().to_string_lossy().replace('\\', "/")
-    } else {
-        meta_dir.clone()
-    };
-    let (project_id, directory) = if let Some((pid, worktree)) = project {
-        (
-            pid,
-            if worktree.is_empty() {
-                fallback
-            } else {
-                worktree
-            },
-        )
-    } else {
-        let pid = hex::encode(Sha1::digest(fallback.as_bytes()));
-        tx.execute("INSERT INTO project(id,worktree,time_created,time_updated,time_active,sandboxes) VALUES (?,?,?,?,?,'[]')",params![pid,fallback,now_ms,now_ms,now_ms])?;
-        (pid, fallback)
-    };
-    tx.execute("INSERT INTO session_v2(id,project_id,slug,directory,path,title,version,cost,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write,permission,agent,model,time_created,time_updated,time_busy,time_idle,time_viewed,idle_outcome,resume_attempts) VALUES (?,?,?,?,'',?,?,0,0,0,0,0,0,'[]',?,?,?,?,?,?,?,'succeeded',0)",
-        params![sid,project_id,slug,directory,title,s(&tpl,"version"),agent,session_model,first,last.max(now_ms),first,last,last])?;
-    let mut w = Writer {
+    let (project_id, directory, _) = select_or_create_project(&tx, meta_dir, now_ms, false)?;
+    insert_cols(
+        &tx,
+        "session_v2",
+        &scols,
+        vec![
+            ("id", SqlValue::Text(sid.into())),
+            ("project_id", SqlValue::Text(project_id)),
+            ("slug", SqlValue::Text(slug.into())),
+            ("directory", SqlValue::Text(directory)),
+            ("path", SqlValue::Text(String::new())),
+            ("title", SqlValue::Text(title.into())),
+            ("version", SqlValue::Text(s(&tpl, "version").into())),
+            ("cost", SqlValue::Real(0.0)),
+            ("tokens_input", SqlValue::Integer(0)),
+            ("tokens_output", SqlValue::Integer(0)),
+            ("tokens_reasoning", SqlValue::Integer(0)),
+            ("tokens_cache_read", SqlValue::Integer(0)),
+            ("tokens_cache_write", SqlValue::Integer(0)),
+            ("permission", SqlValue::Text("[]".into())),
+            ("agent", SqlValue::Text(agent.clone())),
+            ("model", SqlValue::Text(session_model)),
+            ("time_created", SqlValue::Integer(first)),
+            ("time_updated", SqlValue::Integer(last.max(now_ms))),
+            ("time_busy", SqlValue::Integer(first)),
+            ("time_idle", SqlValue::Integer(last)),
+            ("time_viewed", SqlValue::Integer(last)),
+            ("idle_outcome", SqlValue::Text("succeeded".into())),
+            ("resume_attempts", SqlValue::Integer(0)),
+        ],
+    )?;
+    let mut w = WriterV2 {
         c: &tx,
-        sid: &sid,
+        sid,
         agent: &agent,
         model: model.clone(),
         tokens: tokens.clone(),
@@ -222,97 +696,11 @@ pub(super) fn import(
             continue;
         }
         if kind == "tool" {
-            let inv = tools::consume_tool_pair(&entries, &times, &mut i);
+            let inv = tools::consume_tool_pair(entries, times, &mut i);
             let call_ms = (inv.ts_call * 1000.0) as i64;
             let res_ms = ((inv.ts_result * 1000.0) as i64).max(call_ms);
             last = last.max(res_ms);
-            let (name, input, meta): (String, Value, Value) = match inv.canonical {
-                tools::CanonicalTool::Shell { command, .. } => (
-                    "shell".into(),
-                    json!({"command":command}),
-                    json!({"status":"completed","truncated":false,"exit":if inv.is_error{1}else{0}}),
-                ),
-                tools::CanonicalTool::Read {
-                    path,
-                    start_line,
-                    end_line,
-                } => {
-                    let mut inp = json!({"path":path});
-                    if let Some(s) = start_line {
-                        inp["offset"] = json!(s);
-                        if let Some(end) = end_line.filter(|end| *end >= s) {
-                            inp["limit"] = json!(end - s + 1);
-                        }
-                    }
-                    ("read".into(), inp, json!({"truncated":false}))
-                }
-                tools::CanonicalTool::Write { path, content } => (
-                    "write".into(),
-                    json!({"path":path,"content":content}),
-                    json!({"truncated":false}),
-                ),
-                tools::CanonicalTool::Edit {
-                    path,
-                    old_string,
-                    new_string,
-                    diff,
-                    content,
-                } => {
-                    if !old_string.is_empty() {
-                        let udiff = diff
-                            .unwrap_or_else(|| tools::build_unified_diff(&old_string, &new_string));
-                        let (adds, dels) = tools::count_diff_stats(&udiff);
-                        (
-                            "edit".into(),
-                            json!({"path":path,"oldString":old_string,"newString":new_string}),
-                            json!({"files":[{"file":path,"patch":udiff,"status":"modified","additions":adds,"deletions":dels}],"truncated":false}),
-                        )
-                    } else {
-                        let body = content.unwrap_or(new_string);
-                        (
-                            "write".into(),
-                            json!({"path":path,"content":body}),
-                            json!({"truncated":false}),
-                        )
-                    }
-                }
-                tools::CanonicalTool::Delete { path } => (
-                    "shell".into(),
-                    json!({"command":format!("rm -f {}", tools::shell_quote(&path))}),
-                    json!({"status":"completed","truncated":false,"exit":if inv.is_error{1}else{0}}),
-                ),
-                tools::CanonicalTool::ListDir { path, pattern } => (
-                    "glob".into(),
-                    json!({"pattern":pattern.unwrap_or_else(|| "*".into()),"path":path}),
-                    json!({"truncated":false}),
-                ),
-                tools::CanonicalTool::Grep { pattern, path } => {
-                    let mut inp = json!({"pattern":pattern});
-                    if let Some(p) = path.filter(|s| !s.is_empty()) {
-                        inp["path"] = json!(p);
-                    }
-                    let matches = inv
-                        .result_text
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .count();
-                    (
-                        "grep".into(),
-                        inp,
-                        json!({"matches":matches,"truncated":false}),
-                    )
-                }
-                tools::CanonicalTool::WebSearch { query } => (
-                    "websearch".into(),
-                    json!({"query":query}),
-                    json!({"truncated":false}),
-                ),
-                tools::CanonicalTool::Generic { name, args } => (
-                    tools::api_tool_name(&name).to_ascii_lowercase(),
-                    if args.is_object() { args } else { json!({}) },
-                    json!({"status":"completed","truncated":false}),
-                ),
-            };
+            let (name, input, meta) = map_tool_fields(&inv, false);
             let state = if inv.is_error {
                 json!({"status":"error","input":input,"error":{"type":"aborted","message":if inv.result_text.is_empty(){"Tool error"}else{&inv.result_text}}})
             } else {
@@ -358,13 +746,250 @@ pub(super) fn import(
     )?;
     let sequence = w.seq;
     drop(w);
+    if tables.contains("event_sequence") {
+        let es_cols = table_cols(&tx, "event_sequence")?;
+        if es_cols.contains("owner_id") {
+            tx.execute(
+                "INSERT OR REPLACE INTO event_sequence(aggregate_id,seq,owner_id) VALUES (?,?,NULL)",
+                params![sid, sequence],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO event_sequence(aggregate_id,seq) VALUES (?,?)",
+                params![sid, sequence],
+            )?;
+        }
+    }
+    let mut updates = vec![("time_updated", last.max(now_ms))];
+    if scols.contains("time_idle") {
+        updates.push(("time_idle", last));
+    }
+    if scols.contains("time_viewed") {
+        updates.push(("time_viewed", last));
+    }
+    let set_clause = updates
+        .iter()
+        .map(|(k, _)| format!("\"{k}\"=?"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut vals: Vec<SqlValue> = updates.iter().map(|(_, v)| SqlValue::Integer(*v)).collect();
+    vals.push(SqlValue::Text(sid.into()));
     tx.execute(
-        "INSERT OR REPLACE INTO event_sequence(aggregate_id,seq,owner_id) VALUES (?,?,NULL)",
-        params![sid, sequence],
+        &format!("UPDATE session_v2 SET {set_clause} WHERE id=?"),
+        rusqlite::params_from_iter(vals),
     )?;
+    tx.commit()?;
+    Ok(json!({"provider":"opencode","cid":sid,"title":title,"entries":entries.len()}))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_v1(
+    c: &mut Connection,
+    entries: &[Value],
+    times: &[f64],
+    title: &str,
+    meta_dir: &str,
+    sid: &str,
+    slug: &str,
+    first: i64,
+    mut last: i64,
+    now_ms: i64,
+) -> Result<Value> {
+    let scols = table_cols(c, "session")?;
+    let tpl = template_v1(c);
+    let agent = s(&tpl, "agent").to_string();
+    let model_id = s(&tpl, "model_id").to_string();
+    let provider_id = s(&tpl, "provider_id").to_string();
+    let user_model = json!({"providerID": provider_id, "modelID": model_id});
+    let session_model = serde_json::to_string(&json!({"id": model_id, "providerID": provider_id}))?;
+    let tokens = json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}});
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (project_id, directory, worktree) = select_or_create_project(&tx, meta_dir, now_ms, true)?;
+    insert_cols(
+        &tx,
+        "session",
+        &scols,
+        vec![
+            ("id", SqlValue::Text(sid.into())),
+            ("project_id", SqlValue::Text(project_id)),
+            ("slug", SqlValue::Text(slug.into())),
+            ("directory", SqlValue::Text(directory.clone())),
+            ("path", SqlValue::Text(String::new())),
+            ("title", SqlValue::Text(title.into())),
+            ("version", SqlValue::Text(s(&tpl, "version").into())),
+            ("cost", SqlValue::Real(0.0)),
+            ("tokens_input", SqlValue::Integer(0)),
+            ("tokens_output", SqlValue::Integer(0)),
+            ("tokens_reasoning", SqlValue::Integer(0)),
+            ("tokens_cache_read", SqlValue::Integer(0)),
+            ("tokens_cache_write", SqlValue::Integer(0)),
+            ("permission", SqlValue::Text("[]".into())),
+            ("agent", SqlValue::Text(agent.clone())),
+            ("model", SqlValue::Text(session_model)),
+            ("time_created", SqlValue::Integer(first)),
+            ("time_updated", SqlValue::Integer(last.max(now_ms))),
+        ],
+    )?;
+    let mut w = WriterV1 {
+        c: &tx,
+        sid,
+        agent: &agent,
+        model_id: &model_id,
+        provider_id: &provider_id,
+        directory: &directory,
+        worktree: &worktree,
+        tokens: tokens.clone(),
+        msg_counter: 1,
+        part_counter: 1,
+        last_user_id: String::new(),
+        parts: Vec::new(),
+        start: None,
+        end: None,
+        first,
+    };
+    let mut i = 0usize;
+    while i < entries.len() {
+        let e = &entries[i];
+        let time = times[i];
+        let ms = (time * 1000.0) as i64;
+        last = last.max(ms);
+        let kind = nonempty(s(e, "kind")).unwrap_or_else(|| "assistant".into());
+        let text = s(e, "text");
+        if kind == "assistant" {
+            i += 1;
+            if w.has_tool() {
+                w.flush()?;
+            }
+            w.push_part(json!({"type":"text","text":text}), ms, ms);
+            continue;
+        }
+        if kind == "tool" && e["subtype"] == "thinking" {
+            i += 1;
+            if !text.trim().is_empty() {
+                if w.has_tool() {
+                    w.flush()?;
+                }
+                w.push_part(
+                    json!({"type":"reasoning","text":text,"time":{"start":ms,"end":ms}}),
+                    ms,
+                    ms,
+                );
+            }
+            continue;
+        }
+        if kind == "tool" {
+            let inv = tools::consume_tool_pair(entries, times, &mut i);
+            let call_ms = (inv.ts_call * 1000.0) as i64;
+            let res_ms = ((inv.ts_result * 1000.0) as i64).max(call_ms);
+            last = last.max(res_ms);
+            let (name, input, meta) = map_tool_fields(&inv, true);
+            let state = if inv.is_error {
+                json!({
+                    "status": "error",
+                    "input": input,
+                    "error": if inv.result_text.is_empty() { "Tool error" } else { &inv.result_text },
+                    "metadata": meta,
+                    "time": { "start": call_ms, "end": res_ms }
+                })
+            } else {
+                json!({
+                    "status": "completed",
+                    "input": input,
+                    "output": inv.result_text,
+                    "title": name,
+                    "metadata": meta,
+                    "time": { "start": call_ms, "end": res_ms }
+                })
+            };
+            w.push_part(
+                json!({
+                    "type": "tool",
+                    "callID": format!("call_{}", &uuid_hex()[..16]),
+                    "tool": name,
+                    "state": state
+                }),
+                call_ms,
+                res_ms,
+            );
+            continue;
+        }
+        i += 1;
+        w.flush()?;
+        match kind.as_str() {
+            "user" => {
+                let mid = w.next_msg_id(ms);
+                let msg = json!({
+                    "role": "user",
+                    "time": { "created": ms },
+                    "agent": agent,
+                    "model": user_model
+                });
+                w.insert_msg(&mid, ms, ms, &msg)?;
+                w.insert_part(&mid, ms, ms, &json!({"type":"text","text":text}))?;
+                w.last_user_id = mid;
+            }
+            "compact" => {
+                let mid = w.next_msg_id(ms);
+                let msg = json!({
+                    "role": "user",
+                    "time": { "created": ms },
+                    "agent": agent,
+                    "model": user_model
+                });
+                w.insert_msg(&mid, ms, ms, &msg)?;
+                w.insert_part(&mid, ms, ms, &json!({"type":"compaction","auto":true}))?;
+                if !text.is_empty() {
+                    w.insert_part(
+                        &mid,
+                        ms,
+                        ms,
+                        &json!({"type":"text","text":text,"synthetic":true}),
+                    )?;
+                }
+                w.last_user_id = mid;
+            }
+            "error" => {
+                let mid = w.next_msg_id(ms);
+                let msg = json!({
+                    "role": "assistant",
+                    "time": { "created": ms, "completed": ms },
+                    "parentID": w.last_user_id,
+                    "modelID": model_id,
+                    "providerID": provider_id,
+                    "mode": agent,
+                    "agent": agent,
+                    "path": { "cwd": directory, "root": worktree },
+                    "cost": 0,
+                    "tokens": tokens,
+                    "finish": "error",
+                    "error": { "name": "UnknownError", "data": { "message": if text.is_empty() { "Error" } else { &text } } }
+                });
+                w.insert_msg(&mid, ms, ms, &msg)?;
+            }
+            _ => {
+                let mid = w.next_msg_id(ms);
+                let msg = json!({
+                    "role": "user",
+                    "time": { "created": ms },
+                    "agent": agent,
+                    "model": user_model
+                });
+                w.insert_msg(&mid, ms, ms, &msg)?;
+                w.insert_part(
+                    &mid,
+                    ms,
+                    ms,
+                    &json!({"type":"text","text":text,"synthetic":true}),
+                )?;
+                w.last_user_id = mid;
+            }
+        }
+    }
+    w.flush()?;
+    drop(w);
     tx.execute(
-        "UPDATE session_v2 SET time_updated=?,time_idle=?,time_viewed=? WHERE id=?",
-        params![last.max(now_ms), last, last, sid],
+        "UPDATE session SET time_updated=? WHERE id=?",
+        params![last.max(now_ms), sid],
     )?;
     tx.commit()?;
     Ok(json!({"provider":"opencode","cid":sid,"title":title,"entries":entries.len()}))

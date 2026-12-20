@@ -2327,7 +2327,6 @@ function fmtShortMtime(s) {
   return String(s).replace("." + CUR_YEAR + " ", " ");
 }
 
-const CODE_STORE = [];
 const escAttr = esc;
 
 function isLocalPathTarget(raw) {
@@ -2624,9 +2623,7 @@ function parseTableSeparator(line) {
 }
 
 function renderCodeBlockHTML(lang, rawCode) {
-  const idx = CODE_STORE.length;
   const cleanCode = rawCode.replace(/\n$/, "");
-  CODE_STORE.push(cleanCode);
   const lowerLang = (lang || "").toLowerCase();
   let innerHtml;
   if (lowerLang === "diff" || lowerLang === "patch") {
@@ -2644,7 +2641,7 @@ function renderCodeBlockHTML(lang, rawCode) {
   } else {
     innerHtml = esc(cleanCode);
   }
-  return `<div class="code-wrap"><div class="code-head"><span>${esc(lang || "code")}</span><button class="btn sm" data-act="copy-code" data-code-idx="${idx}">${ico("copy")}<span>${esc(t("copy"))}</span></button></div><pre class="codeblock">${innerHtml}</pre></div>`;
+  return `<div class="code-wrap"><div class="code-head"><span>${esc(lang || "code")}</span><button class="btn sm" data-act="copy-code">${ico("copy")}<span>${esc(t("copy"))}</span></button></div><pre class="codeblock">${innerHtml}</pre></div>`;
 }
 
 function fmtMarkdown(raw) {
@@ -3362,6 +3359,106 @@ function selectProviderTab(prov) {
   refreshStatusBadge();
 }
 
+const SIDEBAR_CHUNK = 120;
+let sidebarRows = [];
+let sidebarRowHTML = null;
+let sidebarRendered = 0;
+let sidebarRowKeys = [];
+
+function setConvListHTML(box, html) {
+  if (box.__k1ttyHtml === html && box.firstElementChild && box.firstElementChild === box.__k1ttyFirst) return;
+  box.innerHTML = html;
+  box.__k1ttyHtml = html;
+  box.__k1ttyFirst = box.firstElementChild;
+}
+
+function setConvListEmpty(box, text) {
+  sidebarRows = [];
+  sidebarRowHTML = null;
+  sidebarRendered = 0;
+  sidebarRowKeys = [];
+  box.innerHTML = `<div class="list-empty">${esc(text)}</div>`;
+  box.__k1ttyHtml = null;
+}
+
+function convHitRowHTML(r, ctx) {
+  const key = `${r.provider}:${r.cid}`;
+  const isAct = key === ctx.activeKey;
+  const isSel = multiSelectMode && selectedConvKeys.has(key);
+  const pinIco = isPinned(r.provider, r.cid) ? ico("pin", "conv-pin-ico") : "";
+  return `
+        <div class="conv-item${isAct ? " active" : ""}${isSel ? " is-selected" : ""}" data-prov="${esc(r.provider)}" data-cid="${esc(r.cid)}" data-hit-key="${esc(r.key || "")}" data-hit-kind="${esc(r.kind || "")}" role="button" tabindex="0">
+          ${multiSelectMode ? `<span class="conv-check" aria-hidden="true">${ico("check")}</span>` : ""}
+          <span class="conv-ico">${aiImg(r.provider)}</span>
+          <div class="conv-info">
+            <div class="conv-title">${pinIco}${esc(r.title || r.cid)}</div>
+            <div class="conv-snippet">${highlightSnippet(r.snippet || "", ctx.rawQ)}</div>
+            <div class="conv-meta">
+              <span>${esc(t("fulltext_hits", { n: r.hit_count || 1 }))}</span>
+              <span>${esc(fmtShortMtime(r.mtime))}</span>
+            </div>
+          </div>
+          <button class="conv-more" data-more="1" title="${ctx.actTip}" aria-label="${ctx.actTip}">
+            ${ico("more")}
+          </button>
+        </div>`;
+}
+
+function convRowHTML(c, ctx) {
+  const key = `${c.provider}:${c.id}`;
+  const isAct = key === ctx.activeKey;
+  const isSel = multiSelectMode && selectedConvKeys.has(key);
+  const pinIco = ctx.pinnedKeys.has(c) ? ico("pin", "conv-pin-ico") : "";
+  return `
+      <div class="conv-item${isAct ? " active" : ""}${isSel ? " is-selected" : ""}" data-prov="${esc(c.provider)}" data-cid="${esc(c.id)}" role="button" tabindex="0">
+        ${multiSelectMode ? `<span class="conv-check" aria-hidden="true">${ico("check")}</span>` : ""}
+        <span class="conv-ico">${aiImg(c.provider)}</span>
+        <div class="conv-info">
+          <div class="conv-title">${pinIco}${esc(c.title)}</div>
+          <div class="conv-meta">
+            <span>${fmtSize(c.size)}</span>
+            <span>${esc(fmtShortMtime(c.mtime))}</span>
+            ${c.badge ? `<span class="conv-sub">${esc(localizeBadge(c.badge))}</span>` : ""}
+          </div>
+        </div>
+        <button class="conv-more" data-more="1" title="${ctx.actTip}" aria-label="${ctx.actTip}">
+          ${ico("more")}
+        </button>
+      </div>`;
+}
+
+function renderSidebarRows(box, rows, rowHTML, ctx, keyOf) {
+  const previous = sidebarRendered;
+  const activeIndex = ctx.activeKey ? rows.findIndex((row) => keyOf(row) === ctx.activeKey) : -1;
+  const count = Math.min(rows.length, Math.max(SIDEBAR_CHUNK, previous, activeIndex + 20));
+  sidebarRows = rows;
+  sidebarRowHTML = (row) => rowHTML(row, ctx);
+  sidebarRowKeys = rows.map(keyOf);
+  sidebarRendered = count;
+  let html = "";
+  for (let i = 0; i < count; i++) html += rowHTML(rows[i], ctx);
+  setConvListHTML(box, html);
+}
+
+function appendSidebarRows() {
+  const box = $("#convList");
+  if (!box || !sidebarRowHTML || sidebarRendered >= sidebarRows.length) return;
+  const end = Math.min(sidebarRows.length, sidebarRendered + SIDEBAR_CHUNK);
+  let html = "";
+  for (let i = sidebarRendered; i < end; i++) html += sidebarRowHTML(sidebarRows[i]);
+  sidebarRendered = end;
+  box.insertAdjacentHTML("beforeend", html);
+  box.__k1ttyHtml = null;
+  syncSidebarSelection();
+  convListScrollbar?.update();
+}
+
+function maybeAppendSidebarRows() {
+  const box = $("#convList");
+  if (!box || sidebarRendered >= sidebarRows.length) return;
+  if (box.scrollTop + box.clientHeight > box.scrollHeight - 600) appendSidebarRows();
+}
+
 function renderSidebar() {
   const counts = { all: STATE.allConvs.length };
   for (const pid of PROV_ORDER) counts[pid] = 0;
@@ -3374,48 +3471,33 @@ function renderSidebar() {
   const box = $("#convList");
   const rawQ = STATE.searchQuery.trim();
   const q = rawQ.toLowerCase();
+  const queryKey = `${fullTextMode ? 1 : 0}\x1f${STATE.filterProv}\x1f${rawQ}`;
+  if (box.__k1ttyQuery !== queryKey) {
+    box.__k1ttyQuery = queryKey;
+    sidebarRendered = 0;
+  }
+  const activeKey = STATE.active ? `${STATE.active.provider}:${STATE.active.id}` : "";
+  const actTip = esc(t("actions"));
 
   if (fullTextMode) {
     if (rawQ.length < 2) {
-      box.innerHTML = `<div class="list-empty">${esc(t("fulltext_hint"))}</div>`;
+      setConvListEmpty(box, t("fulltext_hint"));
       return;
     }
     if (fullTextLoading) {
-      box.innerHTML = `<div class="list-empty">${esc(t("fulltext_searching"))}</div>`;
+      setConvListEmpty(box, t("fulltext_searching"));
       return;
     }
     const hits = fullTextResults.filter((r) => STATE.filterProv === "all" || r.provider === STATE.filterProv);
     if (!hits.length) {
-      box.innerHTML = `<div class="list-empty">${esc(t("no_dialogs"))}</div>`;
+      setConvListEmpty(box, t("no_dialogs"));
       return;
     }
-    const activeKey = STATE.active ? `${STATE.active.provider}:${STATE.active.id}` : "";
-    const actTip = esc(t("actions"));
-    box.innerHTML = hits.map((r) => {
-      const key = `${r.provider}:${r.cid}`;
-      const isAct = key === activeKey;
-      const isSel = multiSelectMode && selectedConvKeys.has(key);
-      const pinIco = isPinned(r.provider, r.cid) ? ico("pin", "conv-pin-ico") : "";
-      return `
-        <div class="conv-item${isAct ? " active" : ""}${isSel ? " is-selected" : ""}" data-prov="${esc(r.provider)}" data-cid="${esc(r.cid)}" data-hit-key="${esc(r.key || "")}" data-hit-kind="${esc(r.kind || "")}" role="button" tabindex="0">
-          ${multiSelectMode ? `<span class="conv-check" aria-hidden="true">${ico("check")}</span>` : ""}
-          <span class="conv-ico">${aiImg(r.provider)}</span>
-          <div class="conv-info">
-            <div class="conv-title">${pinIco}${esc(r.title || r.cid)}</div>
-            <div class="conv-snippet">${highlightSnippet(r.snippet || "", rawQ)}</div>
-            <div class="conv-meta">
-              <span>${esc(t("fulltext_hits", { n: r.hit_count || 1 }))}</span>
-              <span>${esc(fmtShortMtime(r.mtime))}</span>
-            </div>
-          </div>
-          <button class="conv-more" data-more="1" title="${actTip}" aria-label="${actTip}">
-            ${ico("more")}
-          </button>
-        </div>`;
-    }).join("");
+    renderSidebarRows(box, hits, convHitRowHTML, { activeKey, actTip, rawQ }, (r) => `${r.provider}:${r.cid}`);
     syncSidebarSelection();
     syncBatchBar();
     convListScrollbar?.update();
+    maybeAppendSidebarRows();
     return;
   }
 
@@ -3429,46 +3511,26 @@ function renderSidebar() {
     );
   });
 
+  const pinnedKeys = new Set();
+  for (const c of list) if (isPinned(c.provider, c.id)) pinnedKeys.add(c);
   list.sort((a, b) => {
-    const pa = isPinned(a.provider, a.id) ? 1 : 0;
-    const pb = isPinned(b.provider, b.id) ? 1 : 0;
+    const pa = pinnedKeys.has(a) ? 1 : 0;
+    const pb = pinnedKeys.has(b) ? 1 : 0;
     if (pa !== pb) return pb - pa;
     return (Number(b.mtime_ts) || 0) - (Number(a.mtime_ts) || 0);
   });
 
   if (!list.length) {
-    box.innerHTML = `<div class="list-empty">${esc(t("no_dialogs"))}</div>`;
+    setConvListEmpty(box, t("no_dialogs"));
     syncBatchBar();
     return;
   }
 
-  const activeKey = STATE.active ? `${STATE.active.provider}:${STATE.active.id}` : "";
-  const actTip = esc(t("actions"));
-  box.innerHTML = list.map((c) => {
-    const key = `${c.provider}:${c.id}`;
-    const isAct = key === activeKey;
-    const isSel = multiSelectMode && selectedConvKeys.has(key);
-    const pinIco = isPinned(c.provider, c.id) ? ico("pin", "conv-pin-ico") : "";
-    return `
-      <div class="conv-item${isAct ? " active" : ""}${isSel ? " is-selected" : ""}" data-prov="${esc(c.provider)}" data-cid="${esc(c.id)}" role="button" tabindex="0">
-        ${multiSelectMode ? `<span class="conv-check" aria-hidden="true">${ico("check")}</span>` : ""}
-        <span class="conv-ico">${aiImg(c.provider)}</span>
-        <div class="conv-info">
-          <div class="conv-title">${pinIco}${esc(c.title)}</div>
-          <div class="conv-meta">
-            <span>${fmtSize(c.size)}</span>
-            <span>${esc(fmtShortMtime(c.mtime))}</span>
-            ${c.badge ? `<span class="conv-sub">${esc(localizeBadge(c.badge))}</span>` : ""}
-          </div>
-        </div>
-        <button class="conv-more" data-more="1" title="${actTip}" aria-label="${actTip}">
-          ${ico("more")}
-        </button>
-      </div>`;
-  }).join("");
+  renderSidebarRows(box, list, convRowHTML, { activeKey, actTip, pinnedKeys }, (c) => `${c.provider}:${c.id}`);
   syncSidebarSelection();
   syncBatchBar();
   convListScrollbar?.update();
+  maybeAppendSidebarRows();
 }
 
 function syncSidebarSelection() {
@@ -3742,7 +3804,6 @@ function showOverview() {
   STATE.active = null;
   const feed = $("#chatFeed");
   if (feed) feed.innerHTML = "";
-  CODE_STORE.length = 0;
   lastPointerTarget = null;
   document.body.classList.remove("view-chat");
   if (WS_READY) rpc("set_view", "all", {}).catch(() => {});
@@ -4060,6 +4121,12 @@ async function expandFullBlock(btn) {
     }
   }
   if (!block.isConnected || STATE.active !== activeCtx) return;
+  if (fullText.length > 20000 && typeof requestAnimationFrame === "function") {
+    btn.disabled = true;
+    btn.innerHTML = `${ico("loader", "spin")}<span>${esc(t("loading_full_btn"))}</span>`;
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    if (!block.isConnected || STATE.active !== activeCtx) return;
+  }
   const isMarkdown = !isTool || body.classList.contains("is-markdown") || isThinkingItem(it);
   if (fullText.length > LARGE_PLAIN_LIMIT) {
     body.innerHTML = `<pre class="md-large-plain">${esc(fullText)}</pre>`;
@@ -4531,7 +4598,10 @@ function resetThreadTransition() {
   wrap?.removeAttribute("aria-busy");
   wrap?.removeAttribute("data-loading-kind");
   const scroll = $("#feedScroll");
-  if (scroll) scroll.inert = false;
+  if (scroll) {
+    scroll.inert = false;
+    if (scroll.style) scroll.style.overflowAnchor = "";
+  }
   if (STATE.active) STATE.active.loading = false;
   $("#toggleSysBtn")?.removeAttribute("aria-busy");
   updateThreadNoticesBtn();
@@ -4719,7 +4789,6 @@ async function commitThreadTranscript(token, turns, hasMore, { preserve = false,
   const items = Array.isArray(turns) ? transcriptItems(turns) : [];
    
    
-  CODE_STORE.length = 0;
   const template = document.createElement("template");
   const nextRows = [];
   const stateTransfers = [];
@@ -5177,12 +5246,21 @@ async function loadMore() {
     const newItems = transcriptItems(newTurns);
     const template = document.createElement("template");
     const newRows = [];
+    let sliceStart = transcriptClock();
+    let sliceCount = 0;
     for (const item of newItems) {
+      if (sliceCount >= 16 || transcriptClock() - sliceStart > 6) {
+        await yieldTranscriptWork();
+        if (token !== STATE.loadingThreadToken || STATE.active !== context || STATE.showSys !== showSys) return;
+        sliceStart = transcriptClock();
+        sliceCount = 0;
+      }
       const existingRow = feedRowMap.get(String(item.key));
       if (existingRow) {
         newRows.push(existingRow);
         continue;
       }
+      sliceCount++;
       template.innerHTML = renderItemHTML(item, context.provider);
       const next = template.content.firstElementChild;
       if (!next) continue;
@@ -5245,6 +5323,11 @@ async function loadMore() {
     }
     if (scroll) {
       scroll.scrollTop = prevTop + addedHeight;
+      const restoreAnchor = () => {
+        if (scroll.style && STATE.active === context && !context.loading) scroll.style.overflowAnchor = "";
+      };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restoreAnchor);
+      else setTimeout(restoreAnchor, 0);
     }
     if (typeof applyThreadSearchHighlights === "function") {
       const findBar = $("#threadSearchBar");
@@ -7943,15 +8026,24 @@ $("#providerTabs").addEventListener("click", (ev) => {
   selectProviderTab(b.dataset.prov);
 });
 
+let sidebarSearchTimer = 0;
 $("#searchInput").addEventListener("input", (ev) => {
   STATE.searchQuery = ev.target.value;
   const has = !!STATE.searchQuery;
   $("#searchClear").classList.toggle("hidden", !has);
   $("#searchKbd")?.classList.toggle("hidden", has);
+  if (sidebarSearchTimer) clearTimeout(sidebarSearchTimer);
+  sidebarSearchTimer = 0;
   if (fullTextMode) scheduleGlobalSearch();
-  else renderSidebar();
+  else if (STATE.allConvs.length < 150) renderSidebar();
+  else sidebarSearchTimer = setTimeout(() => {
+    sidebarSearchTimer = 0;
+    if (!fullTextMode) renderSidebar();
+  }, 80);
 });
 $("#searchClear").onclick = () => {
+  if (sidebarSearchTimer) clearTimeout(sidebarSearchTimer);
+  sidebarSearchTimer = 0;
   $("#searchInput").value = "";
   STATE.searchQuery = "";
   fullTextResults = [];
@@ -7989,6 +8081,10 @@ $("#convList").addEventListener("click", (ev) => {
     }
   });
 });
+
+$("#convList").addEventListener("scroll", () => {
+  if (sidebarRendered < sidebarRows.length) maybeAppendSidebarRows();
+}, { passive: true });
 
 $("#convList").addEventListener("keydown", (ev) => {
   if (ev.key !== "Enter" && ev.key !== " ") return;
@@ -8104,8 +8200,7 @@ document.addEventListener("click", (ev) => {
   } else if (act === "expand-full") {
     expandFullBlock(actEl);
   } else if (act === "copy-code") {
-    const code = actEl.closest(".code-wrap")?.querySelector("pre")?.textContent
-      ?? CODE_STORE[Number(actEl.dataset.codeIdx)] ?? "";
+    const code = actEl.closest(".code-wrap")?.querySelector("pre")?.textContent ?? "";
     window.K1ttyDesktop.writeText(code).then(() => {
       const orig = actEl.innerHTML;
       actEl.innerHTML = `${ico("check")}<span>${esc(t("copied"))}</span>`;
@@ -8423,7 +8518,7 @@ const selectedConvKeys = new Set();
 let lastSelectedConvKey = "";
 
 function visibleConvKeys() {
-  return $$("#convList .conv-item").map((el) => `${el.dataset.prov}:${el.dataset.cid}`);
+  return sidebarRowKeys.slice();
 }
 
 function syncBatchBar() {
@@ -8468,6 +8563,15 @@ function setMultiSelect(on) {
   syncBatchBar();
 }
 
+function applyConvSelection() {
+  for (const row of $("#convList").children) {
+    if (!row.dataset?.cid) continue;
+    const selected = multiSelectMode && selectedConvKeys.has(`${row.dataset.prov}:${row.dataset.cid}`);
+    if (row.classList.contains("is-selected") !== selected) row.classList.toggle("is-selected", selected);
+  }
+  syncBatchBar();
+}
+
 function toggleSelectConv(prov, cid, shiftRange = false) {
   const key = `${prov}:${cid}`;
   if (shiftRange && lastSelectedConvKey) {
@@ -8478,14 +8582,14 @@ function toggleSelectConv(prov, cid, shiftRange = false) {
       const [lo, hi] = a < b ? [a, b] : [b, a];
       for (let i = lo; i <= hi; i++) selectedConvKeys.add(vis[i]);
       lastSelectedConvKey = key;
-      renderSidebar();
+      applyConvSelection();
       return;
     }
   }
   if (selectedConvKeys.has(key)) selectedConvKeys.delete(key);
   else selectedConvKeys.add(key);
   lastSelectedConvKey = key;
-  renderSidebar();
+  applyConvSelection();
 }
 
 async function runBatchExport() {
@@ -8568,7 +8672,7 @@ $("#batchSelectAllBtn")?.addEventListener("click", () => {
   const allSelected = vis.length > 0 && vis.every((k) => selectedConvKeys.has(k));
   if (allSelected) vis.forEach((k) => selectedConvKeys.delete(k));
   else vis.forEach((k) => selectedConvKeys.add(k));
-  renderSidebar();
+  applyConvSelection();
 });
 $("#batchExportBtn")?.addEventListener("click", runBatchExport);
 $("#batchDeleteBtn")?.addEventListener("click", (ev) => {
@@ -8653,8 +8757,18 @@ let threadJumpSeq = 0;
 let threadFindWholeWord = false;
 let activeFindEl = null;
 let autoOpenedFindDetails = [];
+let activeFindRange = null;
+
+function findHighlightApi() {
+  return typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function" && typeof document.createRange === "function";
+}
 
 function clearThreadSearchHighlights() {
+  activeFindRange = null;
+  if (findHighlightApi()) {
+    CSS.highlights.delete("k1tty-find");
+    CSS.highlights.delete("k1tty-find-active");
+  }
   const feed = $("#chatFeed");
   if (!feed || typeof feed.querySelectorAll !== "function") return;
   const marks = feed.querySelectorAll("mark.find-hl");
@@ -8700,6 +8814,9 @@ function applyThreadSearchHighlights(query, wholeWord, activeRow) {
   const feed = $("#chatFeed");
   if (!feed || typeof feed.querySelectorAll !== "function") return;
   const bodies = feed.querySelectorAll(".msg-body, .tool-body");
+  const useApi = findHighlightApi();
+  const ranges = [];
+  const activeRanges = [];
   for (const body of bodies) {
     const isActiveRow = !!(activeRow && (activeRow === body.parentElement || activeRow.contains(body)));
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
@@ -8722,6 +8839,26 @@ function applyThreadSearchHighlights(query, wholeWord, activeRow) {
     const textNodes = [];
     let cur;
     while ((cur = walker.nextNode())) textNodes.push(cur);
+    if (useApi) {
+      for (const textNode of textNodes) {
+        const val = textNode.nodeValue;
+        rx.lastIndex = 0;
+        let m = rx.exec(val);
+        while (m) {
+          if (!m[0].length) {
+            rx.lastIndex++;
+            m = rx.exec(val);
+            continue;
+          }
+          const range = document.createRange();
+          range.setStart(textNode, m.index);
+          range.setEnd(textNode, m.index + m[0].length);
+          (isActiveRow ? activeRanges : ranges).push(range);
+          m = rx.exec(val);
+        }
+      }
+      continue;
+    }
     for (const textNode of textNodes) {
       const val = textNode.nodeValue;
       rx.lastIndex = 0;
@@ -8750,6 +8887,15 @@ function applyThreadSearchHighlights(query, wholeWord, activeRow) {
       }
       textNode.parentNode?.replaceChild(frag, textNode);
     }
+  }
+  if (useApi) {
+    const all = new Highlight();
+    for (const range of ranges) all.add(range);
+    const active = new Highlight();
+    for (const range of activeRanges) active.add(range);
+    if (ranges.length) CSS.highlights.set("k1tty-find", all);
+    if (activeRanges.length) CSS.highlights.set("k1tty-find-active", active);
+    activeFindRange = activeRanges[0] || null;
   }
 }
 
@@ -8821,10 +8967,16 @@ async function jumpToMessageKey(key, kind = "") {
     autoOpenedFindDetails = opened;
     const q = ($("#threadSearchInput")?.value || "").trim();
     if (q) applyThreadSearchHighlights(q, threadFindWholeWord, el);
-    const activeMark = el.querySelector("mark.find-hl-active");
+    const activeMark = activeFindRange || el.querySelector("mark.find-hl-active");
     const scroll = $("#feedScroll");
     if (activeMark && scroll && (el.offsetHeight > scroll.clientHeight * 0.7 || el.getBoundingClientRect().height > scroll.clientHeight * 0.7)) {
-      scrollBlockIntoView(activeMark);
+      if (activeMark === activeFindRange) {
+        const rect = activeFindRange.getBoundingClientRect();
+        const box = scroll.getBoundingClientRect();
+        scroll.scrollTop += rect.top - box.top - (scroll.clientHeight - rect.height) / 2;
+      } else {
+        scrollBlockIntoView(activeMark);
+      }
     } else {
       scrollBlockIntoView(el);
     }

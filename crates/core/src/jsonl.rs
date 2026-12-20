@@ -479,8 +479,49 @@ pub fn read_at(path: &Path, offset: u64) -> Result<Line> {
     Ok(Line { offset, raw })
 }
 pub fn reverse_lines(
+    f: File,
+    end: Option<u64>,
+    callback: impl FnMut(u64, &[u8]) -> Result<bool>,
+) -> Result<()> {
+    reverse_lines_filtered(f, end, |_| false, callback)
+}
+
+pub(crate) fn memrchr_newline(hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = LO * b'\n' as u64;
+    let mut end = hay.len();
+    while end >= 16 {
+        let a = u64::from_le_bytes(hay[end - 8..end].try_into().unwrap_or([0; 8])) ^ NL;
+        let b = u64::from_le_bytes(hay[end - 16..end - 8].try_into().unwrap_or([0; 8])) ^ NL;
+        let za = a.wrapping_sub(LO) & !a & HI;
+        let zb = b.wrapping_sub(LO) & !b & HI;
+        if za | zb != 0 {
+            return hay[end - 16..end]
+                .iter()
+                .rposition(|&c| c == b'\n')
+                .map(|p| end - 16 + p);
+        }
+        end -= 16;
+    }
+    hay[..end].iter().rposition(|&c| c == b'\n')
+}
+
+const REVERSE_HEAD_SIZE: usize = 16 * 1024;
+
+fn prepend_head(head: &mut Vec<u8>, front: &[u8], scratch: &mut Vec<u8>) {
+    let take = front.len().min(REVERSE_HEAD_SIZE);
+    scratch.clear();
+    scratch.extend_from_slice(&front[..take]);
+    let rest = REVERSE_HEAD_SIZE - take;
+    scratch.extend_from_slice(&head[..head.len().min(rest)]);
+    std::mem::swap(head, scratch);
+}
+
+pub fn reverse_lines_filtered(
     mut f: File,
     end: Option<u64>,
+    mut skip: impl FnMut(&[u8]) -> bool,
     mut callback: impl FnMut(u64, &[u8]) -> Result<bool>,
 ) -> Result<()> {
     let size = f.metadata()?.len();
@@ -491,42 +532,51 @@ pub fn reverse_lines(
     const CHUNK_SIZE: usize = 256 * 1024;
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut scratch = Vec::<u8>::new();
-    let mut fragments = Vec::<Vec<u8>>::new();
+    let mut head = Vec::<u8>::new();
+    let mut head_tmp = Vec::<u8>::new();
+    let mut pending_end: Option<u64> = None;
     while pos > 0 {
         let n = pos.min(CHUNK_SIZE as u64) as usize;
         pos -= n as u64;
         f.seek(SeekFrom::Start(pos))?;
-        let chunk = &mut buf[..n];
-        f.read_exact(chunk)?;
+        f.read_exact(&mut buf[..n])?;
         let mut e = n;
         loop {
-            if let Some(nl) = chunk[..e].iter().rposition(|&c| c == b'\n') {
-                if fragments.is_empty() {
+            let chunk = &buf[..n];
+            if let Some(nl) = memrchr_newline(&chunk[..e]) {
+                let start = pos + nl as u64 + 1;
+                if let Some(line_end) = pending_end.take() {
+                    let tail_len = e - (nl + 1);
+                    prepend_head(&mut head, &chunk[nl + 1..e], &mut head_tmp);
+                    let total = line_end - start;
+                    let mut probe: &[u8] = &head;
+                    if total as usize == probe.len() && probe.last() == Some(&b'\r') {
+                        probe = &probe[..probe.len() - 1];
+                    }
+                    if !skip(probe) {
+                        scratch.clear();
+                        scratch.reserve(total as usize);
+                        scratch.extend_from_slice(&chunk[nl + 1..e]);
+                        let rest = total as usize - tail_len;
+                        let old = scratch.len();
+                        scratch.resize(old + rest, 0);
+                        f.seek(SeekFrom::Start(pos + n as u64))?;
+                        f.read_exact(&mut scratch[old..])?;
+                        if scratch.last() == Some(&b'\r') {
+                            scratch.pop();
+                        }
+                        if !callback(start, &scratch)? {
+                            return Ok(());
+                        }
+                    }
+                    head.clear();
+                } else {
                     let mut slice = &chunk[nl + 1..e];
                     if !slice.is_empty() {
                         if slice.last() == Some(&b'\r') {
                             slice = &slice[..slice.len() - 1];
                         }
-                        if !callback(pos + nl as u64 + 1, slice)? {
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    let tail = &chunk[nl + 1..e];
-                    let cap = tail.len() + fragments.iter().map(Vec::len).sum::<usize>();
-                    scratch.clear();
-                    if scratch.capacity() < cap {
-                        scratch.reserve(cap - scratch.capacity());
-                    }
-                    scratch.extend_from_slice(tail);
-                    for frag in fragments.drain(..).rev() {
-                        scratch.extend_from_slice(&frag);
-                    }
-                    if !scratch.is_empty() {
-                        if scratch.last() == Some(&b'\r') {
-                            scratch.pop();
-                        }
-                        if !callback(pos + nl as u64 + 1, &scratch)? {
+                        if !skip(slice) && !callback(start, slice)? {
                             return Ok(());
                         }
                     }
@@ -534,27 +584,206 @@ pub fn reverse_lines(
                 e = nl;
             } else {
                 if e > 0 {
-                    fragments.push(chunk[..e].to_vec());
+                    if pending_end.is_none() {
+                        pending_end = Some(pos + e as u64);
+                        head.clear();
+                    }
+                    prepend_head(&mut head, &chunk[..e], &mut head_tmp);
                 }
                 break;
             }
         }
     }
-    if !fragments.is_empty() {
-        let cap: usize = fragments.iter().map(Vec::len).sum();
-        scratch.clear();
-        if scratch.capacity() < cap {
-            scratch.reserve(cap - scratch.capacity());
+    if let Some(line_end) = pending_end {
+        let total = line_end as usize;
+        let mut probe: &[u8] = &head;
+        if total == probe.len() && probe.last() == Some(&b'\r') {
+            probe = &probe[..probe.len() - 1];
         }
-        for frag in fragments.into_iter().rev() {
-            scratch.extend_from_slice(&frag);
+        if !skip(probe) {
+            scratch.clear();
+            scratch.resize(total, 0);
+            f.seek(SeekFrom::Start(0))?;
+            f.read_exact(&mut scratch)?;
+            if scratch.last() == Some(&b'\r') {
+                scratch.pop();
+            }
+            let _ = callback(0, &scratch)?;
         }
-        if scratch.last() == Some(&b'\r') {
-            scratch.pop();
-        }
-        let _ = callback(0, &scratch)?;
     }
     Ok(())
+}
+
+pub(crate) enum RawLen {
+    Str(usize),
+    Null,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for RawLen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawLen;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Str(v.len()))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Null)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Null)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<RawLen, E> {
+                Ok(RawLen::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<RawLen, A::Error> {
+                while seq.next_element::<Value>()?.is_some() {}
+                Ok(RawLen::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<RawLen, A::Error> {
+                while map.next_entry::<String, Value>()?.is_some() {}
+                Ok(RawLen::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+pub(crate) fn raw_ws(raw: &[u8], mut i: usize) -> usize {
+    while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+pub(crate) fn raw_string_end(raw: &[u8], i: usize) -> Option<(usize, bool)> {
+    if raw.get(i) != Some(&b'"') {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut escaped = false;
+    loop {
+        let rel = raw
+            .get(j..)?
+            .iter()
+            .position(|&b| b == b'"' || b == b'\\')?;
+        j += rel;
+        if raw[j] == b'"' {
+            return Some((j + 1, escaped));
+        }
+        escaped = true;
+        j += 2;
+    }
+}
+
+pub(crate) fn raw_skip_value(raw: &[u8], i: usize) -> Option<usize> {
+    match *raw.get(i)? {
+        b'"' => raw_string_end(raw, i).map(|(e, _)| e),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            loop {
+                let rel = raw
+                    .get(j..)?
+                    .iter()
+                    .position(|&b| matches!(b, b'"' | b'{' | b'}' | b'[' | b']'))?;
+                j += rel;
+                match raw[j] {
+                    b'"' => {
+                        j = raw_string_end(raw, j)?.0;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    _ => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            return Some(j + 1);
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        _ => {
+            let rel = raw.get(i..)?.iter().position(|&b| {
+                matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r' | b'"')
+            })?;
+            (rel > 0).then_some(i + rel)
+        }
+    }
+}
+
+pub(crate) fn raw_plain_str(raw: &[u8], v: usize) -> Option<&[u8]> {
+    let (end, escaped) = raw_string_end(raw, v)?;
+    (!escaped).then(|| &raw[v + 1..end - 1])
+}
+
+pub(crate) struct RawObject<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    started: bool,
+}
+
+impl<'a> RawObject<'a> {
+    pub(crate) fn at(raw: &'a [u8], i: usize) -> Option<Self> {
+        let i = raw_ws(raw, i);
+        (raw.get(i) == Some(&b'{')).then_some(Self {
+            raw,
+            pos: i + 1,
+            started: false,
+        })
+    }
+
+    pub(crate) fn next_field(&mut self) -> Option<Option<(&'a [u8], usize)>> {
+        let mut i = raw_ws(self.raw, self.pos);
+        if self.started {
+            match *self.raw.get(i)? {
+                b',' => i = raw_ws(self.raw, i + 1),
+                b'}' => return Some(None),
+                _ => return None,
+            }
+        } else if *self.raw.get(i)? == b'}' {
+            return Some(None);
+        }
+        self.started = true;
+        let (kend, escaped) = raw_string_end(self.raw, i)?;
+        if escaped {
+            return None;
+        }
+        let key = &self.raw[i + 1..kend - 1];
+        let colon = raw_ws(self.raw, kend);
+        if *self.raw.get(colon)? != b':' {
+            return None;
+        }
+        let v = raw_ws(self.raw, colon + 1);
+        self.raw.get(v)?;
+        self.pos = v;
+        Some(Some((key, v)))
+    }
+
+    pub(crate) fn skip(&mut self, v: usize) -> Option<()> {
+        self.pos = raw_skip_value(self.raw, v)?;
+        Some(())
+    }
 }
 pub fn turns(items: Vec<Value>) -> Vec<Value> {
     let mut out = Vec::<Value>::new();

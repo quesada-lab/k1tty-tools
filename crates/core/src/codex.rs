@@ -1,6 +1,8 @@
 use crate::{
     jsonl as j,
-    provider::{truncate_preview_item, EntryRef, OpContext, Provider, ProviderPaths},
+    provider::{
+        truncate_preview_item, EntryRef, EntrySize, OpContext, Provider, ProviderPaths, SearchHint,
+    },
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -1324,7 +1326,7 @@ impl CodexProvider {
                 if n == 0 {
                     break;
                 }
-                if codex_raw_skip_visit(&raw) {
+                if codex_visit_skip(&raw) {
                     offset += n as u64;
                     continue;
                 }
@@ -1591,11 +1593,23 @@ impl CodexProvider {
         }))
     }
 }
-impl Provider for CodexProvider {
-    fn paths(&self) -> &ProviderPaths {
-        &self.paths
-    }
-    fn visit_entries(&self, cid: &str, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> Result<()> {
+const CODEX_FIXED_LABELS: [&str; 9] = [
+    "вывод",
+    "reasoning",
+    "Вы",
+    "Codex",
+    "Инструмент",
+    "Компакция",
+    "Система",
+    "Ошибка",
+    "Прочее",
+];
+impl CodexProvider {
+    fn visit_lines(
+        &self,
+        cid: &str,
+        f: &mut dyn FnMut(usize, u64, &[u8], CodexVisitClass) -> bool,
+    ) -> Result<()> {
         let files = self.files(cid)?;
         let mut raw = Vec::new();
         for (fi, p) in files.iter().enumerate() {
@@ -1607,44 +1621,109 @@ impl Provider for CodexProvider {
                 if n == 0 {
                     break;
                 }
-                if codex_raw_skip_visit(&raw) {
-                    offset += n as u64;
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                    if let Some(it) = history_item(&v, fi, &format!("b{offset}")) {
-                        let k = j::s(&it, "kind");
-                        let raw_label = j::s(&it, "label");
-                        let subtype = if raw_label == "reasoning" {
-                            "thinking"
-                        } else {
-                            it.get("subtype").and_then(Value::as_str).unwrap_or(k)
-                        };
-                        let default_label;
-                        let label =
-                            if matches!(k, "tool" | "error" | "system") && !raw_label.is_empty() {
-                                raw_label
-                            } else {
-                                default_label = j::label(k, "Codex");
-                                &default_label
-                            };
-                        let entry = EntryRef {
-                            key: j::s(&it, "key"),
-                            kind: k,
-                            subtype,
-                            label,
-                            ts: j::s(&it, "ts"),
-                            text: j::s(&it, "text"),
-                        };
-                        if !f(entry) {
-                            return Ok(());
-                        }
-                    }
+                let class = codex_visit_class(&raw);
+                if !codex_class_skip(&raw, class) && !f(fi, offset, &raw, class) {
+                    return Ok(());
                 }
                 offset += n as u64;
             }
         }
         Ok(())
+    }
+}
+fn codex_emit_entry(
+    raw: &[u8],
+    fi: usize,
+    offset: u64,
+    f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+        return true;
+    };
+    let Some(it) = history_item(&v, fi, &format!("b{offset}")) else {
+        return true;
+    };
+    let k = j::s(&it, "kind");
+    let raw_label = j::s(&it, "label");
+    let subtype = if raw_label == "reasoning" {
+        "thinking"
+    } else {
+        it.get("subtype").and_then(Value::as_str).unwrap_or(k)
+    };
+    let default_label;
+    let label = if matches!(k, "tool" | "error" | "system") && !raw_label.is_empty() {
+        raw_label
+    } else {
+        default_label = j::label(k, "Codex");
+        &default_label
+    };
+    f(EntryRef {
+        key: j::s(&it, "key"),
+        kind: k,
+        subtype,
+        label,
+        ts: j::s(&it, "ts"),
+        text: j::s(&it, "text"),
+    })
+}
+impl Provider for CodexProvider {
+    fn paths(&self) -> &ProviderPaths {
+        &self.paths
+    }
+    fn visit_entries(&self, cid: &str, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> Result<()> {
+        self.visit_lines(cid, &mut |fi, offset, raw, _| {
+            codex_emit_entry(raw, fi, offset, f)
+        })
+    }
+    fn visit_entries_hinted(
+        &self,
+        cid: &str,
+        hint: &SearchHint<'_>,
+        f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+    ) -> Result<()> {
+        let active = !CODEX_FIXED_LABELS.iter().any(|l| (hint.text_may_match)(l));
+        self.visit_lines(cid, &mut |fi, offset, raw, class| {
+            if active
+                && matches!(class, CodexVisitClass::Response | CodexVisitClass::Tool)
+                && !(hint.raw_may_match)(raw)
+            {
+                return true;
+            }
+            codex_emit_entry(raw, fi, offset, f)
+        })
+    }
+    fn visit_entry_sizes(&self, cid: &str, f: &mut dyn FnMut(EntrySize<'_>) -> bool) -> Result<()> {
+        self.visit_lines(cid, &mut |fi, offset, raw, class| {
+            if class == CodexVisitClass::Tool {
+                if let Some((fallback_label, name, bytes)) = codex_tool_size(raw) {
+                    let key = format!("{fi}:b{offset}");
+                    let label = name.as_deref().unwrap_or(fallback_label);
+                    let subtype = if label == "reasoning" {
+                        "thinking"
+                    } else {
+                        "tool"
+                    };
+                    return f(EntrySize {
+                        key: &key,
+                        kind: "tool",
+                        subtype,
+                        label,
+                        bytes,
+                        text: None,
+                    });
+                }
+            }
+            codex_emit_entry(raw, fi, offset, &mut |e| {
+                f(EntrySize {
+                    key: e.key,
+                    kind: e.kind,
+                    subtype: e.subtype,
+                    label: e.label,
+                    bytes: e.text.len(),
+                    text: Some(e.text),
+                })
+            })
+        })
     }
     fn read_entry_text(&self, cid: &str, key: &str) -> Result<Option<String>> {
         let files = self.files(cid)?;
@@ -1940,6 +2019,41 @@ struct CodexKindProbe<'a> {
     typ: Option<Cow<'a, str>>,
     payload: Option<CodexPayloadProbe<'a>>,
 }
+fn codex_fast_skip_inner(raw: &[u8]) -> Option<bool> {
+    let mut top = j::RawObject::at(raw, 0)?;
+    let mut seen_type = false;
+    while let Some((key, v)) = top.next_field()? {
+        match key {
+            b"type" => {
+                if seen_type {
+                    return None;
+                }
+                seen_type = true;
+                let t = j::raw_plain_str(raw, v)?;
+                if t != b"response_item" && t != b"event_msg" {
+                    return Some(true);
+                }
+                top.skip(v)?;
+            }
+            b"payload" => {
+                let mut pl = j::RawObject::at(raw, v)?;
+                while let Some((pk, pv)) = pl.next_field()? {
+                    if pk == b"type" {
+                        let pt = j::raw_plain_str(raw, pv)?;
+                        return Some(pt != b"message" && pt != b"task_complete");
+                    }
+                    pl.skip(pv)?;
+                }
+                return Some(true);
+            }
+            _ => top.skip(v)?,
+        }
+    }
+    Some(true)
+}
+fn codex_raw_fast_skip(raw: &[u8]) -> bool {
+    codex_fast_skip_inner(raw).unwrap_or(false)
+}
 fn codex_raw_may_be_dialogue(raw: &[u8]) -> bool {
     let Ok(probe) = serde_json::from_slice::<CodexKindProbe>(raw) else {
         return false;
@@ -1986,9 +2100,10 @@ fn read_page(
     let mut page_bytes = 0usize;
     for fi in (0..=last).rev() {
         let mut stop = false;
-        j::reverse_lines(
+        j::reverse_lines_filtered(
             File::open(&files[fi])?,
             if fi == last { end } else { None },
+            |head| !include && codex_raw_fast_skip(head),
             |off, raw| {
                 if !include && !codex_raw_may_be_dialogue(raw) {
                     return Ok(true);
@@ -2068,7 +2183,10 @@ fn read_page_around(
             let cur_off = offset;
             offset += n as u64;
             let is_target = fi == target_fi && cur_off == target_off;
-            if !is_target && !include && !codex_raw_may_be_dialogue(&raw) {
+            if !is_target
+                && !include
+                && (codex_raw_fast_skip(&raw) || !codex_raw_may_be_dialogue(&raw))
+            {
                 continue;
             }
             let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
@@ -2111,13 +2229,14 @@ fn read_page_around(
 
     for fi in (0..=target_fi).rev() {
         let mut stop = false;
-        j::reverse_lines(
+        j::reverse_lines_filtered(
             File::open(&files[fi])?,
             if fi == target_fi {
                 Some(target_off)
             } else {
                 None
             },
+            |head| !include && codex_raw_fast_skip(head),
             |off, line_raw| {
                 if !include && !codex_raw_may_be_dialogue(line_raw) {
                     return Ok(true);
@@ -2410,6 +2529,222 @@ fn codex_raw_skip_visit(raw: &[u8]) -> bool {
         && !contains_bytes(raw, b"response_item")
         && !contains_bytes(raw, b"task_complete")
         && !contains_bytes(raw, b"turn_aborted")
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CodexVisitClass {
+    NoItem,
+    Response,
+    Tool,
+    Event,
+    Unknown,
+}
+fn codex_visit_class_inner(raw: &[u8]) -> Option<CodexVisitClass> {
+    let mut top = j::RawObject::at(raw, 0)?;
+    let mut top_type: Option<&[u8]> = None;
+    let mut payload_type: Option<&[u8]> = None;
+    while let Some((key, v)) = top.next_field()? {
+        match key {
+            b"type" => {
+                if top_type.is_some() {
+                    return None;
+                }
+                let t = j::raw_plain_str(raw, v)?;
+                if t != b"response_item" && t != b"event_msg" {
+                    return Some(CodexVisitClass::NoItem);
+                }
+                top_type = Some(t);
+                top.skip(v)?;
+            }
+            b"payload" => {
+                if payload_type.is_some() {
+                    return None;
+                }
+                let mut pl = j::RawObject::at(raw, v)?;
+                while let Some((pk, pv)) = pl.next_field()? {
+                    if pk == b"type" {
+                        payload_type = Some(j::raw_plain_str(raw, pv)?);
+                        break;
+                    }
+                    pl.skip(pv)?;
+                }
+                let pt = payload_type?;
+                if top_type.is_some() {
+                    break;
+                }
+                let known = matches!(
+                    pt,
+                    b"task_complete"
+                        | b"turn_aborted"
+                        | b"item_completed"
+                        | b"message"
+                        | b"reasoning"
+                        | b"custom_tool_call"
+                        | b"function_call"
+                        | b"custom_tool_call_output"
+                        | b"function_call_output"
+                );
+                if !known {
+                    return Some(CodexVisitClass::NoItem);
+                }
+                top.skip(v)?;
+            }
+            _ => top.skip(v)?,
+        }
+    }
+    let (tt, pt) = (top_type?, payload_type?);
+    if tt == b"event_msg" {
+        return Some(match pt {
+            b"task_complete" | b"turn_aborted" => CodexVisitClass::Event,
+            b"item_completed" => {
+                if contains_bytes(raw, b"k1tty_thinking") || contains_bytes(raw, b"\\u") {
+                    CodexVisitClass::Unknown
+                } else {
+                    CodexVisitClass::NoItem
+                }
+            }
+            _ => CodexVisitClass::NoItem,
+        });
+    }
+    Some(match pt {
+        b"message" | b"reasoning" => CodexVisitClass::Response,
+        b"custom_tool_call"
+        | b"function_call"
+        | b"custom_tool_call_output"
+        | b"function_call_output" => CodexVisitClass::Tool,
+        _ => CodexVisitClass::NoItem,
+    })
+}
+fn codex_visit_class(raw: &[u8]) -> CodexVisitClass {
+    codex_visit_class_inner(raw).unwrap_or(CodexVisitClass::Unknown)
+}
+fn codex_class_skip(raw: &[u8], class: CodexVisitClass) -> bool {
+    match class {
+        CodexVisitClass::NoItem => true,
+        CodexVisitClass::Response | CodexVisitClass::Tool | CodexVisitClass::Event => false,
+        CodexVisitClass::Unknown => codex_raw_skip_visit(raw),
+    }
+}
+fn codex_visit_skip(raw: &[u8]) -> bool {
+    codex_class_skip(raw, codex_visit_class(raw))
+}
+#[derive(Default)]
+struct CodexToolPayload {
+    typ: Option<Value>,
+    name: Option<Value>,
+    input: Option<j::RawLen>,
+    arguments: Option<j::RawLen>,
+    output: Option<j::RawLen>,
+}
+impl<'de> serde::Deserialize<'de> for CodexToolPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = CodexToolPayload;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("payload object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<CodexToolPayload, A::Error> {
+                use serde::de::Error;
+                let mut out = CodexToolPayload::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" if out.typ.is_none() => out.typ = Some(map.next_value()?),
+                        "name" if out.name.is_none() => out.name = Some(map.next_value()?),
+                        "input" if out.input.is_none() => out.input = Some(map.next_value()?),
+                        "arguments" if out.arguments.is_none() => {
+                            out.arguments = Some(map.next_value()?)
+                        }
+                        "output" if out.output.is_none() => out.output = Some(map.next_value()?),
+                        "type" | "name" | "input" | "arguments" | "output" => {
+                            return Err(A::Error::custom("duplicate field"))
+                        }
+                        _ => {
+                            map.next_value::<Value>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+struct CodexToolLine {
+    typ: Option<Value>,
+    payload: Option<CodexToolPayload>,
+}
+impl<'de> serde::Deserialize<'de> for CodexToolLine {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = CodexToolLine;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("line object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<CodexToolLine, A::Error> {
+                use serde::de::Error;
+                let mut out = CodexToolLine {
+                    typ: None,
+                    payload: None,
+                };
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" if out.typ.is_none() => out.typ = Some(map.next_value()?),
+                        "payload" if out.payload.is_none() => out.payload = Some(map.next_value()?),
+                        "type" | "payload" => return Err(A::Error::custom("duplicate field")),
+                        _ => {
+                            map.next_value::<Value>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+fn codex_tool_size(raw: &[u8]) -> Option<(&'static str, Option<String>, usize)> {
+    let line: CodexToolLine = serde_json::from_slice(raw).ok()?;
+    if line.typ.as_ref().and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    let pl = line.payload?;
+    let pt = pl.typ.as_ref().and_then(Value::as_str)?;
+    let len_of = |v: Option<&j::RawLen>| match v {
+        None | Some(j::RawLen::Null) => Some(0),
+        Some(j::RawLen::Str(n)) => Some(*n),
+        Some(j::RawLen::Other) => None,
+    };
+    match pt {
+        "custom_tool_call" | "function_call" => {
+            let bytes = match pl.input.as_ref() {
+                Some(v) => len_of(Some(v))?,
+                None => len_of(pl.arguments.as_ref())?,
+            };
+            let name = pl
+                .name
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let pt_static = if pt == "function_call" {
+                "function_call"
+            } else {
+                "custom_tool_call"
+            };
+            Some((pt_static, name, bytes))
+        }
+        "custom_tool_call_output" | "function_call_output" => {
+            Some(("вывод", None, len_of(pl.output.as_ref())?))
+        }
+        _ => None,
+    }
 }
 fn cut_candidate(path: &Path, dst: &mut File, ranges: &[CutRange], renumber: bool) -> Result<()> {
     let mut f = BufReader::with_capacity(256 * 1024, File::open(path)?);

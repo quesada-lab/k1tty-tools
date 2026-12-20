@@ -57,9 +57,23 @@
     }
   }, true);
 
-  document.addEventListener("wheel", (event) => {
+  const blockZoomWheel = (event) => {
     if (event.ctrlKey || event.metaKey) event.preventDefault();
-  }, { capture: true, passive: false });
+  };
+  let zoomGuard = false;
+  const setZoomGuard = (on) => {
+    if (on === zoomGuard) return;
+    zoomGuard = on;
+    if (on) document.addEventListener("wheel", blockZoomWheel, { capture: true, passive: false });
+    else document.removeEventListener?.("wheel", blockZoomWheel, { capture: true });
+  };
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Control" || event.key === "Meta" || event.ctrlKey || event.metaKey) setZoomGuard(true);
+  }, true);
+  document.addEventListener("keyup", (event) => {
+    if (!event.ctrlKey && !event.metaKey) setZoomGuard(false);
+  }, true);
+  window.addEventListener?.("blur", () => setZoomGuard(false));
    
   document.addEventListener("gesturestart", (event) => event.preventDefault(), { passive: false });
   document.addEventListener("gesturechange", (event) => event.preventDefault(), { passive: false });
@@ -156,7 +170,11 @@
     });
   }
 
-  nativeWindow?.onResized(() => refreshWindowState()).catch(dispatchError);
+  let resizeTimer = 0;
+  nativeWindow?.onResized(() => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(refreshWindowState, 120);
+  }).catch(dispatchError);
   nativeWindow?.onFocusChanged(({ payload }) => {
     titlebar?.classList.toggle("window-inactive", !payload);
     if (payload) refreshWindowState();

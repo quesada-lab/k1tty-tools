@@ -79,6 +79,8 @@ runInNewContext(readFileSync(new URL('../static/desktop.js', import.meta.url), '
   window: win,
   document: fakeDocument,
   console,
+  setTimeout,
+  clearTimeout,
   Uint8Array,
   CustomEvent: class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts.detail; } },
 });

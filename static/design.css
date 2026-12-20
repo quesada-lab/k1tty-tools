@@ -235,12 +235,12 @@ img, a, .topbar, .drawer-head { -webkit-user-drag: none; }
 .thread-transition-spinner { width: 14px; height: 14px; color: var(--txt-2); }
 .thread-transition-overlay.is-visible .thread-transition-spinner { animation: spinAnim 1s linear infinite; }
 .chat-wrap[aria-busy="true"][data-loading-kind="open"] .feed-scroll { pointer-events: none; }
-.feed { overflow-anchor: none; }
+.feed { overflow-anchor: auto; }
 
 
 .feed .btn { transition: transform 140ms var(--ease); }
 .feed .btn .ico, .feed .tool-block summary { transition: none; }
-.feed-scroll { scrollbar-gutter: stable; overflow-anchor: none; }
+.feed-scroll { scrollbar-gutter: stable; overflow-anchor: auto; }
 .feed.thread-swap-preparing { opacity: 1; }
 .scroll-bottom { right: 20px; bottom: 20px; z-index: 26; width: 36px !important; height: 36px !important; border-radius: 10px !important; background: var(--bg-raised); color: var(--txt-1); border: 1px solid var(--border-strong); box-shadow: none; backdrop-filter: none; }
 .scroll-bottom .ico { width: 16px; height: 16px; stroke-width: 1.5; }

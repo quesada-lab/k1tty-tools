@@ -44,6 +44,30 @@ pub struct EntryRef<'a> {
     pub text: &'a str,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EntrySize<'a> {
+    pub key: &'a str,
+    pub kind: &'a str,
+    pub subtype: &'a str,
+    pub label: &'a str,
+    pub bytes: usize,
+    pub text: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SearchHint<'a> {
+    pub token: &'a [char],
+    pub raw_may_match: &'a dyn Fn(&[u8]) -> bool,
+    pub text_may_match: &'a dyn Fn(&str) -> bool,
+}
+
+impl SearchHint<'_> {
+    pub fn shares_char(&self, s: &str) -> bool {
+        s.chars()
+            .any(|c| self.token.contains(&c) || c.to_lowercase().any(|l| self.token.contains(&l)))
+    }
+}
+
 pub fn floor_char_boundary(s: &str, max: usize) -> usize {
     if max >= s.len() {
         return s.len();
@@ -133,6 +157,27 @@ pub trait Provider: Send + Sync {
             }
         }
         Ok(())
+    }
+    fn visit_entries_hinted(
+        &self,
+        cid: &str,
+        hint: &SearchHint<'_>,
+        f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+    ) -> Result<()> {
+        let _ = hint;
+        self.visit_entries(cid, f)
+    }
+    fn visit_entry_sizes(&self, cid: &str, f: &mut dyn FnMut(EntrySize<'_>) -> bool) -> Result<()> {
+        self.visit_entries(cid, &mut |e| {
+            f(EntrySize {
+                key: e.key,
+                kind: e.kind,
+                subtype: e.subtype,
+                label: e.label,
+                bytes: e.text.len(),
+                text: Some(e.text),
+            })
+        })
     }
     fn read_entry_text(&self, _cid: &str, _key: &str) -> Result<Option<String>> {
         Ok(None)

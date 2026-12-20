@@ -491,8 +491,7 @@ summary:focus-visible,
 .conv-item {
   position: relative;
   overflow: hidden;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 54px;
+  contain: layout paint style;
   flex: none;
   display: flex;
   align-items: flex-start;
@@ -6090,6 +6089,13 @@ mark.find-hl.find-hl-active {
   background: var(--accent);
   color: #0b0e14;
   box-shadow: 0 0 0 1px var(--accent);
+}
+::highlight(k1tty-find) {
+  background-color: rgba(250, 204, 21, 0.24);
+}
+::highlight(k1tty-find-active) {
+  background-color: var(--accent);
+  color: #0b0e14;
 }
 .msg-block.find-active,
 .tool-block.find-active,

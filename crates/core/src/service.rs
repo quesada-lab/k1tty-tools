@@ -1,6 +1,9 @@
 use crate::{
     converter, deepseek, pack, process,
-    provider::{floor_char_boundary, required, valid_id, OpContext, Provider, ProviderPaths},
+    provider::{
+        floor_char_boundary, required, valid_id, EntryRef, EntrySize, OpContext, Provider,
+        ProviderPaths, SearchHint,
+    },
     storage,
 };
 use anyhow::{bail, Context, Result};
@@ -36,6 +39,29 @@ fn env_path(name: &str, default: PathBuf) -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or(default)
+}
+
+fn discover_opencode_root(home: &Path) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("OPENCODE_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    let default_root = home.join(".local/share/opencode");
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(xdg).join("opencode");
+        if candidate.join("opencode.db").is_file() {
+            return candidate;
+        }
+    }
+    if default_root.join("opencode.db").is_file() {
+        return default_root;
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(local).join("opencode");
+        if candidate.join("opencode.db").is_file() {
+            return candidate;
+        }
+    }
+    default_root
 }
 
 impl AppPaths {
@@ -121,7 +147,7 @@ impl AppPaths {
                 id: "opencode".into(),
                 name: "OpenCode".into(),
                 short: "OC".into(),
-                root: env_path("OPENCODE_DATA_DIR", home.join(".local/share/opencode")),
+                root: discover_opencode_root(&home),
                 backup_root: env_path("OPENCODE_BACKUP_ROOT", data_dir.join("backups/opencode")),
             },
         ];
@@ -394,22 +420,28 @@ impl Service {
             }
             "state" => {
                 process::snapshot_force(data["force"].as_bool().unwrap_or(false));
+                let targets: Vec<(&str, &Arc<dyn Provider>)> = PROVIDER_ORDER
+                    .iter()
+                    .filter_map(|id| self.providers.get(*id).map(|p| (*id, p)))
+                    .collect();
+                let ctx = self.context();
+                let results = parallel_map(&targets, |(_, p)| p.call("state", &data, &ctx));
                 let mut states = Map::new();
-                for id in PROVIDER_ORDER {
-                    if let Some(p) = self.providers.get(id) {
-                        states.insert(id.into(), p.call("state", &data, &self.context())?);
-                    }
+                for ((id, _), res) in targets.iter().zip(results) {
+                    states.insert((*id).into(), res?);
                 }
                 return Ok(json!({"providers":states,"settings":self.settings()}));
             }
             "convs" => {
                 let targets = self.targets(pid)?;
+                let ctx = self.context();
+                let results = parallel_map(&targets, |p| p.call(op, &data, &ctx));
                 let mut convs = Vec::new();
                 let mut errors = Map::new();
                 let mut counts = Map::new();
-                for p in targets {
+                for (p, res) in targets.iter().zip(results) {
                     let id = &p.paths().id;
-                    match p.call(op, &data, &self.context()) {
+                    match res {
                         Ok(value) => {
                             let mut list = value
                                 .as_array()
@@ -446,24 +478,33 @@ impl Service {
                 let search_gen = self.global_search_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 let limit = data["limit"].as_u64().unwrap_or(40).clamp(1, 100) as usize;
                 let ctx = self.context();
-                let mut results = Vec::new();
-                for p in self.targets(pid)? {
-                    if results.len() >= limit
-                        || self.global_search_gen.load(Ordering::Relaxed) != search_gen
-                    {
-                        break;
+                let raw_hint = RawHint::new(raw_q, &query);
+                let targets = self.targets(pid)?;
+                let found: Vec<AtomicUsize> = targets.iter().map(|_| AtomicUsize::new(0)).collect();
+                let order: Vec<usize> = (0..targets.len()).collect();
+                let live = || self.global_search_gen.load(Ordering::Relaxed) == search_gen;
+                let per_provider = parallel_map(&order, |&idx| {
+                    let p = &targets[idx];
+                    let earlier_full = || {
+                        found[..idx]
+                            .iter()
+                            .map(|c| c.load(Ordering::Relaxed))
+                            .sum::<usize>()
+                            >= limit
+                    };
+                    let mut results = Vec::new();
+                    if earlier_full() || !live() {
+                        return results;
                     }
                     let id = p.paths().id.clone();
                     let Ok(convs_val) = p.call("convs", &json!({}), &ctx) else {
-                        continue;
+                        return results;
                     };
                     let Some(convs) = convs_val.as_array() else {
-                        continue;
+                        return results;
                     };
                     for conv in convs {
-                        if results.len() >= limit
-                            || self.global_search_gen.load(Ordering::Relaxed) != search_gen
-                        {
+                        if results.len() >= limit || earlier_full() || !live() {
                             break;
                         }
                         let cid = conv["id"].as_str().unwrap_or("");
@@ -479,8 +520,8 @@ impl Service {
                         let mut first_kind = String::new();
                         let mut first_snippet: Option<String> = None;
                         let mut aborted = false;
-                        let _ = p.visit_entries(cid, &mut |entry| {
-                            if self.global_search_gen.load(Ordering::Relaxed) != search_gen {
+                        let mut visit = |entry: EntryRef<'_>| {
+                            if !live() {
                                 aborted = true;
                                 return false;
                             }
@@ -502,9 +543,10 @@ impl Service {
                                 hit_count += 1;
                             }
                             true
-                        });
+                        };
+                        let _ = visit_with_hint(p.as_ref(), cid, raw_hint.as_ref(), &mut visit);
                         if aborted {
-                            return Ok(json!({"query": raw_q, "results": []}));
+                            break;
                         }
                         if hit_count > 0 || title_hit {
                             let snippet = first_snippet.unwrap_or_else(|| trim_chars(title, 140));
@@ -519,12 +561,16 @@ impl Service {
                                 "snippet": snippet,
                                 "hit_count": hit_count.max(usize::from(title_hit))
                             }));
+                            found[idx].store(results.len(), Ordering::Relaxed);
                         }
                     }
-                }
-                if self.global_search_gen.load(Ordering::Relaxed) != search_gen {
+                    results
+                });
+                if !live() {
                     return Ok(json!({"query": raw_q, "results": []}));
                 }
+                let mut results: Vec<Value> = per_provider.into_iter().flatten().collect();
+                results.truncate(limit);
                 results.sort_by(|a, b| {
                     b["mtime_ts"]
                         .as_f64()
@@ -708,7 +754,8 @@ impl Service {
             let mut matches = VecDeque::with_capacity(250);
             let mut total_matches = 0usize;
             let mut aborted = false;
-            p.visit_entries(cid, &mut |entry| {
+            let raw_hint = RawHint::new(raw_q, &query);
+            let mut visit = |entry: EntryRef<'_>| {
                 if self.thread_search_gen.load(Ordering::Relaxed) != search_gen {
                     aborted = true;
                     return false;
@@ -738,7 +785,8 @@ impl Service {
                     }));
                 }
                 true
-            })?;
+            };
+            visit_with_hint(p.as_ref(), cid, raw_hint.as_ref(), &mut visit)?;
             if aborted || self.thread_search_gen.load(Ordering::Relaxed) != search_gen {
                 return Ok(json!({
                     "query": raw_q,
@@ -773,68 +821,11 @@ impl Service {
                     }
                 }
             }
-            let mut total_steps = 0usize;
-            let mut total_bytes = 0usize;
-            let mut dialogue_bytes = 0usize;
-            let mut dialogue_steps = 0usize;
-            let mut thinking_bytes = 0usize;
-            let mut thinking_steps = 0usize;
-            let mut tool_bytes = 0usize;
-            let mut tool_steps = 0usize;
-            let mut top5: Vec<(usize, Value)> = Vec::with_capacity(6);
-            p.visit_entries(cid, &mut |entry| {
-                total_steps += 1;
-                let bytes = entry.text.len();
-                total_bytes += bytes;
-                if matches!(entry.kind, "user" | "assistant") {
-                    dialogue_bytes += bytes;
-                    dialogue_steps += 1;
-                } else if entry.subtype == "thinking"
-                    || entry.label.eq_ignore_ascii_case("reasoning")
-                {
-                    thinking_bytes += bytes;
-                    thinking_steps += 1;
-                } else if entry.kind == "tool" {
-                    tool_bytes += bytes;
-                    tool_steps += 1;
-                }
-                if bytes >= 512 && (top5.len() < 5 || bytes > top5.last().unwrap().0) {
-                    let row = json!({
-                        "key": entry.key,
-                        "kind": entry.kind,
-                        "subtype": entry.subtype,
-                        "label": entry.label,
-                        "bytes": bytes,
-                        "tokens": (bytes + 3) / 4,
-                        "preview": collapse_preview(entry.text, 110)
-                    });
-                    top5.push((bytes, row));
-                    top5.sort_by(|a, b| b.0.cmp(&a.0));
-                    if top5.len() > 5 {
-                        top5.truncate(5);
-                    }
-                }
-                true
-            })?;
-            let heaviest: Vec<Value> = top5.into_iter().map(|(_, v)| v).collect();
-            let can_slim = matches!(pid, "claude" | "codex" | "opencode");
-            let stats = json!({
-                "provider": pid,
-                "cid": cid,
-                "total_steps": total_steps,
-                "total_bytes": total_bytes,
-                "total_tokens": (total_bytes + 3) / 4,
-                "dialogue_steps": dialogue_steps,
-                "dialogue_tokens": (dialogue_bytes + 3) / 4,
-                "thinking_steps": thinking_steps,
-                "thinking_bytes": thinking_bytes,
-                "thinking_tokens": (thinking_bytes + 3) / 4,
-                "tool_steps": tool_steps,
-                "tool_bytes": tool_bytes,
-                "tool_tokens": (tool_bytes + 3) / 4,
-                "can_slim": can_slim,
-                "heaviest": heaviest
-            });
+            let stats = match context_stats_scan(p.as_ref(), pid, cid, true)? {
+                Some(stats) => stats,
+                None => context_stats_scan(p.as_ref(), pid, cid, false)?
+                    .context("Не удалось посчитать статистику контекста.")?,
+            };
             if let Some(s) = sig {
                 let mut cache = self
                     .context_stats_cache
@@ -1217,6 +1208,252 @@ fn prune(cache: &mut BTreeMap<String, CachedPack>) {
     }
 }
 
+struct TopEntry {
+    bytes: usize,
+    key: String,
+    kind: String,
+    subtype: String,
+    label: String,
+    preview: Option<String>,
+}
+
+fn context_stats_scan(
+    p: &dyn Provider,
+    pid: &str,
+    cid: &str,
+    sized: bool,
+) -> Result<Option<Value>> {
+    let mut total_steps = 0usize;
+    let mut total_bytes = 0usize;
+    let mut dialogue_bytes = 0usize;
+    let mut dialogue_steps = 0usize;
+    let mut thinking_bytes = 0usize;
+    let mut thinking_steps = 0usize;
+    let mut tool_bytes = 0usize;
+    let mut tool_steps = 0usize;
+    let mut top5: Vec<TopEntry> = Vec::with_capacity(6);
+    let mut on_entry = |entry: EntrySize<'_>| {
+        total_steps += 1;
+        let bytes = entry.bytes;
+        total_bytes += bytes;
+        if matches!(entry.kind, "user" | "assistant") {
+            dialogue_bytes += bytes;
+            dialogue_steps += 1;
+        } else if entry.subtype == "thinking" || entry.label.eq_ignore_ascii_case("reasoning") {
+            thinking_bytes += bytes;
+            thinking_steps += 1;
+        } else if entry.kind == "tool" {
+            tool_bytes += bytes;
+            tool_steps += 1;
+        }
+        if bytes >= 512 && (top5.len() < 5 || bytes > top5.last().map_or(0, |t| t.bytes)) {
+            top5.push(TopEntry {
+                bytes,
+                key: entry.key.to_owned(),
+                kind: entry.kind.to_owned(),
+                subtype: entry.subtype.to_owned(),
+                label: entry.label.to_owned(),
+                preview: entry.text.map(|t| collapse_preview(t, 110)),
+            });
+            top5.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            if top5.len() > 5 {
+                top5.truncate(5);
+            }
+        }
+        true
+    };
+    if sized {
+        p.visit_entry_sizes(cid, &mut on_entry)?;
+    } else {
+        p.visit_entries(cid, &mut |e| {
+            on_entry(EntrySize {
+                key: e.key,
+                kind: e.kind,
+                subtype: e.subtype,
+                label: e.label,
+                bytes: e.text.len(),
+                text: Some(e.text),
+            })
+        })?;
+    }
+    let mut heaviest = Vec::with_capacity(top5.len());
+    for row in top5 {
+        let preview = match row.preview {
+            Some(preview) => preview,
+            None => match p.read_entry_text(cid, &row.key) {
+                Ok(Some(text)) if text.len() == row.bytes => collapse_preview(&text, 110),
+                _ => return Ok(None),
+            },
+        };
+        heaviest.push(json!({
+            "key": row.key,
+            "kind": row.kind,
+            "subtype": row.subtype,
+            "label": row.label,
+            "bytes": row.bytes,
+            "tokens": (row.bytes + 3) / 4,
+            "preview": preview
+        }));
+    }
+    let can_slim = matches!(pid, "claude" | "codex" | "opencode");
+    Ok(Some(json!({
+        "provider": pid,
+        "cid": cid,
+        "total_steps": total_steps,
+        "total_bytes": total_bytes,
+        "total_tokens": (total_bytes + 3) / 4,
+        "dialogue_steps": dialogue_steps,
+        "dialogue_tokens": (dialogue_bytes + 3) / 4,
+        "thinking_steps": thinking_steps,
+        "thinking_bytes": thinking_bytes,
+        "thinking_tokens": (thinking_bytes + 3) / 4,
+        "tool_steps": tool_steps,
+        "tool_bytes": tool_bytes,
+        "tool_tokens": (tool_bytes + 3) / 4,
+        "can_slim": can_slim,
+        "heaviest": heaviest
+    })))
+}
+
+struct RawHint {
+    token: Vec<char>,
+    ascii: Option<Vec<u8>>,
+    unicode: Option<SearchQuery>,
+}
+
+fn has_unsafe_unicode_escape(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rel) = raw[i..].iter().position(|&b| b == b'\\') else {
+            return false;
+        };
+        let at = i + rel;
+        if raw.get(at + 1) == Some(&b'u') {
+            let Some(hex) = raw.get(at + 2..at + 6) else {
+                return true;
+            };
+            let Some(code) = std::str::from_utf8(hex)
+                .ok()
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+            else {
+                return true;
+            };
+            if code >= 0x20 || matches!(code, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d) {
+                return true;
+            }
+            i = at + 6;
+        } else {
+            i = at + 2;
+        }
+    }
+    false
+}
+
+impl RawHint {
+    fn new(raw_q: &str, query: &SearchQuery) -> Option<Self> {
+        let mut best: Option<Vec<char>> = None;
+        for tok in raw_q.split_whitespace() {
+            let chars: Vec<char> = tok.to_lowercase().chars().collect();
+            if chars.is_empty() {
+                continue;
+            }
+            let bad = chars.iter().any(|&c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '"' | '\\' | '/' | '{' | '}' | '[' | ']' | ':' | ',')
+            });
+            let numeric = chars.iter().all(|c| "0123456789.e+-".contains(*c));
+            if bad || numeric {
+                continue;
+            }
+            if best.as_ref().map_or(true, |b| chars.len() > b.len()) {
+                best = Some(chars);
+            }
+        }
+        let token = best?;
+        if query.ascii_tokens.is_some() {
+            let bytes = token.iter().map(|&c| c as u8).collect();
+            Some(Self {
+                token,
+                ascii: Some(bytes),
+                unicode: None,
+            })
+        } else {
+            let unicode = SearchQuery::single_unicode(token.clone());
+            Some(Self {
+                token,
+                ascii: None,
+                unicode: Some(unicode),
+            })
+        }
+    }
+
+    fn text_may_match(&self, s: &str) -> bool {
+        if let Some(t) = &self.ascii {
+            return find_ascii_token(s.as_bytes(), t, 0).is_some();
+        }
+        self.unicode.as_ref().map_or(true, |q| q.matches(s))
+    }
+
+    fn raw_may_match(&self, raw: &[u8]) -> bool {
+        if has_unsafe_unicode_escape(raw) {
+            return true;
+        }
+        if let Some(t) = &self.ascii {
+            return find_ascii_token(raw, t, 0).is_some();
+        }
+        match std::str::from_utf8(raw) {
+            Ok(s) => self.unicode.as_ref().map_or(true, |q| q.matches(s)),
+            Err(_) => true,
+        }
+    }
+}
+
+fn visit_with_hint(
+    p: &dyn Provider,
+    cid: &str,
+    hint: Option<&RawHint>,
+    f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+) -> Result<()> {
+    let Some(h) = hint else {
+        return p.visit_entries(cid, f);
+    };
+    let raw_fn = |raw: &[u8]| h.raw_may_match(raw);
+    let text_fn = |s: &str| h.text_may_match(s);
+    let search_hint = SearchHint {
+        token: &h.token,
+        raw_may_match: &raw_fn,
+        text_may_match: &text_fn,
+    };
+    p.visit_entries_hinted(cid, &search_hint, f)
+}
+
+fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let f = &f;
+    thread::scope(|s| {
+        let handles: Vec<_> = items
+            .iter()
+            .map(|item| {
+                thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(s, move || f(item))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for (item, handle) in items.iter().zip(handles) {
+            let value = match handle {
+                Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                Err(_) => f(item),
+            };
+            out.push(value);
+        }
+        out
+    })
+}
+
 fn trim_chars(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -1288,6 +1525,24 @@ fn is_whole_word_match(text: &str, start: usize, end: usize) -> bool {
 impl SearchQuery {
     fn new(raw_q: &str) -> Self {
         Self::with_options(raw_q, false)
+    }
+
+    fn single_unicode(token: Vec<char>) -> Self {
+        let first_char_lower = token.first().copied().unwrap_or('\0');
+        let mut upper_it = first_char_lower.to_uppercase();
+        let u1 = upper_it.next();
+        let first_char_upper = if upper_it.next().is_none() { u1 } else { None };
+        Self {
+            ascii_tokens: None,
+            unicode_tokens: if token.is_empty() {
+                Vec::new()
+            } else {
+                vec![token]
+            },
+            first_char_lower,
+            first_char_upper,
+            whole_word: false,
+        }
     }
 
     fn with_options(raw_q: &str, whole_word: bool) -> Self {
