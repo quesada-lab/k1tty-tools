@@ -451,6 +451,15 @@ const I18N = {
     bk_total_lbl: "Итого к удалению",
     toast_bk_deleted: "Копия удалена · освобождено {size}",
     toast_all_bk_deleted: "Удалено {n} копий · освобождено {size}",
+    subagent_tag: "Субагент",
+    subagent_child_tag: "Дочерний чат",
+    subagent_linked_to: "Привязан к чату:",
+    subagent_open_parent: "Открыть чат",
+    subagent_list_label: "Вложенные чаты ({n})",
+    subagent_show_list: "Показать",
+    subagent_hide_list: "Скрыть",
+    subagent_toggle_tree: "Показать вложенные чаты",
+    subagent_count_badge: "{n} субаг.",
     bk_cleanup_done: "Очистка резервных копий завершена",
     bk_deleted_count: "Удалено копий",
     bk_freed_space: "Освобождено",
@@ -897,6 +906,15 @@ const I18N = {
     bk_total_lbl: "Разом до видалення",
     toast_bk_deleted: "Копію видалено · звільнено {size}",
     toast_all_bk_deleted: "Видалено {n} копій · звільнено {size}",
+    subagent_tag: "Субагент",
+    subagent_child_tag: "Дочірній чат",
+    subagent_linked_to: "Прив'язаний до чату:",
+    subagent_open_parent: "Відкрити чат",
+    subagent_list_label: "Вкладені чати ({n})",
+    subagent_show_list: "Показати",
+    subagent_hide_list: "Сховати",
+    subagent_toggle_tree: "Показати вкладені чати",
+    subagent_count_badge: "{n} субаг.",
     bk_cleanup_done: "Очищення резервних копій завершено",
     bk_deleted_count: "Видалено копій",
     bk_freed_space: "Звільнено",
@@ -1343,6 +1361,15 @@ const I18N = {
     bk_total_lbl: "Total to delete",
     toast_bk_deleted: "Backup deleted · freed {size}",
     toast_all_bk_deleted: "Deleted {n} backups · freed {size}",
+    subagent_tag: "Subagent",
+    subagent_child_tag: "Child chat",
+    subagent_linked_to: "Linked to chat:",
+    subagent_open_parent: "Open parent",
+    subagent_list_label: "Nested chats ({n})",
+    subagent_show_list: "Show",
+    subagent_hide_list: "Hide",
+    subagent_toggle_tree: "Toggle nested chats",
+    subagent_count_badge: "{n} sub",
     bk_cleanup_done: "Backup cleanup complete",
     bk_deleted_count: "Backups deleted",
     bk_freed_space: "Space freed",
@@ -1418,6 +1445,22 @@ function localizeKind(kind) {
     "Локальная команда": "Локальна команда",
     "Системная заметка (Meta)": "Системна нотатка (Meta)",
     "Сообщение агента (Peer)": "Повідомлення агента (Peer)",
+    "Отчёт субагента": "Звіт субагента",
+    "Вы (в ходе ответа)": "Ви (під час відповіді)",
+    "Уведомление задачи": "Сповіщення задачі",
+    "Контекст хука / сессии": "Контекст хука / сесії",
+    "Системное напоминание": "Системне нагадування",
+    "Инструкции (MEMORY / CLAUDE.md)": "Інструкції (MEMORY / CLAUDE.md)",
+    "Файл плана": "Файл плану",
+    "Режим плана": "Режим плану",
+    "Выход из режима плана": "Вихід з режиму плану",
+    "Системный промпт (snapshot)": "Системний промпт (snapshot)",
+    "Скиллы": "Скіли",
+    "Контекст сессии": "Контекст сесії",
+    "Ошибка API Claude": "Помилка API Claude",
+    "Системный промпт (base_instructions)": "Системний промпт (base_instructions)",
+    "Компакция (Codex)": "Компакція (Codex)",
+    "Настройки модели": "Налаштування моделі",
     "Уведомление Claude (Notice)": "Сповіщення Claude (Notice)",
     "Информация Claude": "Інформація Claude",
     "Рекомендация Claude": "Рекомендація Claude",
@@ -1459,6 +1502,22 @@ function localizeKind(kind) {
     "Локальная команда": "Local command",
     "Системная заметка (Meta)": "System note (Meta)",
     "Сообщение агента (Peer)": "Agent message (Peer)",
+    "Отчёт субагента": "Report from subagent",
+    "Вы (в ходе ответа)": "You (mid-turn)",
+    "Уведомление задачи": "Task notification",
+    "Контекст хука / сессии": "Hook / session context",
+    "Системное напоминание": "System reminder",
+    "Инструкции (MEMORY / CLAUDE.md)": "Instructions (MEMORY / CLAUDE.md)",
+    "Файл плана": "Plan file",
+    "Режим плана": "Plan mode",
+    "Выход из режима плана": "Exit plan mode",
+    "Системный промпт (snapshot)": "System prompt (snapshot)",
+    "Скиллы": "Skills",
+    "Контекст сессии": "Session context",
+    "Ошибка API Claude": "Claude API error",
+    "Системный промпт (base_instructions)": "System prompt (base_instructions)",
+    "Компакция (Codex)": "Compaction (Codex)",
+    "Настройки модели": "Model settings",
     "Уведомление Claude (Notice)": "Claude notice",
     "Информация Claude": "Claude info",
     "Рекомендация Claude": "Claude suggestion",
@@ -1475,6 +1534,12 @@ function localizeKind(kind) {
   };
   const m = CUR_LANG === "uk" ? mapUk : mapEn;
   if (m[kind]) return m[kind];
+  if (kind.startsWith("Отчёт субагента (")) {
+    return (CUR_LANG === "uk" ? "Звіт субагента (" : "Report from subagent (") + kind.slice("Отчёт субагента (".length);
+  }
+  if (kind.startsWith("Сообщение агента (")) {
+    return (CUR_LANG === "uk" ? "Повідомлення агента (" : "Agent message (") + kind.slice("Сообщение агента (".length);
+  }
   if (kind.startsWith("Инструмент: ")) {
     return t("tool") + ": " + kind.slice("Инструмент: ".length);
   }
@@ -2095,6 +2160,8 @@ function applyI18n() {
   } else {
     if (!STATE.active.readonlyBackup) {
       updateThreadLockBtn();
+      const activeConv = STATE.allConvs.find((c) => c.provider === STATE.active.provider && c.id === STATE.active.id);
+      renderSubagentBanner(activeConv || null);
     }
     if (STATE.active.blockedInfo && STATE.active.blockedInfo.is_blocked && !$("#unlockerCard")?.classList.contains("hidden")) {
       showUnlockerCard(STATE.active.blockedInfo, false);
@@ -3360,6 +3427,7 @@ function selectProviderTab(prov) {
 }
 
 const SIDEBAR_CHUNK = 120;
+const expandedConvTrees = new Set();
 let sidebarRows = [];
 let sidebarRowHTML = null;
 let sidebarRendered = 0;
@@ -3404,21 +3472,64 @@ function convHitRowHTML(r, ctx) {
         </div>`;
 }
 
-function convRowHTML(c, ctx) {
+function toggleConvTree(key) {
+  if (!key) return;
+  if (expandedConvTrees.has(key)) expandedConvTrees.delete(key);
+  else expandedConvTrees.add(key);
+  renderSidebar();
+}
+
+function expandConvAncestors(provider, cid) {
+  let changed = false;
+  let cur = STATE.allConvs.find((c) => c.provider === provider && c.id === cid);
+  const seen = new Set();
+  while (cur?.parent_id && !seen.has(cur.parent_id)) {
+    seen.add(cur.parent_id);
+    const pkey = `${provider}:${cur.parent_id}`;
+    if (!expandedConvTrees.has(pkey)) {
+      expandedConvTrees.add(pkey);
+      changed = true;
+    }
+    cur = STATE.allConvs.find((c) => c.provider === provider && c.id === cur.parent_id);
+  }
+  return changed;
+}
+
+function convRowHTML(entry, ctx) {
+  const c = entry.conv || entry;
+  const depth = entry.depth || 0;
+  const childCount = entry.childCount || 0;
+  const expanded = !!entry.expanded;
+  const flatSearch = !!entry.flatSearch;
   const key = `${c.provider}:${c.id}`;
   const isAct = key === ctx.activeKey;
   const isSel = multiSelectMode && selectedConvKeys.has(key);
   const pinIco = ctx.pinnedKeys.has(c) ? ico("pin", "conv-pin-ico") : "";
+  const isSub = !!c.is_subagent;
+  const subTag = isSub ? `<span class="conv-agent-tag">${esc(t("subagent_tag"))}</span>` : "";
+  const parentName = c.parent_title || c.parent_id || "";
+  const showParentLine = depth === 0 && (isSub || (flatSearch && !!c.parent_id)) && !!parentName;
+  const parentLine = showParentLine
+    ? `<div class="conv-parent" title="${esc(parentName)}">${ico("git-branch")}<span>${esc(parentName)}</span></div>`
+    : "";
+  const treeToggle = childCount > 0
+    ? `<button type="button" class="conv-tree-toggle${expanded ? " is-open" : ""}" data-tree-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}" title="${esc(t("subagent_toggle_tree"))}">${ico("chev-right")}<span>${childCount}</span></button>`
+    : "";
+  const depthAttr = depth > 0 ? ` style="--tree-depth:${Math.min(depth, 3)}"` : "";
+  const iconHtml = isSub ? ico("git-branch", "conv-sub-ico") : aiImg(c.provider);
   return `
-      <div class="conv-item${isAct ? " active" : ""}${isSel ? " is-selected" : ""}" data-prov="${esc(c.provider)}" data-cid="${esc(c.id)}" role="button" tabindex="0">
+      <div class="conv-item${isAct ? " active" : ""}${isSel ? " is-selected" : ""}${isSub ? " is-subagent" : ""}${depth > 0 ? " conv-child" : ""}"${depthAttr} data-prov="${esc(c.provider)}" data-cid="${esc(c.id)}" role="button" tabindex="0">
         ${multiSelectMode ? `<span class="conv-check" aria-hidden="true">${ico("check")}</span>` : ""}
-        <span class="conv-ico">${aiImg(c.provider)}</span>
+        <span class="conv-ico">${iconHtml}</span>
         <div class="conv-info">
           <div class="conv-title">${pinIco}${esc(c.title)}</div>
+          ${parentLine}
           <div class="conv-meta">
+            ${treeToggle}
+            ${subTag}
             <span>${fmtSize(c.size)}</span>
             <span>${esc(fmtShortMtime(c.mtime))}</span>
-            ${c.badge ? `<span class="conv-sub">${esc(localizeBadge(c.badge))}</span>` : ""}
+            ${c.badge && !isSub ? `<span class="conv-sub">${esc(localizeBadge(c.badge))}</span>` : ""}
           </div>
         </div>
         <button class="conv-more" data-more="1" title="${ctx.actTip}" aria-label="${ctx.actTip}">
@@ -3501,24 +3612,29 @@ function renderSidebar() {
     return;
   }
 
+  const subTagLower = t("subagent_tag").toLowerCase();
   const list = STATE.allConvs.filter((c) => {
     if (STATE.filterProv !== "all" && c.provider !== STATE.filterProv) return false;
     if (!q) return true;
     return (
       (c.title || "").toLowerCase().includes(q) ||
       (c.subtitle || "").toLowerCase().includes(q) ||
-      (c.id || "").toLowerCase().includes(q)
+      (c.id || "").toLowerCase().includes(q) ||
+      (c.parent_title || "").toLowerCase().includes(q) ||
+      (c.parent_id || "").toLowerCase().includes(q) ||
+      (c.agent_type || "").toLowerCase().includes(q) ||
+      (!!c.is_subagent && (subTagLower.includes(q) || "subagent".includes(q)))
     );
   });
 
   const pinnedKeys = new Set();
   for (const c of list) if (isPinned(c.provider, c.id)) pinnedKeys.add(c);
-  list.sort((a, b) => {
+  const sortConvs = (a, b) => {
     const pa = pinnedKeys.has(a) ? 1 : 0;
     const pb = pinnedKeys.has(b) ? 1 : 0;
     if (pa !== pb) return pb - pa;
     return (Number(b.mtime_ts) || 0) - (Number(a.mtime_ts) || 0);
-  });
+  };
 
   if (!list.length) {
     setConvListEmpty(box, t("no_dialogs"));
@@ -3526,7 +3642,63 @@ function renderSidebar() {
     return;
   }
 
-  renderSidebarRows(box, list, convRowHTML, { activeKey, actTip, pinnedKeys }, (c) => `${c.provider}:${c.id}`);
+  let rows;
+  if (q) {
+    list.sort(sortConvs);
+    rows = list.map((conv) => ({ conv, depth: 0, childCount: 0, expanded: false, flatSearch: true }));
+  } else {
+    const byKey = new Map();
+    for (const c of list) byKey.set(`${c.provider}:${c.id}`, c);
+    const parentOf = new Map();
+    for (const c of list) {
+      const key = `${c.provider}:${c.id}`;
+      const pkey = c.parent_id ? `${c.provider}:${c.parent_id}` : "";
+      if (pkey && pkey !== key && byKey.has(pkey)) {
+        parentOf.set(key, pkey);
+      }
+    }
+    const childrenMap = new Map();
+    const roots = [];
+    for (const c of list) {
+      const key = `${c.provider}:${c.id}`;
+      let pkey = parentOf.get(key);
+      if (pkey) {
+        let cur = pkey;
+        const seen = new Set([key]);
+        let cyclic = false;
+        while (cur) {
+          if (seen.has(cur)) {
+            cyclic = true;
+            break;
+          }
+          seen.add(cur);
+          cur = parentOf.get(cur);
+        }
+        if (cyclic) pkey = "";
+      }
+      if (pkey) {
+        if (!childrenMap.has(pkey)) childrenMap.set(pkey, []);
+        childrenMap.get(pkey).push(c);
+      } else {
+        roots.push(c);
+      }
+    }
+    roots.sort(sortConvs);
+    for (const arr of childrenMap.values()) arr.sort(sortConvs);
+    rows = [];
+    const emit = (conv, depth) => {
+      const key = `${conv.provider}:${conv.id}`;
+      const kids = childrenMap.get(key) || [];
+      const expanded = kids.length > 0 && expandedConvTrees.has(key);
+      rows.push({ conv, depth, childCount: kids.length, expanded, flatSearch: false });
+      if (expanded) {
+        for (const kid of kids) emit(kid, depth + 1);
+      }
+    };
+    for (const r of roots) emit(r, 0);
+  }
+
+  renderSidebarRows(box, rows, convRowHTML, { activeKey, actTip, pinnedKeys }, (entry) => `${entry.conv.provider}:${entry.conv.id}`);
   syncSidebarSelection();
   syncBatchBar();
   convListScrollbar?.update();
@@ -3810,7 +3982,9 @@ function showOverview() {
   history.replaceState(null, "", "#");
   $("#overviewPane").classList.remove("hidden");
   $("#chatWrap").classList.add("hidden");
+  $("#subagentBanner")?.classList.add("hidden");
   $("#backupBanner").classList.add("hidden");
+  subagentDrawerOpen = false;
   $("#threadStatusBtn").classList.add("hidden");
   $("#threadTokenPill")?.classList.add("hidden");
   $("#threadSlimBtn")?.classList.add("hidden");
@@ -4537,6 +4711,106 @@ $("#threadStatusBtn").onclick = () => {
   if (activeStatusNote) toast(activeStatusNote);
 };
 
+let subagentDrawerOpen = false;
+
+function renderSubagentBanner(conv) {
+  const banner = $("#subagentBanner");
+  if (!banner) return;
+  if (!conv) {
+    subagentDrawerOpen = false;
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+  const children = STATE.allConvs
+    .filter((c) => c.provider === conv.provider && c.parent_id === conv.id)
+    .sort((a, b) => (Number(b.mtime_ts) || 0) - (Number(a.mtime_ts) || 0));
+
+  if (conv.is_subagent || conv.parent_id) {
+    const parentId = conv.parent_id || "";
+    const parentConv = parentId
+      ? STATE.allConvs.find((c) => c.provider === conv.provider && c.id === parentId)
+      : null;
+    const parentTitle = parentConv?.title || conv.parent_title || parentId;
+    const badgeLabel = conv.is_subagent ? t("subagent_tag") : t("subagent_child_tag");
+    const typePill = conv.agent_type
+      ? `<span class="subagent-banner-type">${esc(conv.agent_type)}</span>`
+      : "";
+    const openBtn = parentConv
+      ? `<button type="button" class="btn sm" data-open-thread-prov="${esc(conv.provider)}" data-open-thread-cid="${esc(parentId)}">${ico("external")}<span>${esc(t("subagent_open_parent"))}</span></button>`
+      : "";
+    const kidsToggle = children.length
+      ? `<button type="button" class="btn sm" data-toggle-sublist="1" aria-expanded="${subagentDrawerOpen ? "true" : "false"}">${ico(subagentDrawerOpen ? "chev-up" : "chev-down")}<span>${esc(t("subagent_list_label", { n: children.length }))}</span></button>`
+      : "";
+    const kidsList = children.length && subagentDrawerOpen ? renderSubagentDrawerList(children) : "";
+    banner.innerHTML = `
+      <div class="subagent-banner-row">
+        ${ico("git-branch")}
+        <span class="subagent-banner-badge">${esc(badgeLabel)}</span>
+        ${typePill}
+        <span class="subagent-banner-muted">${esc(t("subagent_linked_to"))}</span>
+        <span class="subagent-parent-name" title="${esc(parentTitle)}">${esc(parentTitle)}</span>
+        <span class="spacer"></span>
+        ${kidsToggle}
+        ${openBtn}
+      </div>
+      ${kidsList}
+    `;
+    banner.classList.remove("hidden");
+    return;
+  }
+  if (!children.length) {
+    subagentDrawerOpen = false;
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+  const kidsList = subagentDrawerOpen ? renderSubagentDrawerList(children) : "";
+  banner.innerHTML = `
+    <div class="subagent-banner-row">
+      ${ico("git-branch")}
+      <span class="subagent-banner-muted">${esc(t("subagent_list_label", { n: children.length }))}</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn sm" data-toggle-sublist="1" aria-expanded="${subagentDrawerOpen ? "true" : "false"}">
+        ${ico(subagentDrawerOpen ? "chev-up" : "chev-down")}
+        <span>${esc(t(subagentDrawerOpen ? "subagent_hide_list" : "subagent_show_list"))}</span>
+      </button>
+    </div>
+    ${kidsList}
+  `;
+  banner.classList.remove("hidden");
+}
+
+function renderSubagentDrawerList(children) {
+  const rows = children.map((ch) => {
+    const tag = ch.is_subagent
+      ? `<span class="conv-agent-tag">${esc(t("subagent_tag"))}</span>`
+      : "";
+    return `<button type="button" class="subagent-list-row" data-open-thread-prov="${esc(ch.provider)}" data-open-thread-cid="${esc(ch.id)}" title="${esc(ch.title)}">
+      ${ico("git-branch")}
+      <span class="subagent-list-title">${esc(ch.title)}</span>
+      ${tag}
+      <span class="subagent-list-meta">${fmtSize(ch.size)} · ${esc(fmtShortMtime(ch.mtime))}</span>
+    </button>`;
+  }).join("");
+  return `<div class="subagent-list">${rows}</div>`;
+}
+
+$("#subagentBanner")?.addEventListener("click", (ev) => {
+  if (ev.target.closest("[data-toggle-sublist]")) {
+    subagentDrawerOpen = !subagentDrawerOpen;
+    const activeConv = STATE.active
+      ? STATE.allConvs.find((c) => c.provider === STATE.active.provider && c.id === STATE.active.id)
+      : null;
+    renderSubagentBanner(activeConv || null);
+    return;
+  }
+  const btn = ev.target.closest("[data-open-thread-cid]");
+  if (!btn) return;
+  subagentDrawerOpen = false;
+  openThread(btn.dataset.openThreadProv, btn.dataset.openThreadCid, { preserveSys: false });
+});
+
  
  
  
@@ -5045,6 +5319,9 @@ async function openThread(provider, cid, { preserveSys = true } = {}) {
   $("#chatWrap").classList.remove("hidden");
   document.body.classList.add("view-chat");
   $("#backupBanner").classList.add("hidden");
+  subagentDrawerOpen = false;
+  if (expandConvAncestors(provider, cid)) renderSidebar();
+  renderSubagentBanner(conv);
 
   const badge = $("#threadProvBadge");
   badge.innerHTML = aiImg(provider);
@@ -5128,6 +5405,7 @@ async function openBackupResearch(provider, backupDir, backupName, title, { pres
   $("#chatWrap").classList.remove("hidden");
   document.body.classList.add("view-chat");
   $("#backupBanner").classList.remove("hidden");
+  $("#subagentBanner")?.classList.add("hidden");
   $("#backupBannerName").textContent = backupName || "";
   syncRunningGuard();
 
@@ -8055,6 +8333,12 @@ $("#searchClear").onclick = () => {
 };
 
 $("#convList").addEventListener("click", (ev) => {
+  const treeToggle = ev.target.closest("[data-tree-toggle]");
+  if (treeToggle) {
+    ev.stopPropagation();
+    toggleConvTree(treeToggle.dataset.treeToggle);
+    return;
+  }
   const more = ev.target.closest("[data-more]");
   const item = ev.target.closest(".conv-item");
   if (!item) return;

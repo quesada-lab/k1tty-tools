@@ -1886,12 +1886,64 @@ fn auto_injected(text: &str) -> bool {
         .iter()
         .any(|p| t.starts_with(p))
 }
+fn session_meta_instructions(pl: &Value) -> String {
+    let bi = &pl["base_instructions"];
+    if let Some(s) = bi.as_str() {
+        s.to_owned()
+    } else if let Some(s) = bi.get("text").and_then(Value::as_str) {
+        s.to_owned()
+    } else {
+        String::new()
+    }
+}
+fn compacted_summary_text(pl: &Value) -> String {
+    let msg = j::s(pl, "message");
+    if !msg.trim().is_empty() {
+        return msg.to_owned();
+    }
+    let Some(arr) = pl["replacement_history"].as_array() else {
+        return String::new();
+    };
+    if arr.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for item in arr {
+        let itype = j::s(item, "type");
+        if itype == "message" {
+            let role = j::s(item, "role");
+            let txt = join_text(&item["content"]);
+            if !txt.trim().is_empty() {
+                parts.push(format!("[{role}]\n{txt}"));
+            }
+        } else if !itype.is_empty() {
+            parts.push(format!("[{itype}] {}", j::text(item)));
+        }
+    }
+    if parts.is_empty() {
+        format!("Compacted history ({} items)", arr.len())
+    } else {
+        parts.join("\n\n")
+    }
+}
 pub fn history_item(v: &Value, fi: usize, position: &str) -> Option<Value> {
     let typ = j::s(v, "type");
     let pl = &v["payload"];
     let pt = j::s(pl, "type");
     let out = json!({"key":format!("{fi}:{position}"),"ts":v.get("timestamp").cloned().unwrap_or(json!("")),"fi":fi,"line":position});
-    let extra = if typ == "event_msg" {
+    let extra = if typ == "session_meta" {
+        let txt = session_meta_instructions(pl);
+        if txt.trim().is_empty() {
+            return None;
+        }
+        json!({"kind":"system","subtype":"instructions","label":"Системный промпт (base_instructions)","text":txt})
+    } else if typ == "compacted" {
+        let txt = compacted_summary_text(pl);
+        if txt.trim().is_empty() {
+            return None;
+        }
+        json!({"kind":"system","subtype":"compact","label":"Компакция (Codex)","text":txt})
+    } else if typ == "event_msg" {
         match pt {
             "task_complete" if !pl["error"].is_null() && pl["error"] != false => {
                 let e = &pl["error"];
@@ -1941,6 +1993,16 @@ pub fn history_item(v: &Value, fi: usize, position: &str) -> Option<Value> {
             "custom_tool_call_output" | "function_call_output" => {
                 json!({"kind":"tool","label":"вывод","text":output_text(&pl["output"]),"status":pl["status"]})
             }
+            "configuration_update" => {
+                let mut obj = pl.as_object().cloned().unwrap_or_default();
+                obj.remove("type");
+                if obj.is_empty() {
+                    return None;
+                }
+                let txt = serde_json::to_string_pretty(&Value::Object(obj))
+                    .unwrap_or_else(|_| j::text(pl));
+                json!({"kind":"system","subtype":"config","label":"Настройки модели","text":txt})
+            }
             _ => return None,
         }
     } else {
@@ -1965,10 +2027,13 @@ fn entry(it: Value, writable: bool) -> Value {
         .to_owned();
     let raw_subtype = map.remove("subtype");
     let raw_label = map.remove("label");
-    let is_aborted = raw_subtype.as_ref().and_then(Value::as_str) == Some("aborted");
+    let non_editable = matches!(
+        raw_subtype.as_ref().and_then(Value::as_str),
+        Some("aborted" | "compact" | "config")
+    );
     let mut actions = Vec::new();
     if writable {
-        if matches!(k.as_str(), "user" | "assistant" | "system" | "tool") && !is_aborted {
+        if matches!(k.as_str(), "user" | "assistant" | "system" | "tool") && !non_editable {
             actions.push("edit");
         }
         if k == "user" {
@@ -2525,10 +2590,11 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 fn codex_raw_skip_visit(raw: &[u8]) -> bool {
     (contains_bytes(raw, b"token_count")
         || contains_bytes(raw, b"turn_context")
-        || contains_bytes(raw, b"session_meta"))
+        || (contains_bytes(raw, b"session_meta") && !contains_bytes(raw, b"base_instructions")))
         && !contains_bytes(raw, b"response_item")
         && !contains_bytes(raw, b"task_complete")
         && !contains_bytes(raw, b"turn_aborted")
+        && !contains_bytes(raw, b"compacted")
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CodexVisitClass {
@@ -2549,6 +2615,16 @@ fn codex_visit_class_inner(raw: &[u8]) -> Option<CodexVisitClass> {
                     return None;
                 }
                 let t = j::raw_plain_str(raw, v)?;
+                if t == b"session_meta" {
+                    return Some(if contains_bytes(raw, b"base_instructions") {
+                        CodexVisitClass::Event
+                    } else {
+                        CodexVisitClass::NoItem
+                    });
+                }
+                if t == b"compacted" {
+                    return Some(CodexVisitClass::Event);
+                }
                 if t != b"response_item" && t != b"event_msg" {
                     return Some(CodexVisitClass::NoItem);
                 }
@@ -2582,6 +2658,7 @@ fn codex_visit_class_inner(raw: &[u8]) -> Option<CodexVisitClass> {
                         | b"function_call"
                         | b"custom_tool_call_output"
                         | b"function_call_output"
+                        | b"configuration_update"
                 );
                 if !known {
                     return Some(CodexVisitClass::NoItem);
@@ -2611,6 +2688,7 @@ fn codex_visit_class_inner(raw: &[u8]) -> Option<CodexVisitClass> {
         | b"function_call"
         | b"custom_tool_call_output"
         | b"function_call_output" => CodexVisitClass::Tool,
+        b"configuration_update" => CodexVisitClass::Event,
         _ => CodexVisitClass::NoItem,
     })
 }
@@ -2780,6 +2858,14 @@ fn cut_candidate(path: &Path, dst: &mut File, ranges: &[CutRange], renumber: boo
     Ok(())
 }
 fn edit_info(v: &Value) -> Result<Value> {
+    if j::s(v, "type") == "session_meta" {
+        let old = session_meta_instructions(&v["payload"]);
+        if !old.trim().is_empty() {
+            return Ok(
+                json!({"old":old,"kind":"system","label":"Системный промпт (base_instructions)","role":null,"pt":"session_meta","mirror_events":false}),
+            );
+        }
+    }
     if j::s(v, "type") == "event_msg" && local_reasoning(&v["payload"]) {
         return Ok(
             json!({"old":local_reasoning_text(&v["payload"]),"kind":"reasoning","label":"Размышления","role":null,"pt":"reasoning","mirror_events":false}),
@@ -2920,7 +3006,15 @@ fn edit_candidate(path: &Path, dst: &mut File, offset: u64, text: &str) -> Resul
     }
     let role = j::s(&target["payload"], "role").to_string();
     let id = target["payload"]["id"].clone();
-    patch_item(&mut target["payload"], text)?;
+    if j::s(&target, "type") == "session_meta" {
+        if target["payload"]["base_instructions"].is_object() {
+            target["payload"]["base_instructions"]["text"] = json!(text);
+        } else {
+            target["payload"]["base_instructions"] = json!(text);
+        }
+    } else {
+        patch_item(&mut target["payload"], text)?;
+    }
     let mut f = BufReader::with_capacity(256 * 1024, File::open(path)?);
     let mut writer = BufWriter::with_capacity(256 * 1024, dst);
     let (mut pos, mut changed) = (0, Vec::new());
@@ -3418,5 +3512,100 @@ mod tests {
         assert_eq!(doc["meta"]["title"], "Тестовая сессия");
         assert_eq!(doc["entries"].as_array().unwrap().len(), 3);
         assert_eq!(doc["entries"][1]["subtype"], "thinking");
+    }
+    #[test]
+    fn hidden_session_meta_compacted_and_config_are_visible_and_editable() {
+        let (_d, p, path, _) = fixture();
+        let rows = [
+            json!({"ordinal":0,"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":"thread-one","cwd":"/tmp/проект","base_instructions":{"text":"You are Codex base prompt."}}}),
+            json!({"ordinal":1,"type":"response_item","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"configuration_update","reasoning":{"effort":"high"}}}),
+            json!({"ordinal":2,"type":"compacted","timestamp":"2026-01-01T00:00:02Z","payload":{"message":"Compacted summary text","replacement_history":[]}}),
+            json!({"ordinal":3,"type":"response_item","timestamp":"2026-01-01T00:00:03Z","payload":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"Привет"}]}}),
+        ];
+        fs::write(
+            &path,
+            rows.iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let dialogue = p
+            .call(
+                "entries",
+                &json!({"cid":"thread-one","limit":50,"include_tools":false}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let d_items: Vec<&Value> = dialogue["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .collect();
+        assert_eq!(d_items.len(), 1);
+        assert_eq!(d_items[0]["text"], "Привет");
+
+        let full = p
+            .call(
+                "entries",
+                &json!({"cid":"thread-one","limit":50,"include_tools":true}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let f_items: Vec<&Value> = full["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .collect();
+        let meta_item = f_items
+            .iter()
+            .find(|it| it["label"] == "Системный промпт (base_instructions)")
+            .unwrap();
+        assert_eq!(meta_item["text"], "You are Codex base prompt.");
+        assert!(f_items
+            .iter()
+            .any(|it| it["label"] == "Настройки модели"
+                && it["text"].as_str().unwrap().contains("high")));
+        assert!(
+            f_items
+                .iter()
+                .any(|it| it["label"] == "Компакция (Codex)"
+                    && it["text"] == "Compacted summary text")
+        );
+
+        let rev = p.revision("thread-one").unwrap();
+        p.call(
+            "apply_edit",
+            &json!({
+                "cid": "thread-one",
+                "key": meta_item["key"],
+                "text": "Updated Codex base prompt.",
+                "revision": rev
+            }),
+            &OpContext {
+                auto_backup: false,
+                ..OpContext::default()
+            },
+        )
+        .unwrap();
+        let after = p
+            .call(
+                "entries",
+                &json!({"cid":"thread-one","limit":50,"include_tools":true}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let updated = after["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .find(|it| it["label"] == "Системный промпт (base_instructions)")
+            .unwrap();
+        assert_eq!(updated["text"], "Updated Codex base prompt.");
     }
 }

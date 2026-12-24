@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "k1tty-core"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "k1tty-tools"
-version = "2.1.3"
+version = "2.1.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

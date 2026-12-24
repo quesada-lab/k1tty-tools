@@ -6,9 +6,10 @@ A native desktop application built with Rust + Tauri for viewing, editing, gener
 
 ![Обзор: все среды, диалоги и бэкапы (тема Graphite) / Overview: all environments, dialogues, and backups (Graphite theme)](docs/screenshots/overview.png)
 
-## Последнее обновление (v2.1.3) / Latest Update (v2.1.3)
+## Последнее обновление (v2.1.4) / Latest Update (v2.1.4)
 
 **Русский:**
+- **Дерево субагентов и скрытые системные записи (`v2.1.4`)**: в **Claude Code** добавлено отображение сессий субагентов и дочерних чатов Claude Desktop в виде сворачиваемого дерева в сайдбаре (с привязкой к родительскому чату, бейджами типа субагента и безопасным удалением без повреждения родителя); добавлен просмотр, поиск и редактирование скрытых записей Claude (`queued_command`: отчёты субагентов, сообщения во время ответа, уведомления задач; а также `hook_additional_context`, `critical_system_reminder`, `instructions`, `plan_file_reference`, `plan_mode`, `prompt_snapshot`, `invoked_skills`, `session_context`, `api_error`) и Codex (`session_meta.base_instructions`, `compacted`, `configuration_update`) при включённом `Service`.
 - **OpenCode и скорость интерфейса (`v2.1.3`)**: исправлено отображение и импорт диалогов в OpenCode (поддержка схем БД v1 `session`/`message`/`part` и v2 `session_v2`/`session_message`, выбор активного проекта без архивных, нормализация путей, обновление `time_active`, WAL checkpoint и поиск `opencode.db` через `XDG_DATA_HOME`/`LOCALAPPDATA`); ускорены интерфейс и бэкенд (плавный скролл, порционный сайдбар и `loadMore`, подсветка поиска через CSS Highlight API, параллельная загрузка провайдеров и байтовые префильтры Codex/Claude).
 - **Хотфикс генератора (`v2.1.2`)**: размышления (thinking) в сгенерированных и сконвертированных тредах Codex больше не отправляются в API без `encrypted_content` - устранена ошибка `404 Item with id 'rs_...' not found`; имена произвольных инструментов приводятся к формату `[A-Za-z0-9_-]` для Codex, OpenCode и Antigravity. Уже созданный тред чинится через «Оптимизация контекста» с опцией «Удалить размышления».
 - **Хотфикс Codex (`v2.1.1`)**: исправлены префиксы ID для `custom_tool_call` (`ctc_`) и `custom_tool_call_output` (`ctco_`) при генерации и конвертации диалогов в Codex - устранена ошибка OpenAI API `invalid_id_prefix` при отправке новых сообщений в сгенерированный тред.
@@ -18,6 +19,7 @@ A native desktop application built with Rust + Tauri for viewing, editing, gener
 - **Исправления и интерфейс**: исправлено редактирование уведомлений Claude (`Safety Classifier`, `Notice`, `isMeta`) - правка больше не превращает их в сообщения пользователя; прогресс-бар сохранения поднят поверх затемнения модальных окон; добавлены плавные переходы и верхняя полоса загрузки между диалогами; переведены системные предупреждения и ошибки бэкенда на `RU / UK / EN`.
 
 **English:**
+- **Subagent Trees & Hidden System Records (`v2.1.4`)**: added collapsible sidebar trees for **Claude Code** subagent sessions and Claude Desktop spawned child chats (linked to their parent chat with agent type badges and safe deletion without affecting the parent); added viewing, searching, and editing for hidden Claude records (`queued_command` subagent hand-back reports, mid-turn user messages, task notifications, plus `hook_additional_context`, `critical_system_reminder`, `instructions`, `plan_file_reference`, `plan_mode`, `prompt_snapshot`, `invoked_skills`, `session_context`, and `api_error`) and Codex records (`session_meta.base_instructions`, `compacted`, `configuration_update`) when `Service` is enabled.
 - **OpenCode Fix & Speedups (`v2.1.3`)**: fixed OpenCode dialogue visibility and import across both v1 (`session`/`message`/`part`) and v2 (`session_v2`/`session_message`) schemas, skipping archived projects, normalizing worktree paths, bumping `time_active`, checkpointing WAL, and discovering `opencode.db` via `XDG_DATA_HOME`/`LOCALAPPDATA`; sped up UI and backend (smooth scroll, incremental sidebar and `loadMore`, CSS Highlight API search highlights, parallel provider loading, and Codex/Claude byte prefilters).
 - **Generator Hotfix (`v2.1.2`)**: thinking in generated and converted Codex threads is no longer sent to the API without `encrypted_content`, fixing `404 Item with id 'rs_...' not found`; custom tool names are normalized to `[A-Za-z0-9_-]` for Codex, OpenCode, and Antigravity. Existing threads can be repaired via Context Optimizer with "Remove thinking".
 - **Codex Hotfix (`v2.1.1`)**: fixed ID prefixes for `custom_tool_call` (`ctc_`) and `custom_tool_call_output` (`ctco_`) when generating or converting dialogues into Codex, resolving the OpenAI API `invalid_id_prefix` error when sending follow-up messages.
@@ -146,21 +148,21 @@ Pre-built installers for all platforms are published automatically in [GitHub Re
 
 ### Windows
 
-1. Скачайте `K1tty Tools_2.1.3_x64-setup.exe` (или `.msi`) со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
+1. Скачайте `K1tty Tools_2.1.4_x64-setup.exe` (или `.msi`) со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
 2. Запустите установщик. Если появится окно Windows SmartScreen (сборка без платной цифровой подписи), нажмите **«Подробнее» -> «Выполнить в любом случае»**.
 
-1. Download `K1tty Tools_2.1.3_x64-setup.exe` (or `.msi`) from [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
+1. Download `K1tty Tools_2.1.4_x64-setup.exe` (or `.msi`) from [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
 2. Run the installer. If Windows SmartScreen appears (unsigned open-source build), click **More info -> Run anyway**.
 
 ### macOS (Apple Silicon & Intel)
 
-1. Скачайте универсальный образ `K1tty Tools_2.1.3_universal.dmg` со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases) и перетащите приложение в `Applications`.
+1. Скачайте универсальный образ `K1tty Tools_2.1.4_universal.dmg` со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases) и перетащите приложение в `Applications`.
 2. Так как сборка не нотаризована в Apple, при первом запуске снимите флаг карантина:
    ```bash
    xattr -cr "/Applications/K1tty Tools.app"
    ```
 
-1. Download the universal `K1tty Tools_2.1.3_universal.dmg` from [Releases](https://github.com/quesada-lab/k1tty-tools/releases) and drag the app into `Applications`.
+1. Download the universal `K1tty Tools_2.1.4_universal.dmg` from [Releases](https://github.com/quesada-lab/k1tty-tools/releases) and drag the app into `Applications`.
 2. Since the build is not notarized with Apple, clear the quarantine attribute before the first launch:
    ```bash
    xattr -cr "/Applications/K1tty Tools.app"

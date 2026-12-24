@@ -59,12 +59,15 @@ impl ClaudeProvider {
         n == "sandbox" || n == "claude_sandbox" || n.contains("test")
     }
     fn files(&self) -> Vec<PathBuf> {
-        j::paths(&self.projects(), "jsonl")
+        let projects = self.projects();
+        j::paths(&projects, "jsonl")
             .into_iter()
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.') && !n.contains(".tmp."))
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    !n.starts_with('.')
+                        && !n.contains(".tmp.")
+                        && !(n == "journal.jsonl" && subagent_info(&projects, p).is_some())
+                })
             })
             .collect()
     }
@@ -81,18 +84,23 @@ impl ClaudeProvider {
                 return Ok(p);
             }
         }
+        let projects = self.projects();
         let files = self.files();
         let mut found = None;
+        let mut fallback = None;
         let mut cache = self.path_cache.lock().unwrap_or_else(|e| e.into_inner());
         for p in files {
-            if let Some(stem) = p.file_stem().and_then(|n| n.to_str()) {
-                if stem == cid {
-                    found = Some(p.clone());
-                }
-                cache.insert(stem.to_owned(), p);
+            let key = session_cid(&projects, &p);
+            if key == cid {
+                found = Some(p.clone());
+            } else if fallback.is_none() && p.file_stem().and_then(|n| n.to_str()) == Some(cid) {
+                fallback = Some(p.clone());
             }
+            cache.insert(key, p);
         }
-        found.with_context(|| format!("Файл сессии {cid} не найден"))
+        found
+            .or(fallback)
+            .with_context(|| format!("Файл сессии {cid} не найден"))
     }
     fn running(&self) -> Vec<String> {
         crate::process::snapshot()
@@ -120,21 +128,23 @@ impl ClaudeProvider {
         }
         Ok(None)
     }
-    fn find_desktop_sessions(&self, cid: &str) -> Vec<PathBuf> {
+    fn desktop_session_files(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
         if self.test_mode() {
-            return Vec::new();
+            let local_test = self.paths.root.join("claude-code-sessions");
+            if local_test.is_dir() {
+                roots.push(local_test);
+            }
+        } else if let Some(home) = dirs::home_dir() {
+            roots.extend([
+                home.join("AppData").join("Local").join("Claude-Data"),
+                home.join("AppData").join("Roaming").join("Claude"),
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Claude"),
+                home.join(".config").join("Claude"),
+            ]);
         }
-        let Some(home) = dirs::home_dir() else {
-            return Vec::new();
-        };
-        let roots = [
-            home.join("AppData").join("Local").join("Claude-Data"),
-            home.join("AppData").join("Roaming").join("Claude"),
-            home.join("Library")
-                .join("Application Support")
-                .join("Claude"),
-            home.join(".config").join("Claude"),
-        ];
         let mut out = Vec::new();
         for root in roots {
             if !root.is_dir() {
@@ -182,12 +192,60 @@ impl ClaudeProvider {
                 {
                     continue;
                 }
-                if let Ok(v) = j::load_json(path) {
-                    if j::s(&v, "cliSessionId") == cid {
-                        out.push(path.to_path_buf());
-                    }
+                out.push(path.to_path_buf());
+            }
+        }
+        out
+    }
+    fn find_desktop_sessions(&self, cid: &str) -> Vec<PathBuf> {
+        if self.test_mode() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for path in self.desktop_session_files() {
+            if let Ok(v) = j::load_json(&path) {
+                if j::s(&v, "cliSessionId") == cid {
+                    out.push(path);
                 }
             }
+        }
+        out
+    }
+    fn load_desktop_tree(&self) -> HashMap<String, (String, Option<String>)> {
+        let mut local_to_cli = HashMap::<String, String>::new();
+        let mut raw = Vec::<(String, String, Option<String>)>::new();
+        for path in self.desktop_session_files() {
+            let Ok(v) = j::load_json(&path) else {
+                continue;
+            };
+            let cli = j::s(&v, "cliSessionId").trim().to_owned();
+            if cli.is_empty() {
+                continue;
+            }
+            let local = j::s(&v, "sessionId").trim().to_owned();
+            if !local.is_empty() {
+                local_to_cli.insert(local, cli.clone());
+            }
+            let title = j::s(&v, "title")
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let parent_local = Some(j::s(&v, "displayParentSessionId").trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    Some(j::s(&v["spawnedFrom"], "sessionId").trim()).filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned);
+            raw.push((cli, title, parent_local));
+        }
+        let mut out = HashMap::new();
+        for (cli, title, parent_local) in raw {
+            let parent_cli = parent_local
+                .and_then(|pl| local_to_cli.get(&pl).cloned())
+                .filter(|p| p != &cli);
+            out.insert(cli, (title, parent_cli));
         }
         out
     }
@@ -235,22 +293,33 @@ impl ClaudeProvider {
                 }
             }
         }
+        let projects = self.projects();
         let files = self.files();
         {
             let mut cache = self.path_cache.lock().unwrap_or_else(|e| e.into_inner());
             for p in &files {
-                if let Some(stem) = p.file_stem().and_then(|n| n.to_str()) {
-                    cache.insert(stem.to_owned(), p.clone());
-                }
+                cache.insert(session_cid(&projects, p), p.clone());
             }
         }
-        let mut list = Vec::new();
+        let mut main_files = Vec::new();
+        let mut sub_files = Vec::new();
         for p in files {
-            let cid = p
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            if let Some(info) = subagent_info(&projects, &p) {
+                sub_files.push((p, info));
+            } else {
+                main_files.push(p);
+            }
+        }
+        let desktop_tree = self.load_desktop_tree();
+        let mut subagent_counts = HashMap::<String, usize>::new();
+        for (_, (parent_id, _)) in &sub_files {
+            *subagent_counts.entry(parent_id.clone()).or_insert(0) += 1;
+        }
+        let mut parent_titles = HashMap::<String, String>::new();
+        let mut list = Vec::with_capacity(main_files.len() + sub_files.len());
+        let main_start = list.len();
+        for p in main_files {
+            let cid = session_cid(&projects, &p);
             let slug = p
                 .parent()
                 .unwrap_or(Path::new(""))
@@ -287,20 +356,135 @@ impl ClaudeProvider {
                 pair
             };
             let custom = p.parent().unwrap().join(&cid).join("custom-title.json");
+            let desktop_title = desktop_tree
+                .get(&cid)
+                .map(|(t, _)| t.as_str())
+                .filter(|t| !t.is_empty())
+                .map(|t| j::truncate(t, 100));
             let title = j::load_json(&custom)
                 .ok()
                 .map(|v| j::s(&v, "customTitle").to_string())
                 .filter(|t| !t.is_empty())
+                .or(desktop_title)
                 .or_else(|| titles.get(&cid).cloned())
                 .or_else(|| (!file_title.is_empty()).then_some(file_title))
                 .unwrap_or_else(|| format!("Сессия {}", j::truncate(&cid, 8)));
+            parent_titles.insert(cid.clone(), title.clone());
             let project = if !cwd.is_empty() {
                 cwd
             } else {
                 decode_slug(&slug)
             };
             let badge = project.rsplit(['/', '\\']).next().unwrap_or("");
-            list.push(json!({"provider":"claude","id":cid,"title":title,"subtitle":project,"badge":if badge.is_empty(){"CL".to_string()}else{j::truncate(badge,16)},"size":file_len,"mtime":j::display_time(ts),"mtime_ts":ts,"writable":true}));
+            let mut item = json!({"provider":"claude","id":cid,"title":title,"subtitle":project,"badge":if badge.is_empty(){"CL".to_string()}else{j::truncate(badge,16)},"size":file_len,"mtime":j::display_time(ts),"mtime_ts":ts,"writable":true});
+            if let Some(&cnt) = subagent_counts.get(&cid) {
+                if cnt > 0 {
+                    item["subagent_count"] = json!(cnt);
+                }
+            }
+            list.push(item);
+        }
+        let main_end = list.len();
+        for item in &mut list[main_start..main_end] {
+            let cid = j::s(item, "id").to_owned();
+            if let Some((_, Some(parent_id))) = desktop_tree.get(&cid) {
+                if parent_titles.contains_key(parent_id) {
+                    let mut cur = parent_id.as_str();
+                    let mut cycle = false;
+                    let mut seen = HashSet::new();
+                    seen.insert(cid.as_str());
+                    while seen.insert(cur) {
+                        if let Some((_, Some(next))) = desktop_tree.get(cur) {
+                            cur = next.as_str();
+                        } else {
+                            break;
+                        }
+                    }
+                    if cur == cid {
+                        cycle = true;
+                    }
+                    if !cycle {
+                        item["parent_id"] = json!(parent_id);
+                        if let Some(pt) = parent_titles.get(parent_id) {
+                            item["parent_title"] = json!(pt);
+                        }
+                    }
+                }
+            }
+        }
+        for (p, (parent_id, proj_slug)) in sub_files {
+            let cid = session_cid(&projects, &p);
+            let stem = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let meta = p.metadata()?;
+            let file_len = meta.len();
+            let mtime_dur = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let mtime_nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
+            let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
+            let cached = self
+                .title_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&p)
+                .and_then(|(l, m, t, c)| {
+                    (*l == file_len && *m == mtime_nanos).then(|| (t.clone(), c.clone()))
+                });
+            let (file_title, cwd) = if let Some(pair) = cached {
+                pair
+            } else {
+                let pair = extract_title(&p);
+                self.title_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        p.clone(),
+                        (file_len, mtime_nanos, pair.0.clone(), pair.1.clone()),
+                    );
+                pair
+            };
+            let (meta_desc, agent_type) = subagent_meta(&p);
+            let title = if !meta_desc.is_empty() {
+                j::truncate(&meta_desc, 100)
+            } else if !file_title.is_empty() {
+                file_title
+            } else {
+                format!("Субагент {}", j::truncate(&stem, 14))
+            };
+            let parent_title = parent_titles
+                .get(&parent_id)
+                .cloned()
+                .or_else(|| titles.get(&parent_id).cloned())
+                .unwrap_or_else(|| j::truncate(&parent_id, 12));
+            let project = if !cwd.is_empty() {
+                cwd
+            } else {
+                decode_slug(&proj_slug)
+            };
+            let badge = project.rsplit(['/', '\\']).next().unwrap_or("");
+            let mut item = json!({
+                "provider": "claude",
+                "id": cid,
+                "title": title,
+                "subtitle": project,
+                "badge": if badge.is_empty() { "CL".to_string() } else { j::truncate(badge, 16) },
+                "size": file_len,
+                "mtime": j::display_time(ts),
+                "mtime_ts": ts,
+                "writable": true,
+                "is_subagent": true,
+                "parent_id": parent_id,
+                "parent_title": parent_title
+            });
+            if !agent_type.is_empty() {
+                item["agent_type"] = json!(agent_type);
+            }
+            list.push(item);
         }
         list.sort_by(|a, b| {
             b["mtime_ts"]
@@ -1096,20 +1280,28 @@ impl ClaudeProvider {
             None
         };
         ctx.phase("cut");
+        let is_sub = subagent_info(&self.projects(), &path).is_some();
         drop(guard);
         fs::remove_file(&path)?;
         self.invalidate_paths(Some(cid));
-        let sub = path.parent().unwrap().join(cid);
-        if sub.is_dir() {
-            fs::remove_dir_all(sub)?;
-        }
-        if self.history().is_file() {
-            let lines = j::read_lines(&self.history())?;
-            let kept: Vec<_> = lines
-                .into_iter()
-                .filter(|l| !l.obj().is_ok_and(|v| j::s(&v, "sessionId") == cid))
-                .collect();
-            j::atomic_write(&self.history(), &j::write_lines(&kept))?;
+        if is_sub {
+            let meta = path.with_extension("meta.json");
+            if meta.is_file() {
+                let _ = fs::remove_file(meta);
+            }
+        } else {
+            let sub = path.parent().unwrap().join(cid);
+            if sub.is_dir() {
+                fs::remove_dir_all(sub)?;
+            }
+            if self.history().is_file() {
+                let lines = j::read_lines(&self.history())?;
+                let kept: Vec<_> = lines
+                    .into_iter()
+                    .filter(|l| !l.obj().is_ok_and(|v| j::s(&v, "sessionId") == cid))
+                    .collect();
+                j::atomic_write(&self.history(), &j::write_lines(&kept))?;
+            }
         }
         if !self.test_mode() {
             for p in self.find_desktop_sessions(cid) {
@@ -1594,7 +1786,7 @@ impl ClaudeProvider {
         }))
     }
 }
-const CLAUDE_FIXED_TEXTS: [&str; 19] = [
+const CLAUDE_FIXED_TEXTS: [&str; 32] = [
     "Conversation compacted",
     "Результат инструмента",
     "Уведомление безопасности (Safety Classifier)",
@@ -1602,6 +1794,19 @@ const CLAUDE_FIXED_TEXTS: [&str; 19] = [
     "Локальная команда",
     "Сообщение агента (Peer)",
     "Системная заметка (Meta)",
+    "Отчёт субагента",
+    "Вы (в ходе ответа)",
+    "Уведомление задачи",
+    "Контекст хука / сессии",
+    "Системное напоминание",
+    "Инструкции (MEMORY / CLAUDE.md)",
+    "Файл плана",
+    "Режим плана",
+    "Выход из режима плана",
+    "Системный промпт (snapshot)",
+    "Скиллы",
+    "Контекст сессии",
+    "Ошибка API Claude",
     "Вы",
     "Claude",
     "Размышления (thinking)",
@@ -1615,7 +1820,13 @@ const CLAUDE_FIXED_TEXTS: [&str; 19] = [
     "Ошибка",
     "Прочее",
 ];
-const CLAUDE_LABEL_PARTS: [&str; 3] = ["Вывод (", ")", "Команда: "];
+const CLAUDE_LABEL_PARTS: [&str; 5] = [
+    "Вывод (",
+    ")",
+    "Команда: ",
+    "Отчёт субагента (",
+    "Сообщение агента (",
+];
 
 impl ClaudeProvider {
     fn visit_lines(&self, cid: &str, f: &mut dyn FnMut(u64, &[u8]) -> bool) -> Result<()> {
@@ -2148,6 +2359,20 @@ fn system_text_raw(v: &Value) -> String {
         j::text(&v["message"]["content"])
     } else if !v["message"].is_null() {
         j::text(&v["message"])
+    } else if j::s(v, "subtype") == "api_error" {
+        let formatted = j::s(&v["error"], "formatted");
+        if !formatted.trim().is_empty() {
+            formatted.to_owned()
+        } else {
+            let msg = j::s(&v["error"], "message");
+            if !msg.trim().is_empty() {
+                msg.to_owned()
+            } else if !v["error"].is_null() {
+                j::text(&v["error"])
+            } else {
+                String::new()
+            }
+        }
     } else {
         String::new()
     }
@@ -2271,6 +2496,47 @@ fn make_system_notice(cid: &str, lines: &[j::Line], kind: &str, text: &str) -> R
     Ok(row)
 }
 
+fn subagent_info(projects_root: &Path, path: &Path) -> Option<(String, String)> {
+    let rel = path.strip_prefix(projects_root).ok()?;
+    let comps: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if comps.len() >= 4 && comps[2] == "subagents" {
+        Some((comps[1].to_owned(), comps[0].to_owned()))
+    } else {
+        None
+    }
+}
+
+fn session_cid(projects_root: &Path, path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if let Some((parent_id, _)) = subagent_info(projects_root, path) {
+        format!("{parent_id}__{stem}")
+    } else {
+        stem
+    }
+}
+
+fn subagent_meta(path: &Path) -> (String, String) {
+    let meta = path.with_extension("meta.json");
+    let Ok(v) = j::load_json(&meta) else {
+        return (String::new(), String::new());
+    };
+    let desc = j::s(&v, "description")
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let agent_type = j::s(&v, "agentType").trim().to_owned();
+    (desc, agent_type)
+}
+
 fn decode_slug(slug: &str) -> String {
     let b = slug.as_bytes();
     if b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b"--" {
@@ -2374,6 +2640,266 @@ fn clean_human(c: &Value) -> (String, Option<String>) {
         (String::new(), None)
     }
 }
+fn attachment_rendered_text(v: &Value) -> String {
+    v.get("rendered")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("content").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default()
+}
+fn join_str_or_array(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_owned();
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    String::new()
+}
+fn attachment_info(v: &Value) -> Option<(&'static str, &'static str, String, String)> {
+    if j::s(v, "type") != "attachment" {
+        return None;
+    }
+    let att = &v["attachment"];
+    match j::s(att, "type") {
+        "queued_command" => {
+            let origin = &att["origin"];
+            let okind = j::s(origin, "kind");
+            let prompt = j::s(att, "prompt");
+            if okind == "peer" || prompt.contains("<agent-message") {
+                let name = j::s(origin, "name");
+                let is_handback =
+                    origin["handback"] == true || prompt.contains("[Subagent hand-back]");
+                let report = j::s(origin, "handbackReportText");
+                let body = j::s(origin, "body");
+                let text = if !report.trim().is_empty() {
+                    report
+                } else if !body.trim().is_empty() {
+                    body
+                } else {
+                    prompt
+                };
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let label = if is_handback {
+                    if name.is_empty() {
+                        "Отчёт субагента".into()
+                    } else {
+                        format!("Отчёт субагента ({name})")
+                    }
+                } else if name.is_empty() {
+                    "Сообщение агента (Peer)".into()
+                } else {
+                    format!("Сообщение агента ({name})")
+                };
+                return Some(("system", "notice", label, text.to_owned()));
+            }
+            if okind == "human" || att["humanTurn"] == true {
+                if prompt.trim().is_empty() {
+                    return None;
+                }
+                return Some((
+                    "user",
+                    "prompt",
+                    "Вы (в ходе ответа)".into(),
+                    prompt.to_owned(),
+                ));
+            }
+            if okind == "task-notification" || j::s(att, "commandMode") == "task-notification" {
+                if prompt.trim().is_empty() {
+                    return None;
+                }
+                return Some((
+                    "system",
+                    "notice",
+                    "Уведомление задачи".into(),
+                    prompt.to_owned(),
+                ));
+            }
+            None
+        }
+        "hook_additional_context" => {
+            let text = join_str_or_array(&att["content"]);
+            let text = if !text.trim().is_empty() {
+                text
+            } else {
+                attachment_rendered_text(v)
+            };
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(("system", "notice", "Контекст хука / сессии".into(), text))
+        }
+        "critical_system_reminder" => {
+            let text = join_str_or_array(&att["content"]);
+            let text = if !text.trim().is_empty() {
+                text
+            } else {
+                attachment_rendered_text(v)
+            };
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(("system", "notice", "Системное напоминание".into(), text))
+        }
+        "instructions" => {
+            let text = att["files"]
+                .as_array()
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|f| {
+                            let content = j::s(f, "content");
+                            let path = j::s(f, "path");
+                            let ftype = j::s(f, "type");
+                            if content.trim().is_empty() && path.is_empty() {
+                                return None;
+                            }
+                            if path.is_empty() {
+                                Some(content.to_owned())
+                            } else if ftype.is_empty() {
+                                Some(format!("{path}\n{content}"))
+                            } else {
+                                Some(format!("[{ftype}] {path}\n{content}"))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                })
+                .unwrap_or_default();
+            let text = if !text.trim().is_empty() {
+                text
+            } else {
+                attachment_rendered_text(v)
+            };
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some((
+                "system",
+                "notice",
+                "Инструкции (MEMORY / CLAUDE.md)".into(),
+                text,
+            ))
+        }
+        "plan_file_reference" => {
+            let plan = j::s(att, "planContent");
+            let path = j::s(att, "planFilePath");
+            let text = if !plan.trim().is_empty() {
+                plan.to_owned()
+            } else if !path.trim().is_empty() {
+                path.to_owned()
+            } else {
+                attachment_rendered_text(v)
+            };
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(("system", "notice", "Файл плана".into(), text))
+        }
+        "plan_mode" | "plan_mode_exit" => {
+            let is_exit = j::s(att, "type") == "plan_mode_exit";
+            let rendered = attachment_rendered_text(v);
+            let path = j::s(att, "planFilePath");
+            let text = if !rendered.trim().is_empty() {
+                rendered
+            } else if !path.trim().is_empty() {
+                path.to_owned()
+            } else {
+                return None;
+            };
+            Some((
+                "system",
+                "notice",
+                if is_exit {
+                    "Выход из режима плана".into()
+                } else {
+                    "Режим плана".into()
+                },
+                text,
+            ))
+        }
+        "prompt_snapshot" => {
+            let text = join_str_or_array(&att["systemPrompt"]);
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some((
+                "system",
+                "notice",
+                "Системный промпт (snapshot)".into(),
+                text,
+            ))
+        }
+        "invoked_skills" => {
+            let text = att["skills"]
+                .as_array()
+                .map(|skills| {
+                    skills
+                        .iter()
+                        .filter_map(|sk| {
+                            let name = j::s(sk, "name");
+                            let content = j::s(sk, "content");
+                            if name.is_empty() && content.trim().is_empty() {
+                                return None;
+                            }
+                            if name.is_empty() {
+                                Some(content.to_owned())
+                            } else {
+                                Some(format!("# {name}\n{content}"))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                })
+                .unwrap_or_default();
+            let text = if !text.trim().is_empty() {
+                text
+            } else {
+                attachment_rendered_text(v)
+            };
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(("system", "notice", "Скиллы".into(), text))
+        }
+        "session_context" => {
+            let rendered = attachment_rendered_text(v);
+            let text = if !rendered.trim().is_empty() {
+                rendered
+            } else if let Some(obj) = att["context"].as_object() {
+                obj.iter()
+                    .filter_map(|(k, val)| {
+                        let s = val
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| j::text(val));
+                        (!s.trim().is_empty()).then(|| format!("{k}: {s}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::new()
+            };
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(("system", "notice", "Контекст сессии".into(), text))
+        }
+        _ => None,
+    }
+}
 pub fn history_item(v: &Value, offset: u64) -> Option<Value> {
     let base = json!({"key":format!("b{offset}"),"uuid":v["uuid"],"parent_uuid":v["parentUuid"],"offset":offset,"ts":v.get("timestamp").cloned().unwrap_or(json!(""))});
     let typ = j::s(v, "type");
@@ -2465,6 +2991,11 @@ pub fn history_item(v: &Value, offset: u64) -> Option<Value> {
             let raw = system_text_raw(v);
             if j::s(v, "subtype") == "compact_boundary" {
                 json!({"kind":"compact","subtype":"compact_boundary","label":"Компакция","text":if raw.is_empty(){"Conversation compacted"}else{&raw}})
+            } else if j::s(v, "subtype") == "api_error" {
+                if raw.trim().is_empty() {
+                    return None;
+                }
+                json!({"kind":"error","subtype":"api_error","label":"Ошибка API Claude","text":raw})
             } else {
                 if raw.trim().is_empty() {
                     return None;
@@ -2503,6 +3034,10 @@ pub fn history_item(v: &Value, offset: u64) -> Option<Value> {
                 };
                 json!({"kind":"system","subtype":subtype,"notice_type":notice_type,"level":level,"label":label,"text":raw})
             }
+        }
+        "attachment" => {
+            let (kind, subtype, label, text) = attachment_info(v)?;
+            json!({"kind":kind,"subtype":subtype,"label":label,"text":text})
         }
         _ => return None,
     };
@@ -2588,6 +3123,18 @@ fn claude_raw_may_be_entry(raw: &[u8]) -> bool {
         || contains_bytes(raw, b"\"type\": \"assistant\"")
         || contains_bytes(raw, b"\"type\":\"system\"")
         || contains_bytes(raw, b"\"type\": \"system\"")
+        || ((contains_bytes(raw, b"\"type\":\"attachment\"")
+            || contains_bytes(raw, b"\"type\": \"attachment\""))
+            && (contains_bytes(raw, b"\"queued_command\"")
+                || contains_bytes(raw, b"\"hook_additional_context\"")
+                || contains_bytes(raw, b"\"critical_system_reminder\"")
+                || contains_bytes(raw, b"\"instructions\"")
+                || contains_bytes(raw, b"\"plan_file_reference\"")
+                || contains_bytes(raw, b"\"plan_mode\"")
+                || contains_bytes(raw, b"\"plan_mode_exit\"")
+                || contains_bytes(raw, b"\"prompt_snapshot\"")
+                || contains_bytes(raw, b"\"invoked_skills\"")
+                || contains_bytes(raw, b"\"session_context\"")))
 }
 #[derive(serde::Deserialize)]
 struct ClaudeBlockProbe<'a> {
@@ -2701,6 +3248,14 @@ struct ClaudeKindProbe<'a> {
     message: Option<ClaudeMessageProbe>,
 }
 fn claude_raw_may_be_dialogue(raw: &[u8]) -> bool {
+    if contains_bytes(raw, b"\"queued_command\"")
+        && (contains_bytes(raw, b"\"humanTurn\":true")
+            || contains_bytes(raw, b"\"humanTurn\": true")
+            || contains_bytes(raw, b"\"kind\":\"human\"")
+            || contains_bytes(raw, b"\"kind\": \"human\""))
+    {
+        return true;
+    }
     if !contains_bytes(raw, b"\"text\"") && !contains_bytes(raw, b"\"user\"") {
         return false;
     }
@@ -2736,6 +3291,11 @@ fn edit_info(v: &Value) -> (String, String) {
     } else {
         &v["content"]
     };
+    if typ == "attachment" {
+        if let Some((_, _, label, text)) = attachment_info(v) {
+            return (text, label);
+        }
+    }
     if typ == "system" {
         let text = system_text_raw(v);
         let label = if system_notice_type(v) == Some("safety_classifier") {
@@ -2837,6 +3397,104 @@ fn edit_info(v: &Value) -> (String, String) {
 }
 fn set_text(v: &mut Value, text: &str) -> Result<()> {
     let typ = j::s(v, "type").to_string();
+    if typ == "attachment" {
+        let Some((_, _, _, old_text)) = attachment_info(v) else {
+            bail!("Ключ не указывает на редактируемое вложение Claude.");
+        };
+        let att_type = j::s(&v["attachment"], "type").to_owned();
+        if att_type == "queued_command" {
+            let old_prompt = j::s(&v["attachment"], "prompt").to_owned();
+            let old_report = j::s(&v["attachment"]["origin"], "handbackReportText").to_owned();
+            let old_body = j::s(&v["attachment"]["origin"], "body").to_owned();
+            let new_prompt = if !old_body.is_empty() && old_prompt.contains(&old_body) {
+                old_prompt.replace(&old_body, text)
+            } else if !old_report.is_empty() && old_prompt.contains(&old_report) {
+                old_prompt.replace(&old_report, text)
+            } else {
+                text.to_owned()
+            };
+            if let Some(att) = v["attachment"].as_object_mut() {
+                att.insert("prompt".into(), json!(new_prompt));
+                if let Some(origin) = att.get_mut("origin").and_then(Value::as_object_mut) {
+                    if origin
+                        .get("handbackReportText")
+                        .is_some_and(Value::is_string)
+                    {
+                        origin.insert("handbackReportText".into(), json!(text));
+                    }
+                    if origin.get("body").is_some_and(Value::is_string) {
+                        origin.insert("body".into(), json!(text));
+                    }
+                }
+            }
+            if let Some(rendered) = v.get_mut("rendered").and_then(Value::as_array_mut) {
+                for item in rendered.iter_mut() {
+                    if let Some(content) = item.get("content").and_then(Value::as_str) {
+                        let updated = if !old_prompt.is_empty() && content.contains(&old_prompt) {
+                            content.replace(&old_prompt, &new_prompt)
+                        } else if !old_body.is_empty() && content.contains(&old_body) {
+                            content.replace(&old_body, text)
+                        } else if !old_report.is_empty() && content.contains(&old_report) {
+                            content.replace(&old_report, text)
+                        } else {
+                            text.to_owned()
+                        };
+                        item["content"] = json!(updated);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        match att_type.as_str() {
+            "hook_additional_context" | "critical_system_reminder" => {
+                if v["attachment"]["content"].is_array() {
+                    v["attachment"]["content"] = json!([text]);
+                } else {
+                    v["attachment"]["content"] = json!(text);
+                }
+            }
+            "plan_file_reference" => {
+                v["attachment"]["planContent"] = json!(text);
+            }
+            "prompt_snapshot" => {
+                if v["attachment"]["systemPrompt"].is_array() {
+                    v["attachment"]["systemPrompt"] = json!([text]);
+                } else {
+                    v["attachment"]["systemPrompt"] = json!(text);
+                }
+            }
+            "instructions" => {
+                if let Some(files) = v["attachment"]["files"].as_array_mut() {
+                    if let Some(first) = files.first_mut() {
+                        first["content"] = json!(text);
+                        files.truncate(1);
+                    }
+                }
+            }
+            "invoked_skills" => {
+                if let Some(skills) = v["attachment"]["skills"].as_array_mut() {
+                    if let Some(first) = skills.first_mut() {
+                        first["content"] = json!(text);
+                        skills.truncate(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(rendered) = v.get_mut("rendered").and_then(Value::as_array_mut) {
+            for item in rendered.iter_mut() {
+                if let Some(content) = item.get("content").and_then(Value::as_str) {
+                    let updated = if !old_text.is_empty() && content.contains(&old_text) {
+                        content.replace(&old_text, text)
+                    } else {
+                        text.to_owned()
+                    };
+                    item["content"] = json!(updated);
+                }
+            }
+        }
+        return Ok(());
+    }
     if typ == "system" {
         if v.get("content").is_some_and(|c| !c.is_null()) {
             v["content"] = json!(text);
@@ -3182,5 +3840,430 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("[trimmed by K1tty Tools:"));
+    }
+
+    #[test]
+    fn subagents_are_listed_with_parent_metadata_unique_ids_and_safe_delete() {
+        let (_t, p, main_path, _) = fixture();
+        let proj = main_path.parent().unwrap();
+        let second_main = proj.join("session-two.jsonl");
+        fs::write(
+            &second_main,
+            format!(
+                "{}\n",
+                json!({"type":"user","uuid":"u2","parentUuid":null,"cwd":"/tmp/проект","timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":"Вторая сессия"}})
+            ),
+        )
+        .unwrap();
+
+        let sub1_dir = proj.join("session-one").join("subagents");
+        let wf_dir = sub1_dir.join("workflows").join("wf_abc");
+        let sub2_dir = proj.join("session-two").join("subagents");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::create_dir_all(&sub2_dir).unwrap();
+
+        let dup1 = sub1_dir.join("agent-a111.jsonl");
+        fs::write(
+            &dup1,
+            format!(
+                "{}\n",
+                json!({"type":"user","isSidechain":true,"agentId":"a111","sessionId":"session-one","uuid":"sa1","parentUuid":null,"cwd":"/tmp/проект","timestamp":"2026-01-01T00:01:00Z","message":{"role":"user","content":"Первое задание субагента"}})
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sub1_dir.join("agent-a111.meta.json"),
+            json!({"agentType":"Explore","description":"Аудит парсера"}).to_string(),
+        )
+        .unwrap();
+
+        let wf_agent = wf_dir.join("agent-a222.jsonl");
+        fs::write(
+            &wf_agent,
+            format!(
+                "{}\n",
+                json!({"type":"user","isSidechain":true,"agentId":"a222","sessionId":"session-one","uuid":"sa2","parentUuid":null,"cwd":"/tmp/проект","timestamp":"2026-01-01T00:02:00Z","message":{"role":"user","content":"Задача из workflow"}})
+            ),
+        )
+        .unwrap();
+        fs::write(wf_dir.join("journal.jsonl"), "{\"type\":\"launched\"}\n").unwrap();
+
+        let dup2 = sub2_dir.join("agent-a111.jsonl");
+        fs::write(
+            &dup2,
+            format!(
+                "{}\n",
+                json!({"type":"user","isSidechain":true,"agentId":"a111","sessionId":"session-two","uuid":"sa3","parentUuid":null,"cwd":"/tmp/проект","timestamp":"2026-01-02T00:01:00Z","message":{"role":"user","content":"Копия в другой сессии"}})
+            ),
+        )
+        .unwrap();
+
+        let list = p.list().unwrap();
+        assert!(!list.iter().any(|v| j::s(v, "id").contains("journal")));
+
+        let parent1 = list.iter().find(|v| v["id"] == "session-one").unwrap();
+        assert_eq!(parent1["subagent_count"], 2);
+        assert!(parent1.get("is_subagent").is_none());
+
+        let sub1 = list
+            .iter()
+            .find(|v| v["id"] == "session-one__agent-a111")
+            .unwrap();
+        assert_eq!(sub1["is_subagent"], true);
+        assert_eq!(sub1["parent_id"], "session-one");
+        assert_eq!(sub1["parent_title"], parent1["title"]);
+        assert_eq!(sub1["title"], "Аудит парсера");
+        assert_eq!(sub1["agent_type"], "Explore");
+
+        let sub2 = list
+            .iter()
+            .find(|v| v["id"] == "session-two__agent-a111")
+            .unwrap();
+        assert_eq!(sub2["is_subagent"], true);
+        assert_eq!(sub2["parent_id"], "session-two");
+        assert_eq!(sub2["parent_title"], "Вторая сессия");
+        assert_eq!(sub2["title"], "Копия в другой сессии");
+
+        let entries1 = p
+            .entries(&json!({"cid":"session-one__agent-a111","limit":20,"include_tools":true}))
+            .unwrap();
+        let entries2 = p
+            .entries(&json!({"cid":"session-two__agent-a111","limit":20,"include_tools":true}))
+            .unwrap();
+        assert_eq!(
+            entries1["turns"][0]["items"][0]["text"],
+            "Первое задание субагента"
+        );
+        assert_eq!(
+            entries2["turns"][0]["items"][0]["text"],
+            "Копия в другой сессии"
+        );
+
+        p.delete_conv(
+            &json!({"cid":"session-one__agent-a111","confirm":true}),
+            &OpContext {
+                auto_backup: false,
+                ..OpContext::default()
+            },
+        )
+        .unwrap();
+        assert!(!dup1.exists());
+        assert!(!sub1_dir.join("agent-a111.meta.json").exists());
+        assert!(main_path.exists());
+        assert!(dup2.exists());
+    }
+
+    #[test]
+    fn desktop_tree_links_spawned_child_sessions_and_titles() {
+        let (_t, p, main_path, _) = fixture();
+        let proj = main_path.parent().unwrap();
+        fs::write(
+            proj.join("session-child.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type":"user","uuid":"uc","parentUuid":null,"cwd":"/tmp/проект","timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":"raw child prompt"}})
+            ),
+        )
+        .unwrap();
+        let desktop_dir = p
+            .paths
+            .root
+            .join("claude-code-sessions")
+            .join("acc")
+            .join("org");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        fs::write(
+            desktop_dir.join("local_parent.json"),
+            json!({"sessionId":"local_parent","cliSessionId":"session-one","title":"Рагу 3"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            desktop_dir.join("local_child.json"),
+            json!({"sessionId":"local_child","cliSessionId":"session-child","title":"Починить автобай","spawnedFrom":{"sessionId":"local_parent","sideSession":true}}).to_string(),
+        )
+        .unwrap();
+
+        let list = p.list().unwrap();
+        let parent = list.iter().find(|v| v["id"] == "session-one").unwrap();
+        let child = list.iter().find(|v| v["id"] == "session-child").unwrap();
+        assert_eq!(parent["title"], "Рагу 3");
+        assert_eq!(child["title"], "Починить автобай");
+        assert_eq!(child["parent_id"], "session-one");
+        assert_eq!(child["parent_title"], "Рагу 3");
+        assert!(child.get("is_subagent").is_none());
+    }
+
+    #[test]
+    fn queued_command_attachments_visible_editable_and_deletable() {
+        let (_t, p, main_path, _) = fixture();
+        let report_text = "I am stopping this task and will not continue it.";
+        let indented_body = "  I am stopping this task and will not continue it.";
+        let agent_prompt = format!(
+            "<agent-message from=\"sub-1\">\n[Subagent hand-back] general-purpose\n{indented_body}\n</agent-message>"
+        );
+        let rendered_peer = format!(
+            "<system-reminder id=\"r1\">\nAnother Claude session sent a message while you were working:\n{agent_prompt}\n</system-reminder>"
+        );
+        let extra_lines = [
+            json!({
+                "type": "attachment",
+                "uuid": "att-env",
+                "parentUuid": "a2",
+                "timestamp": "2026-01-01T00:00:05Z",
+                "attachment": {"type": "environment", "cwd": "/tmp"}
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-peer",
+                "parentUuid": "att-env",
+                "timestamp": "2026-01-01T00:00:06Z",
+                "attachment": {
+                    "type": "queued_command",
+                    "prompt": agent_prompt,
+                    "origin": {
+                        "kind": "peer",
+                        "from": "sub-1",
+                        "name": "general-purpose",
+                        "handback": true,
+                        "handbackReportText": report_text,
+                        "body": indented_body
+                    }
+                },
+                "rendered": [{"content": rendered_peer}]
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-human",
+                "parentUuid": "att-peer",
+                "timestamp": "2026-01-01T00:00:07Z",
+                "attachment": {
+                    "type": "queued_command",
+                    "prompt": "чини хайдшутс ещё",
+                    "humanTurn": true,
+                    "origin": {"kind": "human"}
+                },
+                "rendered": [{"content": "<system-reminder>\nThe user sent a new message:\nчини хайдшутс ещё\n</system-reminder>"}]
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-task",
+                "parentUuid": "att-human",
+                "timestamp": "2026-01-01T00:00:08Z",
+                "attachment": {
+                    "type": "queued_command",
+                    "prompt": "<task-notification>build done</task-notification>",
+                    "commandMode": "task-notification",
+                    "origin": {"kind": "task-notification"}
+                }
+            }),
+        ];
+        let mut content = fs::read_to_string(&main_path).unwrap();
+        for row in extra_lines {
+            content.push_str(&row.to_string());
+            content.push('\n');
+        }
+        fs::write(&main_path, content).unwrap();
+
+        let dialogue = p
+            .entries(&json!({"cid":"session-one","limit":50,"include_tools":false}))
+            .unwrap();
+        let d_items: Vec<&Value> = dialogue["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .collect();
+        assert!(d_items.iter().any(|it| it["uuid"] == "att-human"
+            && it["kind"] == "user"
+            && it["text"] == "чини хайдшутс ещё"));
+        assert!(!d_items.iter().any(|it| it["uuid"] == "att-peer"));
+        assert!(!d_items.iter().any(|it| it["uuid"] == "att-env"));
+
+        let full = p
+            .entries(&json!({"cid":"session-one","limit":50,"include_tools":true}))
+            .unwrap();
+        let f_items: Vec<&Value> = full["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .collect();
+        let peer_item = f_items.iter().find(|it| it["uuid"] == "att-peer").unwrap();
+        assert_eq!(peer_item["kind"], "system");
+        assert_eq!(peer_item["subtype"], "notice");
+        assert_eq!(peer_item["label"], "Отчёт субагента (general-purpose)");
+        assert_eq!(peer_item["text"], report_text);
+        assert!(f_items
+            .iter()
+            .any(|it| it["uuid"] == "att-task" && it["label"] == "Уведомление задачи"));
+        assert!(!f_items.iter().any(|it| it["uuid"] == "att-env"));
+
+        let peer_key = peer_item["key"].as_str().unwrap().to_owned();
+        let preview = p
+            .edit_preview(&json!({"cid":"session-one","key":peer_key}))
+            .unwrap();
+        assert_eq!(preview["text"], report_text);
+        assert_eq!(preview["kind"], "Отчёт субагента (general-purpose)");
+
+        let rev = p.revision("session-one").unwrap();
+        p.mutate(
+            "apply_edit",
+            &json!({
+                "cid": "session-one",
+                "key": peer_key,
+                "text": "Все модули проверены, всё готово.",
+                "revision": rev
+            }),
+            &OpContext {
+                auto_backup: false,
+                ..OpContext::default()
+            },
+        )
+        .unwrap();
+        let raw_after_edit = fs::read_to_string(&main_path).unwrap();
+        assert!(!raw_after_edit.contains("I am stopping this task"));
+        assert!(raw_after_edit.contains("Все модули проверены, всё готово."));
+        let after_edit = p
+            .entries(&json!({"cid":"session-one","limit":50,"include_tools":true}))
+            .unwrap();
+        let edited_peer = after_edit["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .find(|it| it["uuid"] == "att-peer")
+            .unwrap();
+        assert_eq!(edited_peer["text"], "Все модули проверены, всё готово.");
+
+        let del_key = edited_peer["key"].as_str().unwrap().to_owned();
+        let rev2 = p.revision("session-one").unwrap();
+        p.mutate(
+            "delete_single",
+            &json!({"cid":"session-one","key":del_key,"revision":rev2}),
+            &OpContext {
+                auto_backup: false,
+                ..OpContext::default()
+            },
+        )
+        .unwrap();
+        let lines_after_del = j::read_lines(&main_path).unwrap();
+        assert!(!lines_after_del
+            .iter()
+            .any(|l| l.obj().is_ok_and(|v| v["uuid"] == "att-peer")));
+        let human_line = lines_after_del
+            .iter()
+            .find_map(|l| l.obj().ok().filter(|v| v["uuid"] == "att-human"))
+            .unwrap();
+        assert_eq!(human_line["parentUuid"], "att-env");
+    }
+
+    #[test]
+    fn hidden_claude_attachments_and_api_error_visible_and_editable() {
+        let (_t, p, main_path, _) = fixture();
+        let rows = [
+            json!({
+                "type": "attachment",
+                "uuid": "att-snap",
+                "parentUuid": "a2",
+                "timestamp": "2026-01-01T00:01:00Z",
+                "attachment": {"type": "prompt_snapshot", "systemPrompt": ["Base Claude prompt", "Second block"]}
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-hook",
+                "parentUuid": "att-snap",
+                "timestamp": "2026-01-01T00:01:01Z",
+                "attachment": {"type": "hook_additional_context", "content": ["Session briefing"]},
+                "rendered": [{"content": "<system-reminder>Session briefing</system-reminder>"}]
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-crit",
+                "parentUuid": "att-hook",
+                "timestamp": "2026-01-01T00:01:02Z",
+                "attachment": {"type": "critical_system_reminder", "content": "[SYSTEM NOTIFICATION]"}
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-inst",
+                "parentUuid": "att-crit",
+                "timestamp": "2026-01-01T00:01:03Z",
+                "attachment": {"type": "instructions", "files": [{"type": "AutoMem", "path": "MEMORY.md", "content": "Remember this"}]}
+            }),
+            json!({
+                "type": "attachment",
+                "uuid": "att-plan",
+                "parentUuid": "att-inst",
+                "timestamp": "2026-01-01T00:01:04Z",
+                "attachment": {"type": "plan_file_reference", "planFilePath": "plan.md", "planContent": "# Plan body"}
+            }),
+            json!({
+                "type": "system",
+                "subtype": "api_error",
+                "uuid": "sys-err",
+                "parentUuid": "att-plan",
+                "timestamp": "2026-01-01T00:01:05Z",
+                "error": {"formatted": "Connection dropped (ECONNRESET)"}
+            }),
+        ];
+        let mut content = fs::read_to_string(&main_path).unwrap();
+        for r in rows {
+            content.push_str(&r.to_string());
+            content.push('\n');
+        }
+        fs::write(&main_path, content).unwrap();
+
+        let full = p
+            .entries(&json!({"cid":"session-one","limit":50,"include_tools":true}))
+            .unwrap();
+        let items: Vec<&Value> = full["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .collect();
+        let snap = items.iter().find(|it| it["uuid"] == "att-snap").unwrap();
+        assert_eq!(snap["label"], "Системный промпт (snapshot)");
+        assert!(snap["text"]
+            .as_str()
+            .unwrap()
+            .contains("Base Claude prompt"));
+        let hook = items.iter().find(|it| it["uuid"] == "att-hook").unwrap();
+        assert_eq!(hook["label"], "Контекст хука / сессии");
+        assert!(items
+            .iter()
+            .any(|it| it["uuid"] == "att-crit" && it["label"] == "Системное напоминание"));
+        assert!(
+            items
+                .iter()
+                .any(|it| it["uuid"] == "att-inst"
+                    && it["label"] == "Инструкции (MEMORY / CLAUDE.md)")
+        );
+        assert!(items
+            .iter()
+            .any(|it| it["uuid"] == "att-plan" && it["label"] == "Файл плана"));
+        assert!(items.iter().any(|it| it["uuid"] == "sys-err"
+            && it["kind"] == "error"
+            && it["text"] == "Connection dropped (ECONNRESET)"));
+
+        let rev = p.revision("session-one").unwrap();
+        p.mutate(
+            "apply_edit",
+            &json!({
+                "cid": "session-one",
+                "key": hook["key"],
+                "text": "Updated hook context",
+                "revision": rev
+            }),
+            &OpContext {
+                auto_backup: false,
+                ..OpContext::default()
+            },
+        )
+        .unwrap();
+        let raw = fs::read_to_string(&main_path).unwrap();
+        assert!(!raw.contains("Session briefing"));
+        assert!(raw.contains("Updated hook context"));
     }
 }
