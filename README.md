@@ -6,9 +6,11 @@ A native desktop application built with Rust + Tauri for viewing, editing, gener
 
 ![Обзор: все среды, диалоги и бэкапы (тема Graphite) / Overview: all environments, dialogues, and backups (Graphite theme)](docs/screenshots/overview.png)
 
-## Последнее обновление (v2.1.4) / Latest Update (v2.1.4)
+## Последнее обновление (v2.1.5) / Latest Update (v2.1.5)
 
 **Русский:**
+- **Полный редизайн интерфейса и массовое удаление (`v2.1.5`)**: обновлён дизайн всего приложения в едином стиле - переработаны главный экран (Bento-карточки статистики, обновлённые списки хранилищ и недавних диалогов), сайдбар (чёткий рендер и панель быстрых действий), правая выдвижная панель **Inspector** (статус среды, счётчик токенов, оптимизация контекста, уведомления, экспорт, бэкапы и метаданные сессии без перегрузки верхней шапки), двухколоночное окно настроек **Settings** (слайдеры с прогрессом, тогглы и сегментные переключатели), окно **Генератора диалогов**, окно **Бэкапов**, карточки сообщений/уведомлений и модальное окно редактора (`Editor / Preview / Diff`, защита от случайного закрытия, поиск и замена `Ctrl+F`, черновики). Добавлен режим мультивыбора сообщений **Select** для всех 5 сред (выделение рамкой мышкой с автопрокруткой, `Shift+клик`, фильтры по категориям и пакетное удаление за один проход).
+- **Максимальная оптимизация бэкенда и интерфейса (`v2.1.5`)**: ускорена вся система на диалогах любого размера (включая файлы 1 ГБ+) - в бэкенде внедрены SWAR-сканирование байтов, zero-alloc подсчёт контекста с отменой устаревших сканов, `O(1)`-фильтрация записей Claude/Codex, адаптивные чанки и 1 МБ буферы, мгновенное `O(1)`-перемещение при удалении крупных чатов, параллельный холодный старт всех 5 провайдеров и облегчённый монитор процессов Windows (`OnlyIfNotSet`); во фронтенде убраны лишние reflow при скролле, добавлены ленивый рендер длинных свёрнутых сообщений и настроек, быстрый `fmtMarkdown`, `O(1)`-индекс и поиск по сайдбару и кэши с контролем памяти. Также исправлены отображение моделей через сторонние API и генератор диалогов для OpenCode.
 - **Дерево субагентов и скрытые системные записи (`v2.1.4`)**: в **Claude Code** добавлено отображение сессий субагентов и дочерних чатов Claude Desktop в виде сворачиваемого дерева в сайдбаре (с привязкой к родительскому чату, бейджами типа субагента и безопасным удалением без повреждения родителя); добавлен просмотр, поиск и редактирование скрытых записей Claude (`queued_command`: отчёты субагентов, сообщения во время ответа, уведомления задач; а также `hook_additional_context`, `critical_system_reminder`, `instructions`, `plan_file_reference`, `plan_mode`, `prompt_snapshot`, `invoked_skills`, `session_context`, `api_error`) и Codex (`session_meta.base_instructions`, `compacted`, `configuration_update`) при включённом `Service`.
 - **OpenCode и скорость интерфейса (`v2.1.3`)**: исправлено отображение и импорт диалогов в OpenCode (поддержка схем БД v1 `session`/`message`/`part` и v2 `session_v2`/`session_message`, выбор активного проекта без архивных, нормализация путей, обновление `time_active`, WAL checkpoint и поиск `opencode.db` через `XDG_DATA_HOME`/`LOCALAPPDATA`); ускорены интерфейс и бэкенд (плавный скролл, порционный сайдбар и `loadMore`, подсветка поиска через CSS Highlight API, параллельная загрузка провайдеров и байтовые префильтры Codex/Claude).
 - **Хотфикс генератора (`v2.1.2`)**: размышления (thinking) в сгенерированных и сконвертированных тредах Codex больше не отправляются в API без `encrypted_content` - устранена ошибка `404 Item with id 'rs_...' not found`; имена произвольных инструментов приводятся к формату `[A-Za-z0-9_-]` для Codex, OpenCode и Antigravity. Уже созданный тред чинится через «Оптимизация контекста» с опцией «Удалить размышления».
@@ -19,6 +21,8 @@ A native desktop application built with Rust + Tauri for viewing, editing, gener
 - **Исправления и интерфейс**: исправлено редактирование уведомлений Claude (`Safety Classifier`, `Notice`, `isMeta`) - правка больше не превращает их в сообщения пользователя; прогресс-бар сохранения поднят поверх затемнения модальных окон; добавлены плавные переходы и верхняя полоса загрузки между диалогами; переведены системные предупреждения и ошибки бэкенда на `RU / UK / EN`.
 
 **English:**
+- **Full UI Redesign & Multi-Select Batch Delete (`v2.1.5`)**: refreshed the entire desktop UI in one cohesive design language - redesigned the Overview dashboard (Bento stat cards, modern storage and recent lists), sidebar (crisp ClearType rendering and quick action toolbar), collapsible right **Inspector** drawer (environment status, token counter, context optimizer, notices, export, backups, and session metadata without cluttering the titlebar), two-column **Settings** dialog (progress sliders, toggles, and segmented controls), **Dialogue Generator**, **Backups** modal, message/notice cards, and message **Editor** (`Editor / Preview / Diff`, click-outside protection, `Ctrl+F` find & replace, drafts). Added **Select** mode across all 5 environments with marquee drag selection, `Shift+click` range selection, category filters, and single-pass batch deletion.
+- **System-Wide Backend & Frontend Optimization (`v2.1.5`)**: accelerated every workflow across all dialogue sizes (including 1 GB+ files) - backend adds SWAR byte scanning, zero-alloc context stats with stale-scan cancellation, `O(1)` Claude/Codex entry prefilters, adaptive chunking with 1 MB I/O buffers, instant `O(1)` move-backups on large deletes, parallel provider startup, and lightweight Windows process monitoring (`OnlyIfNotSet`); frontend removes mid-scroll forced reflows, adds lazy rendering for clamped messages and Settings, fast-path Markdown parsing, `O(1)` sidebar indexing/selection, and memory-bounded caches. Also fixed OpenCode dialogue generation and custom API model visibility.
 - **Subagent Trees & Hidden System Records (`v2.1.4`)**: added collapsible sidebar trees for **Claude Code** subagent sessions and Claude Desktop spawned child chats (linked to their parent chat with agent type badges and safe deletion without affecting the parent); added viewing, searching, and editing for hidden Claude records (`queued_command` subagent hand-back reports, mid-turn user messages, task notifications, plus `hook_additional_context`, `critical_system_reminder`, `instructions`, `plan_file_reference`, `plan_mode`, `prompt_snapshot`, `invoked_skills`, `session_context`, and `api_error`) and Codex records (`session_meta.base_instructions`, `compacted`, `configuration_update`) when `Service` is enabled.
 - **OpenCode Fix & Speedups (`v2.1.3`)**: fixed OpenCode dialogue visibility and import across both v1 (`session`/`message`/`part`) and v2 (`session_v2`/`session_message`) schemas, skipping archived projects, normalizing worktree paths, bumping `time_active`, checkpointing WAL, and discovering `opencode.db` via `XDG_DATA_HOME`/`LOCALAPPDATA`; sped up UI and backend (smooth scroll, incremental sidebar and `loadMore`, CSS Highlight API search highlights, parallel provider loading, and Codex/Claude byte prefilters).
 - **Generator Hotfix (`v2.1.2`)**: thinking in generated and converted Codex threads is no longer sent to the API without `encrypted_content`, fixing `404 Item with id 'rs_...' not found`; custom tool names are normalized to `[A-Za-z0-9_-]` for Codex, OpenCode, and Antigravity. Existing threads can be repaired via Context Optimizer with "Remove thinking".
@@ -148,21 +152,21 @@ Pre-built installers for all platforms are published automatically in [GitHub Re
 
 ### Windows
 
-1. Скачайте `K1tty Tools_2.1.4_x64-setup.exe` (или `.msi`) со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
+1. Скачайте `K1tty Tools_2.1.5_x64-setup.exe` (или `.msi`) со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
 2. Запустите установщик. Если появится окно Windows SmartScreen (сборка без платной цифровой подписи), нажмите **«Подробнее» -> «Выполнить в любом случае»**.
 
-1. Download `K1tty Tools_2.1.4_x64-setup.exe` (or `.msi`) from [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
+1. Download `K1tty Tools_2.1.5_x64-setup.exe` (or `.msi`) from [Releases](https://github.com/quesada-lab/k1tty-tools/releases).
 2. Run the installer. If Windows SmartScreen appears (unsigned open-source build), click **More info -> Run anyway**.
 
 ### macOS (Apple Silicon & Intel)
 
-1. Скачайте универсальный образ `K1tty Tools_2.1.4_universal.dmg` со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases) и перетащите приложение в `Applications`.
+1. Скачайте универсальный образ `K1tty Tools_2.1.5_universal.dmg` со страницы [Releases](https://github.com/quesada-lab/k1tty-tools/releases) и перетащите приложение в `Applications`.
 2. Так как сборка не нотаризована в Apple, при первом запуске снимите флаг карантина:
    ```bash
    xattr -cr "/Applications/K1tty Tools.app"
    ```
 
-1. Download the universal `K1tty Tools_2.1.4_universal.dmg` from [Releases](https://github.com/quesada-lab/k1tty-tools/releases) and drag the app into `Applications`.
+1. Download the universal `K1tty Tools_2.1.5_universal.dmg` from [Releases](https://github.com/quesada-lab/k1tty-tools/releases) and drag the app into `Applications`.
 2. Since the build is not notarized with Apple, clear the quarantine attribute before the first launch:
    ```bash
    xattr -cr "/Applications/K1tty Tools.app"

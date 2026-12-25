@@ -650,6 +650,32 @@ pub fn snapshot() -> ProcessMap {
     snapshot_force(false)
 }
 
+fn needs_exe_and_cmd(name: &str) -> bool {
+    matches!(
+        name,
+        "agy.exe"
+            | "agy"
+            | "antigravity-cli.exe"
+            | "antigravity-cli"
+            | "antigravity.exe"
+            | "antigravity"
+            | "chatgpt.exe"
+            | "chatgpt"
+            | "codex.exe"
+            | "codex"
+            | "claude.exe"
+            | "claude"
+            | "opencode.exe"
+            | "opencode"
+            | "opencode-desktop"
+            | "opencode-deskto"
+            | "opencode-cli.exe"
+            | "opencode-cli"
+            | "node.exe"
+            | "node"
+    ) || is_ag_language_server_name(name)
+}
+
 pub fn snapshot_force(force: bool) -> ProcessMap {
     static CACHE: OnceLock<Mutex<Option<(Instant, ProcessMap)>>> = OnceLock::new();
     static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
@@ -672,8 +698,8 @@ pub fn snapshot_force(force: bool) -> ProcessMap {
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_exe(UpdateKind::OnlyIfNotSet),
     );
     let self_pid = std::process::id();
     let mut entries = Vec::with_capacity(system.processes().len());
@@ -683,18 +709,23 @@ pub fn snapshot_force(force: bool) -> ProcessMap {
             continue;
         }
         let name = p.name().to_string_lossy().to_lowercase();
-        let exe = p
-            .exe()
-            .map(|v| v.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let cmd = p
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        let is_codex_bundle = name == "chatgpt" && p.exe().is_some_and(codex_bundle);
+        let (exe, cmd, is_codex_bundle) = if needs_exe_and_cmd(&name) {
+            let exe = p
+                .exe()
+                .map(|v| v.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let mut cmd = String::new();
+            for (idx, part) in p.cmd().iter().enumerate() {
+                if idx > 0 {
+                    cmd.push(' ');
+                }
+                cmd.push_str(&part.to_string_lossy().to_lowercase());
+            }
+            let is_codex_bundle = name == "chatgpt" && p.exe().is_some_and(codex_bundle);
+            (exe, cmd, is_codex_bundle)
+        } else {
+            (String::new(), String::new(), false)
+        };
         entries.push(ProcEntry {
             pid: uid,
             parent_pid: p.parent().map(|pp| pp.as_u32()),

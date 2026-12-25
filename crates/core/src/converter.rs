@@ -59,7 +59,12 @@ pub fn import_doc_to_provider(
             configured_home(&p.root, "CLAUDE_HOME", ".claude"),
             None,
         ),
-        "opencode" => opencode::import(doc, &p.root.join("opencode.db"), title, include_tools),
+        "opencode" => opencode::import(
+            doc,
+            &crate::opencode::find_opencode_db(&p.root),
+            title,
+            include_tools,
+        ),
         _ => bail!("Неизвестный целевой провайдер: {}", p.id),
     }
     .with_context(|| {

@@ -1441,7 +1441,7 @@ pub fn parse_generated_dialogue(
     let directory = if params.use_folder && !params.folder_path.trim().is_empty() {
         params.folder_path.trim().to_owned()
     } else {
-        default_desktop_dir()
+        String::new()
     };
     let stats = compute_stats(&entries);
     let source_provider = if params.provider.trim().is_empty() {
@@ -1455,6 +1455,7 @@ pub fn parse_generated_dialogue(
             "source_id": Uuid::new_v4().to_string(),
             "title": title,
             "directory": directory,
+            "use_folder": params.use_folder,
             "generated_provider": source_provider,
             "generated_model": params.model,
             "generated_effort": params.effort,
@@ -1477,14 +1478,12 @@ pub fn prepare_doc_for_save(
     if let Some(t) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
         meta.insert("title".into(), json!(t));
     }
-    if meta
-        .get("directory")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty()
-    {
-        meta.insert("directory".into(), json!(default_desktop_dir()));
+    if meta.get("use_folder").and_then(Value::as_bool) == Some(false) {
+        meta.insert("directory".into(), json!(""));
+    } else if let Some(dir) = meta.get("directory").and_then(Value::as_str) {
+        meta.insert("directory".into(), json!(dir.trim()));
+    } else {
+        meta.insert("directory".into(), json!(""));
     }
     meta.entry("source_provider".to_owned())
         .or_insert_with(|| json!("generator"));

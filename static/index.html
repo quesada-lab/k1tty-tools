@@ -91,22 +91,10 @@
     <div class="drawer-inner">
       <div class="drawer-head" data-tauri-drag-region>
         <button class="brand" id="brandHome" data-i18n-title="overview_tip" title="Обзор хранилищ">
-          <svg class="brand-glyph" aria-hidden="true"><use href="#i-brand"/></svg>
+          <span class="brand-badge" aria-hidden="true"><svg class="brand-glyph"><use href="#i-brand"/></svg></span>
           <span class="brand-title">K1tty Tools</span>
         </button>
         <div class="head-actions">
-          <button class="btn icon-only ghost" id="multiSelectBtn" data-i18n-title="select_chats_tip" data-i18n-aria="select_chats_tip" title="Выбрать чаты" aria-label="Выбрать чаты" aria-pressed="false">
-            <svg class="ico"><use href="#i-check-square"/></svg>
-          </button>
-          <button class="btn icon-only ghost" id="generateQuickBtn" data-i18n-title="gen_title" data-i18n-aria="gen_title" title="Сгенерировать диалог" aria-label="Сгенерировать диалог">
-            <svg class="ico"><use href="#i-sparkles"/></svg>
-          </button>
-          <button class="btn icon-only ghost" id="importQuickBtn" data-i18n-title="import_k1tty" data-i18n-aria="import_k1tty" title="Импорт .k1tty" aria-label="Импорт .k1tty">
-            <svg class="ico"><use href="#i-upload"/></svg>
-          </button>
-          <button class="btn icon-only ghost" id="allBackupsBtn" data-i18n-title="backups" data-i18n-aria="backups" title="Резервные копии" aria-label="Резервные копии">
-            <svg class="ico"><use href="#i-history"/></svg>
-          </button>
           <button class="btn icon-only ghost" id="refreshAllBtn" data-i18n-title="refresh" data-i18n-aria="refresh" title="Обновить" aria-label="Обновить">
             <svg class="ico"><use href="#i-refresh"/></svg>
           </button>
@@ -114,6 +102,21 @@
             <svg class="ico"><use href="#i-panel-close"/></svg>
           </button>
         </div>
+      </div>
+
+      <div class="drawer-toolbar" role="toolbar" aria-label="Быстрые действия">
+        <button type="button" class="drawer-tool-btn is-accent" id="generateQuickBtn" data-i18n-title="gen_title" data-i18n-aria="gen_title" title="Сгенерировать диалог" aria-label="Сгенерировать диалог">
+          <svg class="ico"><use href="#i-sparkles"/></svg>
+        </button>
+        <button type="button" class="drawer-tool-btn" id="importQuickBtn" data-i18n-title="import_k1tty" data-i18n-aria="import_k1tty" title="Импорт .k1tty" aria-label="Импорт .k1tty">
+          <svg class="ico"><use href="#i-upload"/></svg>
+        </button>
+        <button type="button" class="drawer-tool-btn" id="allBackupsBtn" data-i18n-title="backups" data-i18n-aria="backups" title="Резервные копии" aria-label="Резервные копии">
+          <svg class="ico"><use href="#i-history"/></svg>
+        </button>
+        <button type="button" class="drawer-tool-btn" id="multiSelectBtn" data-i18n-title="select_chats_tip" data-i18n-aria="select_chats_tip" title="Выбрать чаты" aria-label="Выбрать чаты" aria-pressed="false">
+          <svg class="ico"><use href="#i-check-square"/></svg>
+        </button>
       </div>
 
       <div class="seg-wrap">
@@ -248,44 +251,20 @@
       <div class="spacer" data-tauri-drag-region></div>
 
       <div class="top-controls" id="threadControls">
-        <button class="btn token-pill hidden" id="threadTokenPill" title="" aria-label="Токены">
-          <svg class="ico"><use href="#i-gauge"/></svg>
-          <span class="token-pill-txt" id="threadTokenText"></span>
-        </button>
-        <button class="btn icon-only ghost hidden" id="threadSlimBtn" data-i18n-title="slim_tip" data-i18n-aria="slim_tip" title="Очистить тяжелые шаги и thinking" aria-label="Очистить тяжелые шаги и thinking">
-          <svg class="ico"><use href="#i-sparkles"/></svg>
-        </button>
         <button class="btn icon-only ghost hidden" id="threadFindBtn" data-i18n-title="find_in_chat_tip" data-i18n-aria="find_in_chat_tip" title="Поиск по чату (Ctrl+F)" aria-label="Поиск по чату (Ctrl+F)">
           <svg class="ico"><use href="#i-search"/></svg>
-        </button>
-        <button class="btn status-pill hidden" id="threadStatusBtn" title="" aria-label="Статус">
-          <svg class="ico"><use href="#i-app-window"/></svg>
-          <span class="status-pill-txt"></span>
-        </button>
-        <button class="btn hidden" id="threadNoticesBtn" data-i18n-title="notices_title" title="Системные уведомления">
-          <svg class="ico"><use href="#i-info"/></svg>
-          <span data-i18n="notices_btn">Уведомления</span>
-        </button>
-        <button class="btn hidden" id="threadLockBtn" title="Заблокировать чат">
-          <svg class="ico"><use href="#i-lock"/></svg>
-          <span data-i18n="lock">Забанить</span>
         </button>
         <button class="btn hidden" id="toggleSysBtn" data-i18n-title="service_tip" title="Команды, выводы и размышления">
           <svg class="ico"><use href="#i-sliders"/></svg>
           <span data-i18n="service">Служебные</span>
         </button>
-        <button class="btn icon-only ghost hidden" id="threadConvertBtn" data-i18n-title="convert_chat" data-i18n-aria="convert_chat" title="Конвертировать" aria-label="Конвертировать">
-          <svg class="ico"><use href="#i-repeat"/></svg>
+        <button class="btn hidden" id="threadSelectBtn" data-i18n-title="msg_select_tip" title="Выбрать сообщения для удаления" aria-pressed="false">
+          <svg class="ico"><use href="#i-check-square"/></svg>
+          <span data-i18n="msg_select_btn">Выбрать</span>
         </button>
-        <button class="btn icon-only ghost hidden" id="threadExportBtn" data-i18n-title="export_k1tty" data-i18n-aria="export_k1tty" title="Экспорт .k1tty" aria-label="Экспорт .k1tty">
-          <svg class="ico"><use href="#i-download"/></svg>
-        </button>
-        <button class="btn hidden" id="threadBackupsBtn" data-i18n-title="backups" title="Резервные копии">
-          <svg class="ico"><use href="#i-history"/></svg>
-          <span data-i18n="backups_short">Копии</span>
-        </button>
-        <button class="btn icon-only ghost hidden" id="threadReloadBtn" data-i18n-title="refresh" data-i18n-aria="refresh" title="Обновить" aria-label="Обновить">
-          <svg class="ico"><use href="#i-refresh"/></svg>
+        <button class="btn icon-only ghost hidden inspector-toggle-btn" id="inspectorToggleBtn" data-i18n-title="inspector_tip" data-i18n-aria="inspector_tip" title="Инспектор чата" aria-label="Инспектор чата" aria-pressed="false">
+          <svg class="ico"><use href="#i-panel-open"/></svg>
+          <span class="insp-dot hidden" id="inspectorDot" aria-hidden="true"></span>
         </button>
 
         <span class="top-sep hidden" id="topThreadSep"></span>
@@ -494,9 +473,144 @@
         </div>
 
         <button class="btn icon-only scroll-bottom hidden" id="scrollBottomBtn" data-i18n-title="scroll_bottom" data-i18n-aria="scroll_bottom" title="Вниз" aria-label="Вниз">
-          <svg class="ico"><use href="#i-chev-down"/></svg>
+          <svg class="ico"><use href="#i-arrow-down"/></svg>
         </button>
+
+        <div class="msg-marquee hidden" id="msgMarquee" aria-hidden="true"></div>
+
+        <div class="msg-select-bar hidden" id="msgSelectBar" role="toolbar" aria-label="Выбор сообщений">
+          <div class="msg-sel-row">
+            <div class="msg-sel-info">
+              <span class="msg-sel-badge" id="msgSelCount">0</span>
+              <span class="msg-sel-label" data-i18n="msg_sel_selected">выбрано</span>
+              <span class="msg-sel-hint" data-i18n="msg_sel_range_hint">Рамка мышкой или Shift+клик</span>
+            </div>
+            <div class="msg-sel-actions">
+              <button type="button" class="btn sm ghost" id="msgSelAllBtn">
+                <span data-i18n="msg_sel_all">Все видимые</span>
+              </button>
+              <button type="button" class="btn sm ghost" id="msgSelClearBtn" disabled>
+                <span data-i18n="msg_sel_clear">Снять</span>
+              </button>
+              <button type="button" class="btn sm danger arm-btn" id="msgSelDeleteBtn" disabled>
+                <svg class="ico"><use href="#i-trash"/></svg>
+                <span class="arm-label" id="msgSelDeleteLabel">Удалить</span>
+                <span class="arm-bar"></span>
+              </button>
+              <button type="button" class="btn icon-only sm ghost" id="msgSelCloseBtn" data-i18n-title="close" data-i18n-aria="close" title="Закрыть" aria-label="Закрыть">
+                <svg class="ico"><use href="#i-x"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="msg-sel-filters hidden" id="msgSelFilters">
+            <button type="button" class="msg-sel-chip" id="msgSelToolsBtn" data-sel-cat="tools" data-i18n="msg_sel_cat_tools">Инструменты</button>
+            <button type="button" class="msg-sel-chip" id="msgSelThinkingBtn" data-sel-cat="thinking" data-i18n="msg_sel_cat_thinking">Размышления</button>
+            <button type="button" class="msg-sel-chip" id="msgSelErrorsBtn" data-sel-cat="errors" data-i18n="msg_sel_cat_errors">Ошибки</button>
+          </div>
+        </div>
+
+        <div class="msg-del-stage hidden" id="msgDelStage" role="status" aria-live="polite">
+          <div class="msg-del-ring-wrap">
+            <svg class="msg-del-ring" viewBox="0 0 40 40" aria-hidden="true">
+              <circle class="msg-del-ring-track" cx="20" cy="20" r="17"/>
+              <circle class="msg-del-ring-fill" id="msgDelRingFill" cx="20" cy="20" r="17"/>
+            </svg>
+            <span class="msg-del-ring-num" id="msgDelRingNum">0</span>
+            <svg class="ico msg-del-ring-check" id="msgDelRingCheck" aria-hidden="true"><use href="#i-check"/></svg>
+          </div>
+          <div class="msg-del-copy">
+            <div class="msg-del-top">
+              <span class="msg-del-title" id="msgDelTitle"></span>
+              <span class="msg-del-phase" id="msgDelPhase"></span>
+            </div>
+            <div class="msg-del-sub" id="msgDelSub"></div>
+          </div>
+          <div class="msg-del-rail" aria-hidden="true">
+            <span class="msg-del-rail-fill" id="msgDelRailFill"></span>
+          </div>
+        </div>
       </section>
+
+      <aside class="inspector-drawer hidden" id="inspectorDrawer" aria-label="Инспектор чата">
+        <div class="inspector-inner">
+          <div class="inspector-head">
+            <span class="inspector-title" data-i18n="inspector_title">Инспектор</span>
+            <div class="inspector-head-actions">
+              <button class="btn icon-only ghost sm hidden" id="threadReloadBtn" data-i18n-title="refresh" data-i18n-aria="refresh" title="Обновить" aria-label="Обновить">
+                <svg class="ico"><use href="#i-refresh"/></svg>
+              </button>
+              <button type="button" class="btn icon-only ghost sm" id="inspectorCloseBtn" data-i18n-title="close" data-i18n-aria="close" title="Закрыть" aria-label="Закрыть">
+                <svg class="ico"><use href="#i-x"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="inspector-body">
+            <section class="insp-section hidden" id="inspStatusSec">
+              <div class="insp-sec-lbl" data-i18n="inspector_status">Статус среды</div>
+              <div class="insp-card insp-status-card">
+                <button class="insp-status-btn status-pill hidden" id="threadStatusBtn" title="" aria-label="Статус">
+                  <svg class="ico"><use href="#i-app-window"/></svg>
+                  <span class="status-pill-txt"></span>
+                </button>
+                <div class="insp-status-note hidden" id="inspStatusNote"></div>
+              </div>
+            </section>
+
+            <section class="insp-section hidden" id="inspContextSec">
+              <div class="insp-sec-lbl" data-i18n="inspector_context">Контекст</div>
+              <div class="insp-card insp-context-card">
+                <button class="insp-token-btn token-pill hidden" id="threadTokenPill" title="" aria-label="Токены">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-gauge"/></svg></span>
+                  <span class="token-pill-txt" id="threadTokenText"></span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+                <button class="insp-row-btn hidden" id="threadSlimBtn" data-i18n-title="slim_tip" data-i18n-aria="slim_tip" title="Очистить тяжелые шаги и thinking" aria-label="Очистить тяжелые шаги и thinking">
+                  <span class="insp-row-ico is-accent"><svg class="ico"><use href="#i-sparkles"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="slim_btn_label">Оптимизация контекста</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+              </div>
+            </section>
+
+            <section class="insp-section" id="inspActionsSec">
+              <div class="insp-sec-lbl" data-i18n="inspector_tools">Действия</div>
+              <div class="insp-card insp-group">
+                <button class="insp-row-btn hidden" id="threadNoticesBtn" data-i18n-title="notices_title" title="Системные уведомления">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-info"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="notices_btn">Уведомления</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+                <button class="insp-row-btn hidden" id="threadLockBtn" title="Заблокировать чат">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-lock"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="lock">Забанить</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+                <button class="insp-row-btn hidden" id="threadConvertBtn" data-i18n-title="convert_chat" data-i18n-aria="convert_chat" title="Конвертировать" aria-label="Конвертировать">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-repeat"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="convert_chat">Конвертировать</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+                <button class="insp-row-btn hidden" id="threadExportBtn" data-i18n-title="export_k1tty" data-i18n-aria="export_k1tty" title="Экспорт .k1tty" aria-label="Экспорт .k1tty">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-download"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="export_k1tty">Экспорт .k1tty</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+                <button class="insp-row-btn hidden" id="threadBackupsBtn" data-i18n-title="backups" title="Резервные копии">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-history"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="backups">Резервные копии</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
+              </div>
+            </section>
+
+            <section class="insp-section hidden" id="inspMetaSec">
+              <div class="insp-sec-lbl" data-i18n="inspector_details">Детали диалога</div>
+              <div class="insp-meta-card" id="inspMetaCard"></div>
+            </section>
+          </div>
+        </div>
+      </aside>
     </div>
   </div>
 </div>
@@ -556,19 +670,75 @@
 </div>
 
 <div class="modal-bg" id="editModal">
-  <div class="modal modal-lg">
-    <div class="modal-head">
+  <div class="modal edit-modal" id="editModalBox">
+    <div class="modal-head edit-head">
       <div class="modal-title-wrap">
-        <svg class="ico"><use href="#i-edit"/></svg>
+        <span class="edit-title-ico"><svg class="ico"><use href="#i-edit"/></svg></span>
         <h3 id="editTitle" data-i18n="edit">Изменить</h3>
+        <span class="edit-dirty-pill hidden" id="editDirtyPill" data-i18n="edit_unsaved">Изменено</span>
       </div>
-      <button class="btn icon-only ghost" data-close="editModal" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
+      <div class="edit-head-tools">
+        <div class="edit-mode-seg" role="tablist" aria-label="Editor view">
+          <button type="button" class="edit-seg-btn active" id="editTabWrite" data-edit-tab="write" role="tab" aria-selected="true" data-i18n="edit_tab_write">Редактор</button>
+          <button type="button" class="edit-seg-btn" id="editTabPreview" data-edit-tab="preview" role="tab" aria-selected="false" data-i18n="edit_tab_preview">Превью</button>
+          <button type="button" class="edit-seg-btn" id="editTabDiff" data-edit-tab="diff" role="tab" aria-selected="false" disabled data-i18n="edit_tab_diff">Diff</button>
+        </div>
+        <button type="button" class="btn icon-only ghost sm" id="editFindBtn" aria-pressed="false" data-i18n-title="edit_find_tip" data-i18n-aria="edit_find_tip" title="Найти и заменить (Ctrl+F)" aria-label="Найти и заменить (Ctrl+F)">
+          <svg class="ico"><use href="#i-search"/></svg>
+        </button>
+        <button type="button" class="btn icon-only ghost sm" id="editRevertBtn" disabled data-i18n-title="edit_revert_tip" data-i18n-aria="edit_revert_tip" title="Вернуть исходный текст" aria-label="Вернуть исходный текст">
+          <svg class="ico"><use href="#i-restore"/></svg>
+        </button>
+        <button type="button" class="btn icon-only ghost sm" id="editCopyBtn" data-i18n-title="copy" data-i18n-aria="copy" title="Копировать" aria-label="Копировать">
+          <svg class="ico"><use href="#i-copy"/></svg>
+        </button>
+        <button type="button" class="btn icon-only ghost sm" id="editExpandBtn" aria-pressed="false" data-i18n-title="edit_expand_tip" data-i18n-aria="edit_expand_tip" title="Развернуть окно" aria-label="Развернуть окно">
+          <svg class="ico"><use href="#i-app-window"/></svg>
+        </button>
+        <button type="button" class="btn icon-only ghost sm" data-close="editModal" data-i18n-aria="close" aria-label="Закрыть">
+          <svg class="ico"><use href="#i-x"/></svg>
+        </button>
+      </div>
     </div>
-    <textarea id="editText" class="textarea" spellcheck="false"></textarea>
-    <div class="modal-foot">
+
+    <div class="edit-find-bar hidden" id="editFindBar">
+      <div class="edit-find-group">
+        <svg class="ico"><use href="#i-search"/></svg>
+        <input type="text" id="editFindInput" class="edit-find-input" data-i18n-placeholder="edit_find_ph" placeholder="Найти..." autocomplete="off" spellcheck="false">
+        <span class="edit-find-count" id="editFindCount"></span>
+        <button type="button" class="btn icon-only ghost sm" id="editFindPrevBtn" data-i18n-aria="prev_match" aria-label="Предыдущее"><svg class="ico"><use href="#i-chev-up"/></svg></button>
+        <button type="button" class="btn icon-only ghost sm" id="editFindNextBtn" data-i18n-aria="next_match" aria-label="Следующее"><svg class="ico"><use href="#i-chev-down"/></svg></button>
+      </div>
+      <div class="edit-find-group">
+        <input type="text" id="editReplaceInput" class="edit-find-input" data-i18n-placeholder="edit_replace_ph" placeholder="Заменить на..." autocomplete="off" spellcheck="false">
+        <button type="button" class="btn sm" id="editReplaceOneBtn" data-i18n="edit_replace_one">Заменить</button>
+        <button type="button" class="btn sm" id="editReplaceAllBtn" data-i18n="edit_replace_all">Все</button>
+        <button type="button" class="btn icon-only ghost sm" id="editFindCloseBtn" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+
+    <div class="edit-stage">
+      <textarea id="editText" class="edit-textarea" spellcheck="false"></textarea>
+      <div id="editPreview" class="edit-preview msg-body hidden"></div>
+      <div id="editDiff" class="edit-diff hidden"></div>
+    </div>
+
+    <div class="edit-discard-bar hidden" id="editDiscardBar" role="alert">
+      <svg class="ico"><use href="#i-warn"/></svg>
+      <span class="edit-discard-txt" data-i18n="edit_discard_prompt">Есть несохранённые изменения. Закрыть без сохранения?</span>
       <div class="spacer"></div>
-      <button class="btn" data-close="editModal" data-i18n="cancel">Отмена</button>
-      <button class="btn primary" id="editApplyBtn"><svg class="ico"><use href="#i-check"/></svg><span data-i18n="save">Сохранить</span></button>
+      <button type="button" class="btn sm" id="editStayBtn" data-i18n="edit_stay">Остаться</button>
+      <button type="button" class="btn sm danger" id="editDiscardConfirmBtn" data-i18n="edit_discard_close">Закрыть</button>
+    </div>
+
+    <div class="modal-foot edit-foot">
+      <div class="edit-meta">
+        <span class="edit-stats" id="editStats"></span>
+        <span class="edit-kbd-hint" data-i18n="edit_save_hint">Ctrl+Enter: сохранить</span>
+      </div>
+      <div class="spacer"></div>
+      <button type="button" class="btn" data-close="editModal" data-i18n="cancel">Отмена</button>
+      <button type="button" class="btn primary" id="editApplyBtn"><svg class="ico"><use href="#i-check"/></svg><span data-i18n="save">Сохранить</span></button>
     </div>
   </div>
 </div>
@@ -614,31 +784,38 @@
 </div>
 
 <div class="modal-bg" id="bkModal">
-  <div class="modal modal-lg">
-    <div class="modal-head">
+  <div class="modal bk-modal" role="dialog" aria-modal="true" aria-labelledby="bkTitle">
+    <div class="modal-head bk-head">
       <div class="modal-title-wrap">
-        <svg class="ico"><use href="#i-history"/></svg>
+        <span class="bk-title-ico" aria-hidden="true"><svg class="ico"><use href="#i-history"/></svg></span>
         <h3 id="bkTitle" data-i18n="backups">Резервные копии</h3>
-        <span class="mono-tag hidden" id="bkTotalBadge"></span>
+        <span class="bk-total-pill hidden" id="bkTotalBadge"></span>
       </div>
-      <button class="btn icon-only ghost" data-close="bkModal" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
+      <button class="btn icon-only ghost sm" data-close="bkModal" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
     </div>
-    <label class="backup-setting backup-setting-modal" id="bkAutoBackupWrap">
-      <span class="backup-setting-copy">
-        <span class="backup-setting-title" id="bkAutoBackupLabel" data-i18n="auto_backup">Автоматические копии</span>
-        <span class="backup-setting-hint" id="bkAutoBackupHint" data-i18n="auto_backup_hint">Перед правкой и удалением</span>
-      </span>
-      <input type="checkbox" role="switch" id="bkAutoBackupToggle" aria-labelledby="bkAutoBackupLabel" aria-describedby="bkAutoBackupHint" checked>
-      <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
-    </label>
-    <div class="preview-list bk-list" id="bkList"></div>
-    <div class="modal-foot">
-      <button class="btn danger hidden" id="bkDeleteAllBtn">
+    <div class="bk-body">
+      <label class="backup-setting backup-setting-modal" id="bkAutoBackupWrap">
+        <span class="backup-setting-copy">
+          <span class="backup-setting-title" id="bkAutoBackupLabel" data-i18n="auto_backup">Автоматические копии</span>
+          <span class="backup-setting-hint" id="bkAutoBackupHint" data-i18n="auto_backup_hint">Перед правкой и удалением</span>
+        </span>
+        <input type="checkbox" role="switch" id="bkAutoBackupToggle" aria-labelledby="bkAutoBackupLabel" aria-describedby="bkAutoBackupHint" checked>
+        <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+      </label>
+      <div class="bk-search-wrap hidden" id="bkSearchWrap">
+        <svg class="ico"><use href="#i-search"/></svg>
+        <input type="text" id="bkSearchInput" class="bk-search-input" data-i18n-placeholder="bk_search_ph" placeholder="Фильтр по названию или операции..." autocomplete="off" spellcheck="false">
+        <button type="button" class="btn icon-only ghost sm hidden" id="bkSearchClearBtn" data-i18n-aria="clear" aria-label="Очистить"><svg class="ico"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="bk-list" id="bkList"></div>
+    </div>
+    <div class="modal-foot bk-foot">
+      <button class="btn sm danger hidden" id="bkDeleteAllBtn">
         <svg class="ico"><use href="#i-trash"/></svg>
         <span data-i18n="delete_all_backups">Удалить все копии</span>
       </button>
       <div class="spacer"></div>
-      <button class="btn" data-close="bkModal" data-i18n="close">Закрыть</button>
+      <button class="btn sm primary" data-close="bkModal" data-i18n="close">Закрыть</button>
     </div>
   </div>
 </div>
@@ -899,9 +1076,9 @@
 
 <div class="modal-bg" id="generateModal">
   <div class="modal gen-modal" role="dialog" aria-modal="true" aria-labelledby="genModalTitle">
-    <div class="modal-head">
+    <div class="modal-head gen-head">
       <div class="modal-title-wrap">
-        <svg class="ico gen-head-ico"><use href="#i-sparkles"/></svg>
+        <span class="gen-title-ico" aria-hidden="true"><svg class="ico"><use href="#i-sparkles"/></svg></span>
         <h3 id="genModalTitle" data-i18n="gen_title">Сгенерировать диалог</h3>
       </div>
       <div class="gen-head-right">
@@ -913,7 +1090,7 @@
             <span class="gen-drafts-count hidden" id="genDraftsCount">0</span>
           </button>
         </div>
-        <button class="btn icon-only ghost" data-close="generateModal" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
+        <button class="btn icon-only ghost sm" data-close="generateModal" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
     </div>
 
@@ -926,151 +1103,170 @@
           </div>
           <button type="button" class="btn sm primary" id="genResumeBtn" data-i18n="gen_resume_btn">Открыть предпросмотр</button>
         </div>
+
         <div class="gen-card gen-api-card" id="genApiCard">
-          <div class="gen-seg gen-provider-seg" id="genProviderSeg" role="radiogroup">
-            <button type="button" class="gen-seg-btn active" data-api-prov="openrouter" role="radio" aria-checked="true">
-              <span>OpenRouter</span>
-              <span class="gen-free-tag" data-i18n="gen_free_badge">Free</span>
-            </button>
-            <button type="button" class="gen-seg-btn" data-api-prov="deepseek" role="radio" aria-checked="false">
-              <span>DeepSeek</span>
-            </button>
-            <button type="button" class="gen-seg-btn" data-api-prov="custom" role="radio" aria-checked="false">
-              <span data-i18n="gen_prov_custom">Custom API</span>
-            </button>
-          </div>
-          <div class="gen-api-bar">
-            <div class="gen-api-status">
-              <svg class="ico"><use href="#i-key"/></svg>
-              <span class="gen-api-label" id="genApiLabel" data-i18n="gen_api_key_lbl">API-ключ</span>
-              <span class="gen-key-mask" id="genKeyMask"></span>
-            </div>
-            <div class="gen-api-actions">
-              <button type="button" class="btn sm ghost" id="genEditKeyBtn" data-i18n="gen_edit_key">Изменить</button>
-              <button type="button" class="btn sm ghost" id="genRefreshModelsBtn" data-i18n-title="gen_refresh_models" title="Обновить список моделей">
-                <svg class="ico"><use href="#i-refresh"/></svg>
-                <span data-i18n="gen_models_refresh_short">Модели</span>
+          <div class="gen-card-section">
+            <div class="gen-seg gen-provider-seg" id="genProviderSeg" role="radiogroup">
+              <button type="button" class="gen-seg-btn active" data-api-prov="openrouter" role="radio" aria-checked="true">
+                <span>OpenRouter</span>
+                <span class="gen-free-tag" data-i18n="gen_free_badge">Free</span>
+              </button>
+              <button type="button" class="gen-seg-btn" data-api-prov="deepseek" role="radio" aria-checked="false">
+                <span>DeepSeek</span>
+              </button>
+              <button type="button" class="gen-seg-btn" data-api-prov="custom" role="radio" aria-checked="false">
+                <span data-i18n="gen_prov_custom">Custom API</span>
               </button>
             </div>
-          </div>
-          <div class="gen-api-editor hidden" id="genApiEditor">
-            <div class="gen-field hidden" id="genBaseUrlRow">
-              <label class="field-label" for="genBaseUrlInput" data-i18n="gen_base_url_lbl">Base URL (OpenAI-совместимый)</label>
-              <input id="genBaseUrlInput" class="text-input gen-mono-input" type="url" autocomplete="off" spellcheck="false" placeholder="http://localhost:11434/v1">
+            <div class="gen-api-bar">
+              <div class="gen-api-status">
+                <svg class="ico"><use href="#i-key"/></svg>
+                <span class="gen-api-label" id="genApiLabel" data-i18n="gen_api_key_lbl">API-ключ</span>
+                <span class="gen-key-mask" id="genKeyMask"></span>
+              </div>
+              <div class="gen-api-actions">
+                <button type="button" class="btn sm ghost" id="genEditKeyBtn" data-i18n="gen_edit_key">Изменить</button>
+                <button type="button" class="btn sm ghost" id="genRefreshModelsBtn" data-i18n-title="gen_refresh_models" title="Обновить список моделей">
+                  <svg class="ico"><use href="#i-refresh"/></svg>
+                  <span data-i18n="gen_models_refresh_short">Модели</span>
+                </button>
+              </div>
             </div>
-            <div class="gen-input-group">
-              <input id="genApiKeyInput" class="text-input gen-mono-input" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
-              <button type="button" class="btn icon-only ghost" id="genKeyVisBtn" data-i18n-aria="gen_toggle_key_vis" aria-label="Показать ключ">
-                <svg class="ico" id="genKeyVisIco"><use href="#i-eye"/></svg>
-              </button>
-              <button type="button" class="btn sm primary" id="genSaveKeyBtn" data-i18n="gen_save_check">Сохранить</button>
-              <button type="button" class="btn sm ghost hidden" id="genClearKeyBtn" data-i18n="gen_clear_key">Удалить</button>
+            <div class="gen-api-editor hidden" id="genApiEditor">
+              <div class="gen-field hidden" id="genBaseUrlRow">
+                <label class="field-label" for="genBaseUrlInput" data-i18n="gen_base_url_lbl">Base URL (OpenAI-совместимый)</label>
+                <input id="genBaseUrlInput" class="text-input gen-mono-input" type="url" autocomplete="off" spellcheck="false" placeholder="http://localhost:11434/v1">
+              </div>
+              <div class="gen-input-group">
+                <input id="genApiKeyInput" class="text-input gen-mono-input" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
+                <button type="button" class="btn icon-only ghost sm" id="genKeyVisBtn" data-i18n-aria="gen_toggle_key_vis" aria-label="Показать ключ">
+                  <svg class="ico" id="genKeyVisIco"><use href="#i-eye"/></svg>
+                </button>
+                <button type="button" class="btn sm primary" id="genSaveKeyBtn" data-i18n="gen_save_check">Сохранить</button>
+                <button type="button" class="btn sm ghost hidden" id="genClearKeyBtn" data-i18n="gen_clear_key">Удалить</button>
+              </div>
+              <div class="gen-hint" id="genApiHint"></div>
             </div>
-            <div class="gen-hint" id="genApiHint"></div>
           </div>
-        </div>
 
-        <div class="gen-field" id="genModelField">
-          <div class="gen-label-row">
-            <label class="field-label" for="genModelInput" data-i18n="gen_model_lbl">Модель</label>
-            <button type="button" class="gen-free-filter active" id="genFreeOnlyBtn" aria-pressed="true" data-i18n="gen_free_only_btn">Только бесплатные</button>
-          </div>
-          <div class="gen-model-combo" id="genModelCombo">
-            <input id="genModelInput" class="text-input gen-mono-input gen-model-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="gen_model_ph" placeholder="Выберите или введите ID модели...">
-            <button type="button" class="gen-model-drop-btn" id="genModelDropBtn" data-i18n-aria="gen_model_list_aria" aria-label="Список моделей" aria-expanded="false">
-              <svg class="ico"><use href="#i-chev-down"/></svg>
-            </button>
-            <div class="gen-model-dropdown hidden" id="genModelDropdown" role="listbox"></div>
-          </div>
-        </div>
-
-        <div class="gen-row-2">
-          <div class="gen-field">
-            <div class="field-label" data-i18n="gen_effort_lbl">Уровень размышлений (Effort)</div>
-            <div class="gen-seg" id="genEffortSeg" role="radiogroup">
-              <button type="button" class="gen-seg-btn" data-effort="off" role="radio" aria-checked="false">Off</button>
-              <button type="button" class="gen-seg-btn active" data-effort="low" role="radio" aria-checked="true">Low</button>
-              <button type="button" class="gen-seg-btn" data-effort="high" role="radio" aria-checked="false">High</button>
-              <button type="button" class="gen-seg-btn" data-effort="max" role="radio" aria-checked="false">Max</button>
-            </div>
-          </div>
-          <div class="gen-field">
+          <div class="gen-card-section gen-model-section" id="genModelField">
             <div class="gen-label-row">
-              <label class="field-label" for="genTempRange" data-i18n="gen_temp_lbl">Температура</label>
-              <span class="gen-temp-val" id="genTempVal">0.7</span>
+              <label class="field-label" for="genModelInput" data-i18n="gen_model_lbl">Модель</label>
+              <button type="button" class="gen-free-filter active" id="genFreeOnlyBtn" aria-pressed="true" data-i18n="gen_free_only_btn">Только бесплатные</button>
             </div>
-            <div class="gen-temp-wrap">
-              <input id="genTempRange" class="gen-range" type="range" min="0" max="1.4" step="0.1" value="0.7">
+            <div class="gen-model-combo" id="genModelCombo">
+              <input id="genModelInput" class="text-input gen-mono-input gen-model-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="gen_model_ph" placeholder="Выберите или введите ID модели...">
+              <button type="button" class="gen-model-drop-btn" id="genModelDropBtn" data-i18n-aria="gen_model_list_aria" aria-label="Список моделей" aria-expanded="false">
+                <svg class="ico"><use href="#i-chev-down"/></svg>
+              </button>
+              <div class="gen-model-dropdown hidden" id="genModelDropdown" role="listbox"></div>
             </div>
+          </div>
+
+          <div class="gen-card-section">
+            <div class="gen-row-2">
+              <div class="gen-field">
+                <div class="field-label" data-i18n="gen_effort_lbl">Уровень размышлений (Effort)</div>
+                <div class="gen-seg" id="genEffortSeg" role="radiogroup">
+                  <button type="button" class="gen-seg-btn" data-effort="off" role="radio" aria-checked="false">Off</button>
+                  <button type="button" class="gen-seg-btn active" data-effort="low" role="radio" aria-checked="true">Low</button>
+                  <button type="button" class="gen-seg-btn" data-effort="high" role="radio" aria-checked="false">High</button>
+                  <button type="button" class="gen-seg-btn" data-effort="max" role="radio" aria-checked="false">Max</button>
+                </div>
+              </div>
+              <div class="gen-field">
+                <div class="gen-label-row">
+                  <label class="field-label" for="genTempRange" data-i18n="gen_temp_lbl">Температура</label>
+                  <span class="gen-temp-val" id="genTempVal">0.7</span>
+                </div>
+                <div class="gen-temp-wrap">
+                  <input id="genTempRange" class="gen-range" type="range" min="0" max="1.4" step="0.1" value="0.7">
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="gen-card gen-scenario-card">
+          <div class="gen-card-section">
+            <div class="gen-field">
+              <label class="field-label" for="genTopicInput" data-i18n="gen_topic_lbl">Сценарий и тема диалога</label>
+              <textarea id="genTopicInput" class="textarea gen-topic-ta" rows="4" spellcheck="false" data-i18n-placeholder="gen_topic_ph" placeholder="Опишите, о чем должно было быть общение с ИИ: тема, задачи, тон, ключевые шаги контекста..."></textarea>
+            </div>
+          </div>
+
+          <div class="gen-card-section">
+            <div class="gen-row-2">
+              <div class="gen-field">
+                <div class="field-label" data-i18n="gen_length_lbl">Объем диалога</div>
+                <div class="gen-seg" id="genLengthSeg" role="radiogroup">
+                  <button type="button" class="gen-seg-btn" data-length="short" role="radio" aria-checked="false" data-i18n="gen_len_short">Короткий</button>
+                  <button type="button" class="gen-seg-btn active" data-length="medium" role="radio" aria-checked="true" data-i18n="gen_len_medium">Средний</button>
+                  <button type="button" class="gen-seg-btn" data-length="long" role="radio" aria-checked="false" data-i18n="gen_len_long">Длинный</button>
+                  <button type="button" class="gen-seg-btn" data-length="custom" role="radio" aria-checked="false" data-i18n="gen_len_custom">Свой</button>
+                </div>
+                <div class="gen-turns-row hidden" id="genCustomTurnsWrap">
+                  <label for="genCustomTurnsInput" data-i18n="gen_turns_lbl">Обменов (пар сообщений):</label>
+                  <input id="genCustomTurnsInput" class="text-input gen-turns-input" type="number" min="1" max="30" value="6">
+                </div>
+              </div>
+              <div class="gen-field">
+                <label class="field-label" for="genLangSelect" data-i18n="gen_lang_lbl">Язык диалога</label>
+                <select id="genLangSelect" class="gen-select">
+                  <option value="auto" data-i18n="gen_lang_auto">Авто (по описанию)</option>
+                  <option value="ru">Русский</option>
+                  <option value="en">English</option>
+                  <option value="uk">Українська</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="gen-card-section">
+            <label class="gen-toggle-row" id="genToolsSwitchWrap">
+              <span class="gen-toggle-copy">
+                <span class="gen-card-title" data-i18n="gen_tools_lbl">Добавить шаги инструментов и thinking</span>
+                <span class="gen-card-sub" data-i18n="gen_tools_hint">Генерирует реалистичные вызовы инструментов (tool_use / tool_result) и блоки размышлений</span>
+              </span>
+              <input type="checkbox" role="switch" id="genIncludeToolsToggle" checked>
+              <span class="gen-switch" aria-hidden="true"></span>
+            </label>
           </div>
         </div>
 
         <div class="gen-card gen-folder-card">
-          <div class="gen-card-head">
-            <div class="gen-card-head-copy">
-              <span class="gen-card-title" data-i18n="gen_context_mode_lbl">Контекст проекта</span>
-              <span class="gen-card-sub" data-i18n="gen_context_mode_sub">Привязка к папке на рабочем столе или чистое общение на тему</span>
+          <div class="gen-card-section">
+            <div class="gen-card-head">
+              <div class="gen-card-head-copy">
+                <span class="gen-card-title" data-i18n="gen_context_mode_lbl">Контекст проекта</span>
+                <span class="gen-card-sub" data-i18n="gen_context_mode_sub">Привязка к папке на рабочем столе или чистое общение на тему</span>
+              </div>
+              <div class="gen-seg gen-seg-compact" id="genFolderModeSeg" role="radiogroup">
+                <button type="button" class="gen-seg-btn active" data-folder-mode="folder" role="radio" aria-checked="true" data-i18n="gen_mode_folder">С папкой</button>
+                <button type="button" class="gen-seg-btn" data-folder-mode="plain" role="radio" aria-checked="false" data-i18n="gen_mode_plain">Без папки</button>
+              </div>
             </div>
-            <div class="gen-seg gen-seg-compact" id="genFolderModeSeg" role="radiogroup">
-              <button type="button" class="gen-seg-btn active" data-folder-mode="folder" role="radio" aria-checked="true" data-i18n="gen_mode_folder">С папкой</button>
-              <button type="button" class="gen-seg-btn" data-folder-mode="plain" role="radio" aria-checked="false" data-i18n="gen_mode_plain">Без папки</button>
+            <div class="gen-folder-body" id="genFolderBody">
+              <div class="gen-input-group">
+                <input id="genFolderInput" class="text-input gen-mono-input" type="text" spellcheck="false" data-i18n-placeholder="gen_folder_ph" placeholder="Путь к папке на рабочем столе">
+                <button type="button" class="btn sm ghost" id="genFolderDesktopBtn" data-i18n-title="gen_desktop_reset_tip" title="Подставить рабочий стол" data-i18n="gen_desktop_short">Desktop</button>
+                <button type="button" class="btn icon-only ghost sm" id="genFolderPickBtn" data-i18n-title="gen_pick_folder_tip" data-i18n-aria="gen_pick_folder_tip" title="Выбрать папку" aria-label="Выбрать папку">
+                  <svg class="ico"><use href="#i-folder"/></svg>
+                </button>
+              </div>
+              <div class="gen-hint" data-i18n="gen_folder_hint">По умолчанию подставляется рабочий стол. Можно указать любую папку проекта.</div>
             </div>
-          </div>
-          <div class="gen-folder-body" id="genFolderBody">
-            <div class="gen-input-group">
-              <input id="genFolderInput" class="text-input gen-mono-input" type="text" spellcheck="false" data-i18n-placeholder="gen_folder_ph" placeholder="Путь к папке на рабочем столе">
-              <button type="button" class="btn sm ghost" id="genFolderDesktopBtn" data-i18n-title="gen_desktop_reset_tip" title="Подставить рабочий стол" data-i18n="gen_desktop_short">Desktop</button>
-              <button type="button" class="btn icon-only ghost" id="genFolderPickBtn" data-i18n-title="gen_pick_folder_tip" data-i18n-aria="gen_pick_folder_tip" title="Выбрать папку" aria-label="Выбрать папку">
-                <svg class="ico"><use href="#i-folder"/></svg>
-              </button>
-            </div>
-            <div class="gen-hint" data-i18n="gen_folder_hint">По умолчанию подставляется рабочий стол. Можно указать любую папку проекта.</div>
           </div>
         </div>
-
-        <div class="gen-field">
-          <label class="field-label" for="genTopicInput" data-i18n="gen_topic_lbl">Сценарий и тема диалога</label>
-          <textarea id="genTopicInput" class="textarea gen-topic-ta" rows="4" spellcheck="false" data-i18n-placeholder="gen_topic_ph" placeholder="Опишите, о чем должно было быть общение с ИИ: тема, задачи, тон, ключевые шаги контекста..."></textarea>
-        </div>
-
-        <div class="gen-row-2">
-          <div class="gen-field">
-            <div class="field-label" data-i18n="gen_length_lbl">Объем диалога</div>
-            <div class="gen-seg" id="genLengthSeg" role="radiogroup">
-              <button type="button" class="gen-seg-btn" data-length="short" role="radio" aria-checked="false" data-i18n="gen_len_short">Короткий</button>
-              <button type="button" class="gen-seg-btn active" data-length="medium" role="radio" aria-checked="true" data-i18n="gen_len_medium">Средний</button>
-              <button type="button" class="gen-seg-btn" data-length="long" role="radio" aria-checked="false" data-i18n="gen_len_long">Длинный</button>
-              <button type="button" class="gen-seg-btn" data-length="custom" role="radio" aria-checked="false" data-i18n="gen_len_custom">Свой</button>
-            </div>
-            <div class="gen-turns-row hidden" id="genCustomTurnsWrap">
-              <label for="genCustomTurnsInput" data-i18n="gen_turns_lbl">Обменов (пар сообщений):</label>
-              <input id="genCustomTurnsInput" class="text-input gen-turns-input" type="number" min="1" max="30" value="6">
-            </div>
-          </div>
-          <div class="gen-field">
-            <label class="field-label" for="genLangSelect" data-i18n="gen_lang_lbl">Язык диалога</label>
-            <select id="genLangSelect" class="gen-select">
-              <option value="auto" data-i18n="gen_lang_auto">Авто (по описанию)</option>
-              <option value="ru">Русский</option>
-              <option value="en">English</option>
-              <option value="uk">Українська</option>
-            </select>
-          </div>
-        </div>
-
-        <label class="backup-setting gen-switch-row" id="genToolsSwitchWrap">
-          <span class="backup-setting-copy">
-            <span class="backup-setting-title" data-i18n="gen_tools_lbl">Добавить шаги инструментов и thinking</span>
-            <span class="backup-setting-hint" data-i18n="gen_tools_hint">Генерирует реалистичные вызовы инструментов (tool_use / tool_result) и блоки размышлений</span>
-          </span>
-          <input type="checkbox" role="switch" id="genIncludeToolsToggle" checked>
-          <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
-        </label>
 
         <details class="gen-advanced" id="genAdvancedDetails">
           <summary class="gen-advanced-sum">
-            <span data-i18n="gen_advanced_lbl">Системный промпт и доп. настройки</span>
-            <span class="gen-custom-badge hidden" id="genCustomPromptBadge" data-i18n="gen_custom_badge">Изменен</span>
+            <span class="gen-advanced-sum-left">
+              <svg class="ico gen-advanced-ico" aria-hidden="true"><use href="#i-sliders"/></svg>
+              <span data-i18n="gen_advanced_lbl">Системный промпт и доп. настройки</span>
+              <span class="gen-custom-badge hidden" id="genCustomPromptBadge" data-i18n="gen_custom_badge">Изменен</span>
+            </span>
+            <svg class="ico gen-advanced-chev" aria-hidden="true"><use href="#i-chev-down"/></svg>
           </summary>
           <div class="gen-advanced-body">
             <div class="gen-field">
@@ -1098,9 +1294,11 @@
           </div>
         </details>
 
-        <div class="gen-field">
-          <div class="field-label" data-i18n="gen_target_lbl">Целевая площадка для сохранения</div>
-          <div class="prov-pick-grid gen-prov-grid" id="genTargetGrid"></div>
+        <div class="gen-card gen-target-card">
+          <div class="gen-card-section">
+            <div class="field-label" data-i18n="gen_target_lbl">Целевая площадка для сохранения</div>
+            <div class="prov-pick-grid gen-prov-grid" id="genTargetGrid"></div>
+          </div>
         </div>
 
         <div class="import-error hidden" id="genError" role="alert">
@@ -1143,24 +1341,30 @@
       </div>
 
       <div class="gen-stage hidden" id="genStagePreview">
-        <div class="gen-preview-head">
-          <div class="gen-field gen-preview-title-wrap">
-            <label class="field-label" for="genPreviewTitleInput" data-i18n="chat_title_lbl">Название чата</label>
-            <input id="genPreviewTitleInput" class="text-input" type="text" spellcheck="false">
+        <div class="gen-card gen-preview-head-card">
+          <div class="gen-card-section">
+            <div class="gen-preview-head">
+              <div class="gen-field gen-preview-title-wrap">
+                <label class="field-label" for="genPreviewTitleInput" data-i18n="chat_title_lbl">Название чата</label>
+                <input id="genPreviewTitleInput" class="text-input" type="text" spellcheck="false">
+              </div>
+              <div class="gen-preview-stats" id="genPreviewStats"></div>
+            </div>
           </div>
-          <div class="gen-preview-stats" id="genPreviewStats"></div>
         </div>
 
         <div class="gen-preview-list" id="genPreviewList"></div>
 
-        <div class="gen-preview-save-box">
-          <div class="field-label" data-i18n="gen_target_lbl">Целевая площадка для сохранения</div>
-          <div class="prov-pick-grid gen-prov-grid" id="genPreviewTargetGrid"></div>
-          <label class="check-row">
-            <input type="checkbox" id="genPreviewIncludeTools" checked>
-            <span class="check-control" aria-hidden="true"></span>
-            <span data-i18n="include_service_steps">Включить служебные шаги</span>
-          </label>
+        <div class="gen-card gen-preview-save-box">
+          <div class="gen-card-section">
+            <div class="field-label" data-i18n="gen_target_lbl">Целевая площадка для сохранения</div>
+            <div class="prov-pick-grid gen-prov-grid" id="genPreviewTargetGrid"></div>
+            <label class="gen-toggle-row gen-toggle-compact">
+              <span class="gen-card-title" data-i18n="include_service_steps">Включить служебные шаги</span>
+              <input type="checkbox" role="switch" id="genPreviewIncludeTools" checked>
+              <span class="gen-switch" aria-hidden="true"></span>
+            </label>
+          </div>
         </div>
 
         <div class="import-error hidden" id="genPreviewError" role="alert">

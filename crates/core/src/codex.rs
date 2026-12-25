@@ -8,13 +8,12 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 #[cfg(unix)]
 use fs2::FileExt;
-use regex::Regex;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -33,6 +32,7 @@ pub struct CodexProvider {
     paths: ProviderPaths,
     path_cache: Mutex<HashMap<String, Vec<PathBuf>>>,
     title_cache: Mutex<HashMap<PathBuf, (u64, u128, String, String)>>,
+    index_cache: Mutex<Option<(u64, u128, HashMap<String, String>)>>,
 }
 impl CodexProvider {
     pub fn new(paths: ProviderPaths) -> Self {
@@ -40,6 +40,7 @@ impl CodexProvider {
             paths,
             path_cache: Mutex::new(HashMap::new()),
             title_cache: Mutex::new(HashMap::new()),
+            index_cache: Mutex::new(None),
         }
     }
     fn invalidate_paths(&self, cid: Option<&str>) {
@@ -140,6 +141,28 @@ impl CodexProvider {
         Ok(found)
     }
     fn title(&self, cid: &str) -> String {
+        if let Ok(titles) = self.cached_index_titles() {
+            if let Some(cached_paths) = self
+                .path_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(cid)
+                .cloned()
+            {
+                for p in &cached_paths {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        if let Some(u) = last_uuid_in_str(stem) {
+                            if let Some(t) = titles.get(u).filter(|s| !s.is_empty()) {
+                                return t.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(t) = titles.get(cid).filter(|s| !s.is_empty()) {
+                return t.clone();
+            }
+        }
         self.list()
             .unwrap_or_default()
             .into_iter()
@@ -227,19 +250,130 @@ impl CodexProvider {
         }
         Ok(None)
     }
-    fn list(&self) -> Result<Vec<Value>> {
-        static UUID_RE: OnceLock<Regex> = OnceLock::new();
+    fn cached_index_titles(&self) -> Result<HashMap<String, String>> {
+        let idx = self.index();
+        let Ok(meta) = idx.metadata() else {
+            return Ok(HashMap::new());
+        };
+        if !meta.is_file() {
+            return Ok(HashMap::new());
+        }
+        let len = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        if let Some((l, m, map)) = self
+            .index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *l == len && *m == mtime_nanos {
+                return Ok(map.clone());
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct IndexRow<'a> {
+            #[serde(default, borrow)]
+            id: Option<Cow<'a, str>>,
+            #[serde(default, borrow)]
+            thread_name: Option<Cow<'a, str>>,
+        }
         let mut titles = HashMap::<String, String>::new();
-        if self.index().is_file() {
-            for l in j::read_lines(&self.index())? {
-                if let Ok(v) = l.obj() {
-                    titles.insert(j::s(&v, "id").into(), j::s(&v, "thread_name").into());
+        let mut reader = BufReader::with_capacity(512 * 1024, File::open(&idx)?);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let n = reader.read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                break;
+            }
+            if let Ok(row) = serde_json::from_slice::<IndexRow>(&raw) {
+                titles.insert(
+                    row.id.unwrap_or_default().into_owned(),
+                    row.thread_name.unwrap_or_default().into_owned(),
+                );
+            }
+        }
+        *self.index_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((len, mtime_nanos, titles.clone()));
+        Ok(titles)
+    }
+    fn list(&self) -> Result<Vec<Value>> {
+        let (titles_res, files) = std::thread::scope(|s| {
+            let h_titles = s.spawn(|| self.cached_index_titles());
+            let h_files = s.spawn(|| self.all_files());
+            (h_titles.join().unwrap(), h_files.join().unwrap())
+        });
+        let titles = titles_res?;
+        let stats: Vec<Option<(u64, u128, f64)>> = if files.len() >= 16 {
+            j::parallel_for_each(&files, |p| {
+                let meta = p.metadata().ok()?;
+                let len = meta.len();
+                let mtime_dur = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
+                let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
+                Some((len, nanos, ts))
+            })
+        } else {
+            files
+                .iter()
+                .map(|p| {
+                    let meta = p.metadata().ok()?;
+                    let len = meta.len();
+                    let mtime_dur = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                    let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
+                    let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
+                    Some((len, nanos, ts))
+                })
+                .collect()
+        };
+        let mut ids: Vec<Option<String>> = vec![None; files.len()];
+        let mut misses: Vec<usize> = Vec::new();
+        {
+            let cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, p) in files.iter().enumerate() {
+                let Some((len, nanos, _)) = stats[idx] else {
+                    continue;
+                };
+                if let Some((l, m, id, _)) = cache.get(p) {
+                    if *l == len && *m == nanos {
+                        ids[idx] = Some(id.clone());
+                        continue;
+                    }
+                }
+                misses.push(idx);
+            }
+        }
+        if !misses.is_empty() {
+            let parsed = if misses.len() >= 8 {
+                j::parallel_for_each(&misses, |&idx| (idx, file_meta(&files[idx]).ok()))
+            } else {
+                misses
+                    .iter()
+                    .map(|&idx| (idx, file_meta(&files[idx]).ok()))
+                    .collect()
+            };
+            let mut cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, res) in parsed {
+                if let (Some((len, nanos, _)), Some((id, stamp))) = (stats[idx], res) {
+                    cache.insert(files[idx].clone(), (len, nanos, id.clone(), stamp));
+                    ids[idx] = Some(id);
                 }
             }
         }
         let mut groups = BTreeMap::<String, Vec<(PathBuf, u64, f64)>>::new();
-        for p in self.all_files() {
-            if let Ok((id, _, len, ts)) = self.cached_file_meta(&p) {
+        for ((p, st), id) in files.into_iter().zip(stats).zip(ids) {
+            if let (Some((len, _, ts)), Some(id)) = (st, id) {
                 if !id.is_empty() {
                     groups.entry(id).or_default().push((p, len, ts));
                 }
@@ -255,20 +389,16 @@ impl CodexProvider {
                 );
             }
         }
-        let uuid = UUID_RE.get_or_init(|| {
-            Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap()
-        });
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(groups.len());
         for (cid, entries) in groups {
             let mut title = None;
             for (p, _, _) in &entries {
-                if let Some(m) = uuid
-                    .find_iter(&p.file_stem().unwrap_or_default().to_string_lossy())
-                    .last()
-                {
-                    if let Some(t) = titles.get(m.as_str()).filter(|s| !s.is_empty()) {
-                        title = Some(t.clone());
-                        break;
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(u) = last_uuid_in_str(stem) {
+                        if let Some(t) = titles.get(u).filter(|s| !s.is_empty()) {
+                            title = Some(t.clone());
+                            break;
+                        }
                     }
                 }
             }
@@ -380,6 +510,78 @@ impl CodexProvider {
             bail!("Резервная копия проекции повреждена: {check}")
         }
         Ok(())
+    }
+    fn tail_backup_file(
+        &self,
+        cid: &str,
+        tag: &str,
+        files: &[PathBuf],
+        path: &Path,
+        offset: u64,
+        orig_size: u64,
+        cached_tail: Option<&[u8]>,
+    ) -> Result<PathBuf> {
+        let bdir = self
+            .paths
+            .backup_root
+            .join(cid)
+            .join(format!("{}-{tag}", j::stamp()));
+        fs::create_dir_all(&bdir)?;
+        let mut src = File::open(path)?;
+        let edge_sha = j::prefix_edge_hash(&mut src, offset)?;
+        let tail_dst = bdir.join("tail.bin");
+        let (tail_sha, tail_len) = if let Some(bytes) = cached_tail {
+            j::atomic_write(&tail_dst, bytes)?;
+            (j::sha(bytes), bytes.len() as u64)
+        } else {
+            src.seek(SeekFrom::Start(offset))?;
+            let out = File::create(&tail_dst)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, out);
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = &buf[..n];
+                hasher.update(chunk);
+                total += n as u64;
+                writer.write_all(chunk)?;
+            }
+            writer.flush()?;
+            writer
+                .into_inner()
+                .map_err(|e| e.into_error())?
+                .sync_all()?;
+            (format!("{:x}", hasher.finalize()), total)
+        };
+        let p = bdir.join("projection.sqlite");
+        self.backup_projection(cid, &p)?;
+        let phash = if p.is_file() {
+            j::hash_file(&p)?
+        } else {
+            String::new()
+        };
+        let rel = path.strip_prefix(self.sessions())?.to_string_lossy();
+        let meta = json!({
+            "tid": cid,
+            "created": j::stamp(),
+            "files": files.len(),
+            "tag": tag,
+            "projection_sha256": phash,
+            "tail_backup": {
+                "rel": rel,
+                "offset": offset,
+                "orig_size": orig_size,
+                "tail_len": tail_len,
+                "sha256": tail_sha,
+                "prefix_edge_sha256": edge_sha
+            }
+        });
+        j::save_json(&bdir.join("backup.meta.json"), &meta)?;
+        Ok(bdir)
     }
     fn backup_files_for(&self, cid: &str, tag: &str, files: &[PathBuf]) -> Result<PathBuf> {
         if files.is_empty() {
@@ -563,6 +765,196 @@ impl CodexProvider {
         } else {
             cut_report(cid, mode, &files, &ranges)?
         };
+        if files.len() == 1 {
+            let p = &files[0];
+            let file_len = p.metadata()?.len();
+            if mode == "tail"
+                && ranges.len() == 1
+                && ranges[0].0 == 0
+                && ranges[0].1 > 0
+                && ranges[0].2 == file_len
+            {
+                let cut_off = ranges[0].1;
+                let tail_len = file_len - cut_off;
+                let use_partial =
+                    file_len >= j::PARTIAL_TAIL_MIN_FILE && tail_len <= j::PARTIAL_TAIL_MAX_BYTES;
+                let backup =
+                    if ctx.auto_backup {
+                        ctx.phase("backup");
+                        if use_partial {
+                            Some(self.tail_backup_file(
+                                cid, "stream", &files, p, cut_off, file_len, None,
+                            )?)
+                        } else {
+                            Some(self.backup_files_for(cid, "stream", &files)?)
+                        }
+                    } else {
+                        None
+                    };
+                let marker = backup.as_ref().map(|b| b.join("transaction.json"));
+                if let Some(mp) = &marker {
+                    j::save_json(mp, &json!({"status":"prepared","operation":mode}))?;
+                }
+                let mut undo_tail: Option<tempfile::NamedTempFile> = None;
+                if backup.is_none() {
+                    let mut t = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
+                    let mut src = File::open(p)?;
+                    src.seek(SeekFrom::Start(cut_off))?;
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        let n = src.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        t.write_all(&buf[..n])?;
+                    }
+                    t.as_file().sync_all()?;
+                    undo_tail = Some(t);
+                }
+                let con = self.projection_connection()?;
+                if let Some(c) = &con {
+                    c.execute_batch("BEGIN IMMEDIATE")?;
+                }
+                ctx.phase("cut");
+                let result = (|| -> Result<Value> {
+                    guards[0].truncate_at(cut_off)?;
+                    let mut counts = serde_json::Map::new();
+                    if let Some(c) = &con {
+                        for table in TABLES {
+                            let count = c.execute(
+                                &format!("DELETE FROM \"{table}\" WHERE thread_id=?"),
+                                [cid],
+                            )?;
+                            counts.insert(table.into(), json!(count));
+                        }
+                        c.execute_batch("COMMIT")?;
+                        wal_checkpoint_truncate(c);
+                    }
+                    Ok(Value::Object(counts))
+                })();
+                match result {
+                    Ok(counts) => {
+                        report["projection"] = counts;
+                    }
+                    Err(error) => {
+                        if let Some(c) = &con {
+                            let _ = c.execute_batch("ROLLBACK");
+                        }
+                        if let Some(bdir) = &backup {
+                            let tail_bin = bdir.join("tail.bin");
+                            if tail_bin.is_file() {
+                                let mut f = File::open(&tail_bin)?;
+                                guards[0].replace_tail_from_file(cut_off, &mut f)?;
+                            } else {
+                                let rel = p.strip_prefix(self.sessions())?;
+                                let saved = bdir.join("sessions").join(rel);
+                                if saved.is_file() {
+                                    guards[0].replace_from(&saved)?;
+                                }
+                            }
+                        } else if let Some(u) = undo_tail {
+                            let mut f = File::open(u.path())?;
+                            guards[0].replace_tail_from_file(cut_off, &mut f)?;
+                        }
+                        return Err(error);
+                    }
+                }
+                drop(guards);
+                self.sync_state_db_touch(cid);
+                if let Some(mp) = marker {
+                    j::save_json(&mp, &json!({"status":"complete","operation":mode}))?;
+                }
+                report["backup"] = json!(backup);
+                report["leaks"] = Value::Null;
+                report["warns"] = json!([if self.test_mode() {
+                    "ТЕСТ-РЕЖИМ: изменения пишутся в песочницу."
+                } else {
+                    "После изменения заново откройте тред в Codex; перестроение проекции может занять время."
+                }]);
+                ctx.phase("done");
+                return Ok(report);
+            }
+            if mode == "edit"
+                && off > 0
+                && file_len >= j::PARTIAL_TAIL_MIN_FILE
+                && file_len.saturating_sub(off) <= j::PARTIAL_TAIL_MAX_BYTES
+            {
+                let text = j::s(data, "text");
+                if text.trim().is_empty() {
+                    bail!("Пустой текст, сохранение не выполнено.")
+                }
+                let (tail_off, old_tail, new_tail, edit_rep) = edit_tail_candidate(p, off, text)?;
+                report
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(edit_rep.as_object().unwrap().clone());
+                let backup = if ctx.auto_backup {
+                    ctx.phase("backup");
+                    Some(self.tail_backup_file(
+                        cid,
+                        "stream",
+                        &files,
+                        p,
+                        tail_off,
+                        file_len,
+                        Some(&old_tail),
+                    )?)
+                } else {
+                    None
+                };
+                let marker = backup.as_ref().map(|b| b.join("transaction.json"));
+                if let Some(mp) = &marker {
+                    j::save_json(mp, &json!({"status":"prepared","operation":mode}))?;
+                }
+                let con = self.projection_connection()?;
+                if let Some(c) = &con {
+                    c.execute_batch("BEGIN IMMEDIATE")?;
+                }
+                ctx.phase("edit");
+                let result = (|| -> Result<Value> {
+                    guards[0].write_tail_bytes(tail_off, &new_tail)?;
+                    let mut counts = serde_json::Map::new();
+                    if let Some(c) = &con {
+                        for table in TABLES {
+                            let count = c.execute(
+                                &format!("DELETE FROM \"{table}\" WHERE thread_id=?"),
+                                [cid],
+                            )?;
+                            counts.insert(table.into(), json!(count));
+                        }
+                        c.execute_batch("COMMIT")?;
+                        wal_checkpoint_truncate(c);
+                    }
+                    Ok(Value::Object(counts))
+                })();
+                match result {
+                    Ok(counts) => {
+                        report["projection"] = counts;
+                    }
+                    Err(error) => {
+                        if let Some(c) = &con {
+                            let _ = c.execute_batch("ROLLBACK");
+                        }
+                        let _ = guards[0].write_tail_bytes(tail_off, &old_tail);
+                        return Err(error);
+                    }
+                }
+                drop(guards);
+                self.sync_state_db_touch(cid);
+                if let Some(mp) = marker {
+                    j::save_json(&mp, &json!({"status":"complete","operation":mode}))?;
+                }
+                report["backup"] = json!(backup);
+                report["leaks"] = Value::Null;
+                report["warns"] = json!([if self.test_mode() {
+                    "ТЕСТ-РЕЖИМ: изменения пишутся в песочницу."
+                } else {
+                    "После изменения заново откройте тред в Codex; перестроение проекции может занять время."
+                }]);
+                ctx.phase("done");
+                return Ok(report);
+            }
+        }
         let mut candidates: Vec<Option<tempfile::NamedTempFile>> = Vec::new();
         for (idx, p) in files.iter().enumerate() {
             let mut tmp = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
@@ -697,6 +1089,392 @@ impl CodexProvider {
         ctx.phase("done");
         Ok(report)
     }
+    fn delete_keys(&self, data: &Value, ctx: &OpContext, batch: bool) -> Result<Value> {
+        let cid = j::required(data, "cid")?;
+        self.assert_writable(Some(cid))?;
+        let files = self.files(cid)?;
+        if files.is_empty() {
+            bail!("Тред {cid} не найден")
+        }
+        if files.len() != 1 && !self.test_mode() {
+            bail!("Изменение многосегментного треда вне песочницы недоступно (только чтение).")
+        }
+        let mut guards: Vec<_> = files
+            .iter()
+            .map(|p| j::LockedFile::open(p, true))
+            .collect::<Result<_>>()?;
+        let rev = j::s(data, "revision");
+        if !rev.is_empty() {
+            self.check_revision_files(&files, rev)?;
+        }
+        let raw_keys: Vec<String> = if batch {
+            data["keys"]
+                .as_array()
+                .context("Не передан список ключей для удаления.")?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![j::required(data, "key")?.trim().to_owned()]
+        };
+        if raw_keys.is_empty() {
+            bail!("Не выбраны сообщения для удаления.")
+        }
+        let mut by_file: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+        for key in &raw_keys {
+            let (fi, off) = byte_key(&files, key)?;
+            if off == 0 {
+                bail!("Нельзя удалить метаданные сессии")
+            }
+            by_file.entry(fi).or_default().insert(off);
+        }
+        for &fi in by_file.keys() {
+            validate_ordinals(&files[fi])?;
+        }
+        let tag = if batch { "del_batch" } else { "del_single" };
+        let warns = vec![if self.test_mode() {
+            "ТЕСТ-РЕЖИМ: изменения пишутся в песочницу."
+        } else {
+            "После изменения заново откройте тред в Codex; перестроение проекции может занять время."
+        }];
+        let clear_projection = |c: &Connection| -> Result<()> {
+            for table in TABLES {
+                let exists: bool = c
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        [table],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                if exists {
+                    let _ = c.execute(&format!("DELETE FROM \"{table}\" WHERE thread_id=?"), [cid]);
+                }
+            }
+            Ok(())
+        };
+
+        if files.len() == 1 {
+            let p = &files[0];
+            let offsets = by_file
+                .get(&0)
+                .context("Не выбраны сообщения для удаления.")?;
+            let min_off = *offsets.iter().next().unwrap();
+            let file_len = p.metadata()?.len();
+            let tail_len = file_len.saturating_sub(min_off);
+            let has_ordinals = j::read_at(p, 0)?
+                .obj()
+                .ok()
+                .and_then(|v| v["ordinal"].as_u64())
+                .is_some();
+            let mut next_ordinal = if has_ordinals {
+                j::read_at(p, min_off)?
+                    .obj()
+                    .ok()
+                    .and_then(|v| v["ordinal"].as_u64())
+            } else {
+                None
+            };
+            let use_fast_mem = tail_len <= j::PARTIAL_TAIL_MAX_BYTES;
+            let use_partial_backup =
+                min_off > 0 && file_len >= j::PARTIAL_TAIL_MIN_FILE && use_fast_mem;
+            let mut deleted_keys = Vec::new();
+            let mut deleted_item_ids: HashSet<String> = HashSet::new();
+
+            if use_fast_mem {
+                let mut f = File::open(p)?;
+                f.seek(SeekFrom::Start(min_off))?;
+                let mut old_tail = Vec::new();
+                f.read_to_end(&mut old_tail)?;
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut cursor = 0usize;
+                while cursor < old_tail.len() {
+                    let end = old_tail[cursor..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|i| cursor + i + 1)
+                        .unwrap_or(old_tail.len());
+                    spans.push((cursor, end));
+                    cursor = end;
+                }
+                for &(s, e) in &spans {
+                    let line_off = min_off + s as u64;
+                    if offsets.contains(&line_off) {
+                        deleted_keys.push(format!("0:b{line_off}"));
+                        if let Ok(v) = serde_json::from_slice::<Value>(&old_tail[s..e]) {
+                            if j::s(&v, "type") == "response_item"
+                                && j::s(&v["payload"], "type") == "message"
+                                && matches!(j::s(&v["payload"], "role"), "user" | "assistant")
+                            {
+                                let item_id = j::s(&v["payload"], "id");
+                                if !item_id.is_empty() {
+                                    deleted_item_ids.insert(item_id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut new_tail = Vec::with_capacity(old_tail.len());
+                for &(s, e) in &spans {
+                    let line_off = min_off + s as u64;
+                    let raw = &old_tail[s..e];
+                    if offsets.contains(&line_off) {
+                        continue;
+                    }
+                    if !deleted_item_ids.is_empty()
+                        && contains_bytes(raw, b"event_msg")
+                        && contains_bytes(raw, b"item_completed")
+                    {
+                        if let Ok(v) = serde_json::from_slice::<Value>(raw) {
+                            let mid = j::s(&v["payload"]["item"], "id");
+                            if j::s(&v, "type") == "event_msg"
+                                && j::s(&v["payload"], "type") == "item_completed"
+                                && !mid.is_empty()
+                                && deleted_item_ids.contains(mid)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ord) = next_ordinal {
+                        let mut v: Value = serde_json::from_slice(raw)?;
+                        if v["ordinal"].as_u64() != Some(ord) {
+                            v["ordinal"] = json!(ord);
+                            let ending = j::ending(raw);
+                            new_tail.extend_from_slice(&serde_json::to_vec(&v)?);
+                            new_tail.extend_from_slice(ending);
+                        } else {
+                            new_tail.extend_from_slice(raw);
+                        }
+                        next_ordinal = Some(ord + 1);
+                    } else {
+                        new_tail.extend_from_slice(raw);
+                    }
+                }
+                let backup = if ctx.auto_backup {
+                    ctx.phase("backup");
+                    if use_partial_backup {
+                        Some(self.tail_backup_file(
+                            cid,
+                            tag,
+                            &files,
+                            p,
+                            min_off,
+                            file_len,
+                            Some(&old_tail),
+                        )?)
+                    } else {
+                        Some(self.backup_files_for(cid, tag, &files)?)
+                    }
+                } else {
+                    None
+                };
+                let con = self.projection_connection()?;
+                if let Some(c) = &con {
+                    c.execute_batch("BEGIN IMMEDIATE")?;
+                }
+                ctx.phase("cut");
+                let res = (|| -> Result<()> {
+                    guards[0].write_tail_bytes(min_off, &new_tail)?;
+                    if let Some(c) = &con {
+                        clear_projection(c)?;
+                        c.execute_batch("COMMIT")?;
+                        wal_checkpoint_truncate(c);
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = res {
+                    if let Some(c) = &con {
+                        let _ = c.execute_batch("ROLLBACK");
+                    }
+                    let _ = guards[0].write_tail_bytes(min_off, &old_tail);
+                    return Err(error);
+                }
+                drop(guards);
+                self.sync_state_db_touch(cid);
+                ctx.phase("done");
+                return Ok(json!({
+                    "thread": cid,
+                    "cid": cid,
+                    "provider": "codex",
+                    "deleted_count": deleted_keys.len(),
+                    "deleted_keys": deleted_keys,
+                    "backup": backup,
+                    "warns": warns
+                }));
+            }
+        }
+
+        let mut deleted_keys = Vec::new();
+        let mut deleted_item_ids: HashSet<String> = HashSet::new();
+        for (&fi, offsets) in &by_file {
+            for &off in offsets {
+                deleted_keys.push(format!("{fi}:b{off}"));
+                if let Ok(line) = j::read_at(&files[fi], off) {
+                    if let Ok(v) = line.obj() {
+                        if j::s(&v, "type") == "response_item"
+                            && j::s(&v["payload"], "type") == "message"
+                            && matches!(j::s(&v["payload"], "role"), "user" | "assistant")
+                        {
+                            let item_id = j::s(&v["payload"], "id");
+                            if !item_id.is_empty() {
+                                deleted_item_ids.insert(item_id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let backup = if ctx.auto_backup {
+            ctx.phase("backup");
+            Some(self.backup_files_for(cid, tag, &files)?)
+        } else {
+            None
+        };
+        let mut tail_plans: Vec<(usize, u64, File)> = Vec::new();
+        for (&fi, offsets) in &by_file {
+            let p = &files[fi];
+            let min_off = *offsets.iter().next().unwrap();
+            let has_ordinals = j::read_at(p, 0)?
+                .obj()
+                .ok()
+                .and_then(|v| v["ordinal"].as_u64())
+                .is_some();
+            let mut next_ordinal = if has_ordinals {
+                j::read_at(p, min_off)?
+                    .obj()
+                    .ok()
+                    .and_then(|v| v["ordinal"].as_u64())
+            } else {
+                None
+            };
+            let mut tmp = tempfile::tempfile()?;
+            {
+                let mut src = File::open(p)?;
+                src.seek(SeekFrom::Start(min_off))?;
+                let mut reader = BufReader::with_capacity(256 * 1024, src);
+                let mut writer = BufWriter::with_capacity(256 * 1024, &mut tmp);
+                let mut raw = Vec::new();
+                let mut cur_off = min_off;
+                loop {
+                    raw.clear();
+                    let n = reader.read_until(b'\n', &mut raw)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let line_off = cur_off;
+                    cur_off += n as u64;
+                    if offsets.contains(&line_off) {
+                        continue;
+                    }
+                    if !deleted_item_ids.is_empty()
+                        && contains_bytes(&raw, b"event_msg")
+                        && contains_bytes(&raw, b"item_completed")
+                    {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                            let mid = j::s(&v["payload"]["item"], "id");
+                            if j::s(&v, "type") == "event_msg"
+                                && j::s(&v["payload"], "type") == "item_completed"
+                                && !mid.is_empty()
+                                && deleted_item_ids.contains(mid)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ord) = next_ordinal {
+                        let mut v: Value = serde_json::from_slice(&raw)?;
+                        if v["ordinal"].as_u64() != Some(ord) {
+                            v["ordinal"] = json!(ord);
+                            let ending = j::ending(&raw).to_vec();
+                            let ser = serde_json::to_vec(&v)?;
+                            writer.write_all(&ser)?;
+                            writer.write_all(&ending)?;
+                        } else {
+                            writer.write_all(&raw)?;
+                        }
+                        next_ordinal = Some(ord + 1);
+                    } else {
+                        writer.write_all(&raw)?;
+                    }
+                }
+                writer.flush()?;
+            }
+            tail_plans.push((fi, min_off, tmp));
+        }
+        let mut undo_files: Vec<(usize, u64, tempfile::NamedTempFile)> = Vec::new();
+        if backup.is_none() {
+            for &(fi, min_off, _) in &tail_plans {
+                let mut t = tempfile::NamedTempFile::new_in(files[fi].parent().unwrap())?;
+                let mut src = File::open(&files[fi])?;
+                src.seek(SeekFrom::Start(min_off))?;
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    t.write_all(&buf[..n])?;
+                }
+                t.as_file().sync_all()?;
+                undo_files.push((fi, min_off, t));
+            }
+        }
+        let con = self.projection_connection()?;
+        if let Some(c) = &con {
+            c.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        ctx.phase("cut");
+        let mut written_files: Vec<usize> = Vec::new();
+        let res = (|| -> Result<()> {
+            for (fi, min_off, tmp) in &mut tail_plans {
+                written_files.push(*fi);
+                guards[*fi].replace_tail_from_file(*min_off, tmp)?;
+            }
+            if let Some(c) = &con {
+                clear_projection(c)?;
+                c.execute_batch("COMMIT")?;
+                wal_checkpoint_truncate(c);
+            }
+            Ok(())
+        })();
+        if let Err(error) = res {
+            if let Some(c) = &con {
+                let _ = c.execute_batch("ROLLBACK");
+            }
+            for fi in written_files {
+                if let Some(bdir) = &backup {
+                    let rel = files[fi].strip_prefix(self.sessions())?;
+                    let saved = bdir.join("sessions").join(rel);
+                    if saved.is_file() {
+                        let _ = guards[fi].replace_from(&saved);
+                    }
+                } else if let Some((_, min_off, u)) = undo_files.iter().find(|(i, _, _)| *i == fi) {
+                    if let Ok(mut f) = File::open(u.path()) {
+                        let _ = guards[fi].replace_tail_from_file(*min_off, &mut f);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        drop(guards);
+        self.sync_state_db_touch(cid);
+        ctx.phase("done");
+        Ok(json!({
+            "thread": cid,
+            "cid": cid,
+            "provider": "codex",
+            "deleted_count": deleted_keys.len(),
+            "deleted_keys": deleted_keys,
+            "backup": backup,
+            "warns": warns
+        }))
+    }
     fn delete_conv(&self, data: &Value, ctx: &OpContext) -> Result<Value> {
         let cid = j::required(data, "cid")?;
         self.assert_writable(Some(cid))?;
@@ -708,12 +1486,46 @@ impl CodexProvider {
             .iter()
             .map(|p| j::LockedFile::open(p, true))
             .collect::<Result<_>>()?;
-        let backup = if ctx.auto_backup {
+        let mut prepared_bdir: Option<(PathBuf, String, Vec<String>)> = None;
+        if ctx.auto_backup {
             ctx.phase("backup");
-            Some(self.backup_files_for(cid, "delete", &files)?)
-        } else {
-            None
-        };
+            let bdir = self
+                .paths
+                .backup_root
+                .join(cid)
+                .join(format!("{}-delete", j::stamp()));
+            fs::create_dir_all(&bdir)?;
+            let snapshot = bdir.join("projection.sqlite");
+            self.backup_projection(cid, &snapshot)?;
+            let phash = if snapshot.is_file() {
+                j::hash_file(&snapshot)?
+            } else {
+                String::new()
+            };
+            let idx_lines = if self.index().is_file() {
+                let stems: Vec<_> = files
+                    .iter()
+                    .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
+                    .collect();
+                j::read_lines(&self.index())?
+                    .into_iter()
+                    .filter(|l| {
+                        l.obj().is_ok_and(|v| {
+                            let id = j::s(&v, "id");
+                            id == cid || (!id.is_empty() && stems.iter().any(|s| s.contains(id)))
+                        })
+                    })
+                    .map(|l| {
+                        String::from_utf8_lossy(&l.raw)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            prepared_bdir = Some((bdir, phash, idx_lines));
+        }
         ctx.phase("cut");
         if let Some(c) = self.projection_connection()? {
             c.execute_batch("BEGIN IMMEDIATE")?;
@@ -724,9 +1536,54 @@ impl CodexProvider {
             wal_checkpoint_truncate(&c);
         }
         drop(guards);
-        for p in &files {
-            fs::remove_file(p)?;
-        }
+        let backup = if let Some((bdir, phash, idx_lines)) = prepared_bdir {
+            let mut hashes = serde_json::Map::new();
+            let mut sizes = serde_json::Map::new();
+            let mut any_moved = false;
+            let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let move_res = (|| -> Result<()> {
+                for p in &files {
+                    let rel = p.strip_prefix(self.sessions())?;
+                    let rel_str = rel.to_string_lossy().into_owned();
+                    let dst = bdir.join("sessions").join(rel);
+                    let (h, _, sz, moved) = j::move_into_backup(p, &dst)?;
+                    sizes.insert(rel_str.clone(), json!(sz));
+                    if moved {
+                        any_moved = true;
+                        moved_pairs.push((p.clone(), dst));
+                    } else {
+                        hashes.insert(rel_str, json!(h));
+                        fs::remove_file(p)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = move_res {
+                for (orig, moved_dst) in moved_pairs {
+                    let _ = fs::rename(&moved_dst, &orig);
+                }
+                return Err(err);
+            }
+            let hash = if hashes.len() == 1 && !any_moved {
+                hashes.values().next().unwrap().clone()
+            } else {
+                json!("")
+            };
+            let mut meta = json!({"tid":cid,"created":j::stamp(),"files":files.len(),"tag":"delete","sha256":hash,"file_hashes":hashes,"file_sizes":sizes,"projection_sha256":phash});
+            if any_moved {
+                meta["moved"] = json!(true);
+            }
+            if !idx_lines.is_empty() || self.index().is_file() {
+                meta["session_index_lines"] = json!(idx_lines);
+            }
+            j::save_json(&bdir.join("backup.meta.json"), &meta)?;
+            Some(bdir)
+        } else {
+            for p in &files {
+                fs::remove_file(p)?;
+            }
+            None
+        };
         self.invalidate_paths(Some(cid));
         if self.index().is_file() {
             let stems: Vec<_> = files
@@ -786,6 +1643,17 @@ impl CodexProvider {
         } else {
             vec![self.paths.backup_root.join(cid)]
         };
+        let title_map: HashMap<String, String> = self
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| {
+                let id = j::s(&v, "id");
+                let title = j::s(&v, "title");
+                (!id.is_empty() && !title.is_empty()).then(|| (id.to_owned(), title.to_owned()))
+            })
+            .collect();
+        let index_titles = self.cached_index_titles().unwrap_or_default();
         let (mut groups, mut count, mut size) = (Vec::new(), 0, 0);
         for dir in roots {
             let cid = dir.file_name().unwrap_or_default().to_string_lossy();
@@ -796,21 +1664,26 @@ impl CodexProvider {
                 let tag = j::s(&meta, "tag");
                 let restorable = has_meta
                     && (tag == "delete"
+                        || meta["moved"].as_bool() == Some(true)
                         || meta["tail_backup"].is_object()
                         || matches!(tag, "k1tty_unlock" | "k1tty_lock")
                         || (!j::s(&meta, "sha256").is_empty()
                             && (!j::s(&meta, "projection_sha256").is_empty()
                                 || !bdir.join("projection.sqlite").is_file()))
                         || self.test_mode());
-                let sz = j::size(&bdir);
+                let sz = crate::storage::cached_backup_size(&bdir);
                 count += 1;
                 size += sz;
                 rows.push(json!({"provider":"codex","cid":cid,"dir":bdir,"name":bdir.file_name().unwrap_or_default().to_string_lossy(),"size":sz,"meta":meta,"restorable":restorable,"inspectable":!self.backup_files(&bdir).is_empty(),"reason":if restorable{""}else if !has_meta{"Копия без backup.meta.json"}else{"Старая копия без контрольных сумм требует ручного восстановления"}}));
             }
             if !rows.is_empty() {
-                groups.push(
-                    json!({"provider":"codex","cid":cid,"title":self.title(&cid),"backups":rows}),
-                );
+                let title = title_map
+                    .get(cid.as_ref())
+                    .or_else(|| index_titles.get(cid.as_ref()))
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| cid.to_string());
+                groups.push(json!({"provider":"codex","cid":cid,"title":title,"backups":rows}));
             }
         }
         Ok(
@@ -862,37 +1735,40 @@ impl CodexProvider {
             bail!("Резервная копия не содержит rollout-файлов.")
         }
         let mut targets = Vec::<(PathBuf, PathBuf)>::new();
-        let mut temporary = None;
+        let mut tail_restore: Option<(PathBuf, u64, Vec<u8>, Option<u64>)> = None;
         if tail {
             let tb = &meta["tail_backup"];
             let target = j::safe_join(&self.sessions(), j::required(tb, "rel")?)?;
             let offset = tb["offset"]
                 .as_u64()
                 .context("Недопустимое смещение хвоста")?;
-            let mut tmp = tempfile::NamedTempFile::new_in(target.parent().context("Нет папки")?)?;
+            if !target.is_file() {
+                bail!("Текущий rollout отсутствует для восстановления хвоста")
+            }
             if target.metadata()?.len() < offset {
                 bail!("Текущий rollout короче сохранённого смещения")
-            };
-            let mut source = File::open(&target)?;
-            std::io::copy(
-                &mut std::io::Read::by_ref(&mut source).take(offset),
-                tmp.as_file_mut(),
-            )?;
+            }
+            let expected_edge = j::s(tb, "prefix_edge_sha256");
+            if !expected_edge.is_empty() {
+                let mut f = File::open(&target)?;
+                if j::prefix_edge_hash(&mut f, offset)? != expected_edge {
+                    bail!("Начало rollout изменилось после создания частичной копии")
+                }
+            }
             let bytes = fs::read(bdir.join("tail.bin"))?;
             if let Some(n) = tb["tail_len"].as_u64() {
                 if n != bytes.len() as u64 {
                     bail!("Резервная копия хвоста повреждена")
                 }
             }
-            if let Some(hash) = tb["sha256"].as_str() {
+            if let Some(hash) = tb["sha256"].as_str().filter(|s| !s.is_empty()) {
                 if j::sha(&bytes) != hash {
                     bail!("Контрольная сумма хвоста не совпадает")
                 }
             }
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            targets.push((target, tmp.path().into()));
-            temporary = Some(tmp);
+            let orig_size = tb["orig_size"].as_u64();
+            targets.push((target.clone(), bdir.join("tail.bin")));
+            tail_restore = Some((target, offset, bytes, orig_size));
         } else {
             if meta["files"]
                 .as_u64()
@@ -900,6 +1776,7 @@ impl CodexProvider {
             {
                 bail!("Резервная копия неполная")
             };
+            let is_moved = meta["moved"].as_bool() == Some(true);
             for src in &files {
                 if file_meta(src)?.0 != cid {
                     bail!("Резервная копия относится к другому треду")
@@ -923,12 +1800,28 @@ impl CodexProvider {
                     });
                 let allow_legacy = self.test_mode()
                     || matches!(j::s(&meta, "tag"), "k1tty_lock" | "k1tty_unlock" | "delete");
-                if expected.is_empty() && !allow_legacy {
+                if expected.is_empty() && !allow_legacy && !is_moved {
                     bail!("Старая копия без контрольных сумм требует ручного восстановления.")
                 }
-                if !expected.is_empty() && j::hash_file(src)? != expected {
-                    bail!("Контрольная сумма {} не совпадает", rel.display())
-                };
+                if !expected.is_empty() {
+                    if j::hash_file(src)? != expected {
+                        bail!("Контрольная сумма {} не совпадает", rel.display())
+                    }
+                } else if is_moved {
+                    let expected_size = meta["file_sizes"]
+                        .get(rel_s.as_ref())
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            meta["file_sizes"]
+                                .get(rel_s.replace('/', "\\"))
+                                .and_then(Value::as_u64)
+                        });
+                    if expected_size
+                        .is_some_and(|n| src.metadata().map(|m| m.len()).ok() != Some(n))
+                    {
+                        bail!("Размер {} не совпадает", rel.display())
+                    }
+                }
                 targets.push((j::safe_join(&self.sessions(), &rel_s)?, src.clone()));
             }
         }
@@ -942,7 +1835,28 @@ impl CodexProvider {
         let live = self.files(cid)?;
         let undo = if !live.is_empty() {
             ctx.phase("backup");
-            Some(self.backup_files_for(cid, "before-restore", &live)?)
+            if let Some((ref target, offset, _, _)) = tail_restore {
+                let cur_len = target.metadata().map(|m| m.len()).unwrap_or(0);
+                if live.len() == 1
+                    && offset > 0
+                    && cur_len >= j::PARTIAL_TAIL_MIN_FILE
+                    && cur_len.saturating_sub(offset) <= j::PARTIAL_TAIL_MAX_BYTES
+                {
+                    Some(self.tail_backup_file(
+                        cid,
+                        "before-restore",
+                        &live,
+                        target,
+                        offset,
+                        cur_len,
+                        None,
+                    )?)
+                } else {
+                    Some(self.backup_files_for(cid, "before-restore", &live)?)
+                }
+            } else {
+                Some(self.backup_files_for(cid, "before-restore", &live)?)
+            }
         } else {
             None
         };
@@ -956,11 +1870,27 @@ impl CodexProvider {
         }
         ctx.phase("restore");
         let result = (|| -> Result<()> {
-            for (i, (target, src)) in targets.iter().enumerate() {
-                if let Some(g) = &mut guards[i] {
-                    g.replace_from(src)?;
-                } else {
-                    j::atomic_write(target, &fs::read(src)?)?;
+            if let Some((_, offset, ref bytes, orig_size)) = tail_restore {
+                let g = guards[0]
+                    .as_mut()
+                    .context("Не удалось открыть rollout для восстановления хвоста")?;
+                let cur_len = g.file.metadata()?.len();
+                if cur_len < offset {
+                    bail!("Текущий rollout короче сохранённого смещения")
+                }
+                g.write_tail_bytes(offset, bytes)?;
+                if let Some(expected_len) = orig_size {
+                    if offset + bytes.len() as u64 != expected_len {
+                        bail!("Размер восстановленного rollout не совпадает с исходным")
+                    }
+                }
+            } else {
+                for (i, (target, src)) in targets.iter().enumerate() {
+                    if let Some(g) = &mut guards[i] {
+                        g.replace_from(src)?;
+                    } else {
+                        j::copy_atomic(src, target)?;
+                    }
                 }
             }
             if let Some(c) = &con {
@@ -983,15 +1913,34 @@ impl CodexProvider {
                 let _ = c.execute_batch("ROLLBACK");
             }
             if let Some(undo) = &undo {
-                for (i, (target, _)) in targets.iter().enumerate() {
-                    let saved = undo
-                        .join("sessions")
-                        .join(target.strip_prefix(self.sessions())?);
-                    if saved.is_file() {
-                        if let Some(g) = &mut guards[i] {
-                            g.replace_from(&saved)?;
-                        } else {
-                            j::copy_checked(&saved, target)?;
+                if let Some((_, offset, _, _)) = tail_restore {
+                    let tail_bin = undo.join("tail.bin");
+                    if tail_bin.is_file() {
+                        if let Some(g) = &mut guards[0] {
+                            let mut f = File::open(&tail_bin)?;
+                            let _ = g.replace_tail_from_file(offset, &mut f);
+                        }
+                    } else {
+                        let saved = undo
+                            .join("sessions")
+                            .join(targets[0].0.strip_prefix(self.sessions())?);
+                        if saved.is_file() {
+                            if let Some(g) = &mut guards[0] {
+                                g.replace_from(&saved)?;
+                            }
+                        }
+                    }
+                } else {
+                    for (i, (target, _)) in targets.iter().enumerate() {
+                        let saved = undo
+                            .join("sessions")
+                            .join(target.strip_prefix(self.sessions())?);
+                        if saved.is_file() {
+                            if let Some(g) = &mut guards[i] {
+                                g.replace_from(&saved)?;
+                            } else {
+                                j::copy_atomic(&saved, target)?;
+                            }
                         }
                     }
                 }
@@ -999,7 +1948,6 @@ impl CodexProvider {
             return Err(error);
         }
         drop(guards);
-        drop(temporary);
         self.invalidate_paths(None);
         if let Some(saved) = meta["session_index_lines"].as_array() {
             let mut raw = fs::read_to_string(self.index()).unwrap_or_default();
@@ -1056,39 +2004,57 @@ impl CodexProvider {
         }
         let mut answer = None;
         if let Some(p) = files.last() {
-            let mut n = 0;
-            j::reverse_lines(File::open(p)?, None, |_, raw| {
-                n += 1;
-                if n > 40 {
-                    return Ok(false);
-                }
-                let Ok(v) = serde_json::from_slice::<Value>(raw) else {
-                    return Ok(true);
-                };
-                let pl = &v["payload"];
-                if j::s(pl, "type") == "task_complete" {
-                    if !pl["error"].is_null() && pl["error"] != false {
-                        let e = &pl["error"];
-                        let code = e
-                            .get("codex_error_info")
-                            .or_else(|| e.get("codexErrorInfo"))
-                            .cloned()
-                            .unwrap_or(json!("error"));
-                        let msg = if e.is_object() {
-                            e["message"].clone()
-                        } else {
-                            e.clone()
-                        };
-                        let mut d = describe_error(&code, &msg);
-                        d["is_blocked"] = json!(true);
-                        d["turn_id"] = pl["turn_id"].clone();
-                        d["status"] = json!("failed");
-                        answer = Some(d);
+            let seen = std::cell::Cell::new(0usize);
+            j::reverse_lines_filtered(
+                File::open(p)?,
+                None,
+                |head| {
+                    if seen.get() >= 40 {
+                        return false;
                     }
-                    return Ok(false);
-                }
-                Ok(true)
-            })?;
+                    if codex_head_not_task_complete(head) {
+                        seen.set(seen.get() + 1);
+                        return true;
+                    }
+                    false
+                },
+                |_, raw| {
+                    let n = seen.get() + 1;
+                    seen.set(n);
+                    if n > 40 {
+                        return Ok(false);
+                    }
+                    if !contains_bytes(raw, b"\"task_complete\"") {
+                        return Ok(true);
+                    }
+                    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+                        return Ok(true);
+                    };
+                    let pl = &v["payload"];
+                    if j::s(pl, "type") == "task_complete" {
+                        if !pl["error"].is_null() && pl["error"] != false {
+                            let e = &pl["error"];
+                            let code = e
+                                .get("codex_error_info")
+                                .or_else(|| e.get("codexErrorInfo"))
+                                .cloned()
+                                .unwrap_or(json!("error"));
+                            let msg = if e.is_object() {
+                                e["message"].clone()
+                            } else {
+                                e.clone()
+                            };
+                            let mut d = describe_error(&code, &msg);
+                            d["is_blocked"] = json!(true);
+                            d["turn_id"] = pl["turn_id"].clone();
+                            d["status"] = json!("failed");
+                            answer = Some(d);
+                        }
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            )?;
         }
         Ok(answer)
     }
@@ -1100,30 +2066,16 @@ impl CodexProvider {
         path: &Path,
         offset: u64,
     ) -> Result<PathBuf> {
-        let total: u64 = files
-            .iter()
-            .filter_map(|p| p.metadata().ok())
-            .map(|m| m.len())
-            .sum();
-        if total <= 256 * 1024 * 1024 {
+        let orig_size = path.metadata().map(|m| m.len()).unwrap_or(0);
+        let tail_len = orig_size.saturating_sub(offset);
+        if files.len() != 1
+            || offset == 0
+            || orig_size < j::PARTIAL_TAIL_MIN_FILE
+            || tail_len > j::PARTIAL_TAIL_MAX_BYTES
+        {
             return self.backup_files_for(cid, tag, files);
         }
-        let bdir = self
-            .paths
-            .backup_root
-            .join(cid)
-            .join(format!("{}-{tag}", j::stamp()));
-        fs::create_dir_all(&bdir)?;
-        let mut source = File::open(path)?;
-        source.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        source.read_to_end(&mut bytes)?;
-        j::atomic_write(&bdir.join("tail.bin"), &bytes)?;
-        self.backup_projection(cid, &bdir.join("projection.sqlite"))?;
-        let p = bdir.join("projection.sqlite");
-        let meta = json!({"tid":cid,"created":j::stamp(),"files":files.len(),"tag":tag,"projection_sha256":if p.is_file(){j::hash_file(&p)?}else{String::new()},"tail_backup":{"rel":path.strip_prefix(self.sessions())?.to_string_lossy(),"offset":offset,"orig_size":path.metadata()?.len(),"tail_len":bytes.len(),"sha256":j::sha(&bytes)}});
-        j::save_json(&bdir.join("backup.meta.json"), &meta)?;
-        Ok(bdir)
+        self.tail_backup_file(cid, tag, files, path, offset, orig_size, None)
     }
     fn lock_operation(&self, data: &Value, ctx: &OpContext, unlock: bool) -> Result<Value> {
         let cid = j::required(data, "cid")?;
@@ -1205,55 +2157,68 @@ impl CodexProvider {
         } else {
             None
         };
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        let mut src = BufReader::new(File::open(path)?);
-        let mut off = 0;
+        let mut old_tail = Vec::new();
+        let mut new_tail = Vec::new();
         let mut last_newline = true;
-        loop {
-            let mut raw = Vec::new();
-            let n = src.read_until(b'\n', &mut raw)?;
-            if n == 0 {
-                break;
-            }
-            last_newline = raw.ends_with(b"\n");
-            if let Some(v) = patches.get(&off) {
-                let ending = if !unlock && j::ending(&raw).is_empty() {
-                    b"\n".as_slice()
+        if orig_size > 0 && min_off == orig_size {
+            let mut probe = File::open(path)?;
+            probe.seek(SeekFrom::Start(orig_size - 1))?;
+            let mut last_b = [0u8; 1];
+            probe.read_exact(&mut last_b)?;
+            last_newline = last_b[0] == b'\n';
+        }
+        if min_off < orig_size {
+            let mut f = File::open(path)?;
+            f.seek(SeekFrom::Start(min_off))?;
+            f.read_to_end(&mut old_tail)?;
+            let mut cursor = 0usize;
+            while cursor < old_tail.len() {
+                let end = old_tail[cursor..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| cursor + p + 1)
+                    .unwrap_or(old_tail.len());
+                let raw = &old_tail[cursor..end];
+                last_newline = raw.ends_with(b"\n");
+                let line_off = min_off + cursor as u64;
+                if let Some(v) = patches.get(&line_off) {
+                    let ending = if !unlock && j::ending(raw).is_empty() {
+                        b"\n".as_slice()
+                    } else {
+                        j::ending(raw)
+                    };
+                    let core = serde_json::to_vec(v)?;
+                    new_tail.extend_from_slice(&core);
+                    let pad = raw.len().saturating_sub(core.len() + ending.len());
+                    if pad > 0 {
+                        new_tail.resize(new_tail.len() + pad, b' ');
+                    }
+                    new_tail.extend_from_slice(ending);
                 } else {
-                    j::ending(&raw)
-                };
-                let core = serde_json::to_vec(v)?;
-                tmp.write_all(&core)?;
-                let pad = raw.len().saturating_sub(core.len() + ending.len());
-                for _ in 0..pad {
-                    tmp.write_all(b" ")?;
+                    new_tail.extend_from_slice(raw);
                 }
-                tmp.write_all(ending)?;
-            } else {
-                tmp.write_all(&raw)?;
+                cursor = end;
             }
-            off += n as u64;
         }
         if let Some(v) = &append {
             if orig_size > 0 && !last_newline {
-                tmp.write_all(b"\n")?;
+                new_tail.push(b'\n');
             }
-            serde_json::to_writer(tmp.as_file_mut(), v)?;
-            tmp.write_all(b"\n")?;
+            new_tail.extend_from_slice(&serde_json::to_vec(v)?);
+            new_tail.push(b'\n');
         }
-        tmp.as_file().sync_all()?;
-        let new_size = tmp.as_file().metadata()?.len();
+        let rollout_changed = !patches.is_empty() || append.is_some();
+        let new_size = min_off + new_tail.len() as u64;
         let delta = new_size as i64 - orig_size as i64;
-        let mut undo = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        std::io::copy(&mut File::open(path)?, undo.as_file_mut())?;
-        undo.as_file().sync_all()?;
         let con = self.projection_connection()?;
         if let Some(c) = &con {
             c.execute_batch("BEGIN IMMEDIATE")?;
         }
         ctx.phase(if unlock { "unlock" } else { "lock" });
         let result = (|| -> Result<usize> {
-            guard.replace_from(tmp.path())?;
+            if rollout_changed {
+                guard.write_tail_bytes(min_off, &new_tail)?;
+            }
             let mut changed = 0;
             if let Some(c) = &con {
                 if unlock {
@@ -1283,7 +2248,9 @@ impl CodexProvider {
                 if let Some(c) = &con {
                     let _ = c.execute_batch("ROLLBACK");
                 }
-                guard.replace_from(undo.path())?;
+                if rollout_changed {
+                    let _ = guard.write_tail_bytes(min_off, &old_tail);
+                }
                 return Err(e);
             }
         };
@@ -1371,12 +2338,36 @@ impl CodexProvider {
         let mut heavy_tool_bytes = 0usize;
         let mut raw = Vec::new();
         for p in &files {
-            let mut reader = BufReader::with_capacity(256 * 1024, File::open(p)?);
+            let mut reader = BufReader::with_capacity(1024 * 1024, File::open(p)?);
             loop {
                 raw.clear();
                 let n = reader.read_until(b'\n', &mut raw)?;
                 if n == 0 {
                     break;
+                }
+                if !contains_bytes(&raw, b"\"reasoning\"")
+                    && !contains_bytes(&raw, b"\"k1tty_thinking\"")
+                    && !contains_bytes(&raw, b"\"function_call_output\"")
+                    && !contains_bytes(&raw, b"\"custom_tool_call_output\"")
+                {
+                    continue;
+                }
+                if let Some(hit) = codex_raw_slim_probe(&raw) {
+                    match hit {
+                        CodexSlimProbe::Skip => continue,
+                        CodexSlimProbe::Thinking => {
+                            thinking_count += 1;
+                            thinking_bytes += raw.len();
+                            continue;
+                        }
+                        CodexSlimProbe::ToolOutput(sz) => {
+                            if sz > threshold {
+                                heavy_tool_count += 1;
+                                heavy_tool_bytes += sz.saturating_sub(48);
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let Ok(obj) = serde_json::from_slice::<Value>(&raw) else {
                     continue;
@@ -1455,76 +2446,108 @@ impl CodexProvider {
             .collect::<Result<_>>()?;
         let mut thinking_removed = 0usize;
         let mut tools_trimmed = 0usize;
-        let mut original_total = 0usize;
-        let mut new_total = 0usize;
-        let mut outputs: Vec<Vec<u8>> = Vec::with_capacity(files.len());
-        let mut originals: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+        let mut original_total = 0u64;
+        let mut new_total = 0u64;
+        let mut tmp_files: Vec<File> = Vec::with_capacity(files.len());
         for p in &files {
-            let lines = j::read_lines(p)?;
-            let orig = j::write_lines(&lines);
-            original_total += orig.len();
-            originals.push(orig);
-            let mut kept = Vec::with_capacity(lines.len());
+            original_total += p.metadata()?.len();
+            let mut tmp = tempfile::tempfile()?;
             let mut next_ordinal: Option<u64> = None;
             let mut first_line = true;
-            for mut line in lines {
-                let Ok(mut obj) = line.obj() else {
-                    first_line = false;
-                    kept.push(line);
-                    continue;
-                };
-                if first_line {
-                    first_line = false;
-                    next_ordinal = obj["ordinal"].as_u64().map(|n| n + 1);
-                    kept.push(line);
-                    continue;
-                }
-                let mut modified = false;
-                if remove_thinking
-                    && j::s(&obj, "type") == "event_msg"
-                    && local_reasoning(&obj["payload"])
-                {
-                    thinking_removed += 1;
-                    continue;
-                }
-                if j::s(&obj, "type") == "response_item" {
-                    let pt = j::s(&obj["payload"], "type").to_owned();
-                    if remove_thinking && pt == "reasoning" {
-                        thinking_removed += 1;
+            let mut any_dropped = false;
+            {
+                let mut reader = BufReader::with_capacity(256 * 1024, File::open(p)?);
+                let mut writer = BufWriter::with_capacity(256 * 1024, &mut tmp);
+                let mut raw = Vec::new();
+                loop {
+                    raw.clear();
+                    let n = reader.read_until(b'\n', &mut raw)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if first_line {
+                        first_line = false;
+                        if let Ok(obj) = serde_json::from_slice::<Value>(&raw) {
+                            next_ordinal = obj["ordinal"].as_u64().map(|n| n + 1);
+                        }
+                        writer.write_all(&raw)?;
+                        new_total += raw.len() as u64;
                         continue;
                     }
-                    if trim_heavy_tools
-                        && matches!(
-                            pt.as_str(),
-                            "function_call_output" | "custom_tool_call_output"
-                        )
+                    let may_hit = any_dropped
+                        || (remove_thinking
+                            && (j::contains_bytes(&raw, b"\"reasoning\"")
+                                || j::contains_bytes(&raw, b"\"event_msg\"")))
+                        || (trim_heavy_tools
+                            && (j::contains_bytes(&raw, b"\"function_call_output\"")
+                                || j::contains_bytes(&raw, b"\"custom_tool_call_output\"")));
+                    if !may_hit {
+                        if let Some(ord) = next_ordinal {
+                            next_ordinal = Some(ord + 1);
+                        }
+                        writer.write_all(&raw)?;
+                        new_total += raw.len() as u64;
+                        continue;
+                    }
+                    let Ok(mut obj) = serde_json::from_slice::<Value>(&raw) else {
+                        writer.write_all(&raw)?;
+                        new_total += raw.len() as u64;
+                        continue;
+                    };
+                    let mut modified = false;
+                    if remove_thinking
+                        && j::s(&obj, "type") == "event_msg"
+                        && local_reasoning(&obj["payload"])
                     {
-                        let sz = obj["payload"]["output"].as_str().map(str::len).unwrap_or(0);
-                        if sz > threshold {
-                            obj["payload"]["output"] = json!(format!(
-                                "[trimmed by K1tty Tools: {:.1} KB]",
-                                sz as f64 / 1024.0
-                            ));
-                            modified = true;
-                            tools_trimmed += 1;
+                        thinking_removed += 1;
+                        any_dropped = true;
+                        continue;
+                    }
+                    if j::s(&obj, "type") == "response_item" {
+                        let pt = j::s(&obj["payload"], "type").to_owned();
+                        if remove_thinking && pt == "reasoning" {
+                            thinking_removed += 1;
+                            any_dropped = true;
+                            continue;
+                        }
+                        if trim_heavy_tools
+                            && matches!(
+                                pt.as_str(),
+                                "function_call_output" | "custom_tool_call_output"
+                            )
+                        {
+                            let sz = obj["payload"]["output"].as_str().map(str::len).unwrap_or(0);
+                            if sz > threshold {
+                                obj["payload"]["output"] = json!(format!(
+                                    "[trimmed by K1tty Tools: {:.1} KB]",
+                                    sz as f64 / 1024.0
+                                ));
+                                modified = true;
+                                tools_trimmed += 1;
+                            }
                         }
                     }
-                }
-                if let Some(ord) = next_ordinal {
-                    if obj["ordinal"].as_u64() != Some(ord) {
-                        obj["ordinal"] = json!(ord);
-                        modified = true;
+                    if let Some(ord) = next_ordinal {
+                        if obj["ordinal"].as_u64() != Some(ord) {
+                            obj["ordinal"] = json!(ord);
+                            modified = true;
+                        }
+                        next_ordinal = Some(ord + 1);
                     }
-                    next_ordinal = Some(ord + 1);
+                    if modified {
+                        let end = j::ending(&raw);
+                        let mut out_line = serde_json::to_vec(&obj)?;
+                        out_line.extend_from_slice(end);
+                        writer.write_all(&out_line)?;
+                        new_total += out_line.len() as u64;
+                    } else {
+                        writer.write_all(&raw)?;
+                        new_total += raw.len() as u64;
+                    }
                 }
-                if modified {
-                    line.set(&obj)?;
-                }
-                kept.push(line);
+                writer.flush()?;
             }
-            let out = j::write_lines(&kept);
-            new_total += out.len();
-            outputs.push(out);
+            tmp_files.push(tmp);
         }
         if thinking_removed == 0 && tools_trimmed == 0 {
             return Ok(json!({
@@ -1551,8 +2574,8 @@ impl CodexProvider {
         }
         ctx.phase("cut");
         let res = (|| -> Result<()> {
-            for (i, bytes) in outputs.iter().enumerate() {
-                guards[i].replace_bytes(bytes)?;
+            for (i, tmp) in tmp_files.iter_mut().enumerate() {
+                guards[i].replace_tail_from_file(0, tmp)?;
             }
             if let Some(c) = &con {
                 for table in TABLES {
@@ -1567,14 +2590,21 @@ impl CodexProvider {
             if let Some(c) = &con {
                 let _ = c.execute_batch("ROLLBACK");
             }
-            for (i, orig) in originals.iter().enumerate() {
-                let _ = guards[i].replace_bytes(orig);
+            if let Some(bdir) = &backup {
+                for (i, p) in files.iter().enumerate() {
+                    if let Some(name) = p.file_name() {
+                        let src = bdir.join(name);
+                        if src.is_file() {
+                            let _ = guards[i].replace_from(&src);
+                        }
+                    }
+                }
             }
             return Err(error);
         }
         drop(guards);
         self.sync_state_db_touch(cid);
-        let freed_bytes = original_total.saturating_sub(new_total);
+        let freed_bytes = original_total.saturating_sub(new_total) as usize;
         ctx.phase("done");
         Ok(json!({
             "provider": "codex",
@@ -1613,7 +2643,7 @@ impl CodexProvider {
         let files = self.files(cid)?;
         let mut raw = Vec::new();
         for (fi, p) in files.iter().enumerate() {
-            let mut reader = BufReader::with_capacity(256 * 1024, File::open(p)?);
+            let mut reader = BufReader::with_capacity(1024 * 1024, File::open(p)?);
             let mut offset = 0u64;
             loop {
                 raw.clear();
@@ -1694,6 +2724,19 @@ impl Provider for CodexProvider {
     }
     fn visit_entry_sizes(&self, cid: &str, f: &mut dyn FnMut(EntrySize<'_>) -> bool) -> Result<()> {
         self.visit_lines(cid, &mut |fi, offset, raw, class| {
+            if matches!(class, CodexVisitClass::Response | CodexVisitClass::Tool) {
+                if let Some((kind, subtype, label, bytes)) = codex_fast_entry_size(raw) {
+                    let key = format!("{fi}:b{offset}");
+                    return f(EntrySize {
+                        key: &key,
+                        kind,
+                        subtype,
+                        label: label.as_ref(),
+                        bytes,
+                        text: None,
+                    });
+                }
+            }
             if class == CodexVisitClass::Tool {
                 if let Some((fallback_label, name, bytes)) = codex_tool_size(raw) {
                     let key = format!("{fi}:b{offset}");
@@ -1812,9 +2855,8 @@ impl Provider for CodexProvider {
             "preview_slim" => self.preview_slim(data),
             "apply_slim" => self.apply_slim(data, ctx),
             "apply_edit" | "apply_cut" => self.mutate(op, data, ctx),
-            "delete_single" => {
-                bail!("Удаление одиночной записи не поддерживается этим провайдером")
-            }
+            "delete_single" => self.delete_keys(data, ctx, false),
+            "delete_batch" => self.delete_keys(data, ctx, true),
             "delete_conv" => self.delete_conv(data, ctx),
             "backups" => self.backups(data),
             "backup_entries" => self.backup_entries(data),
@@ -1826,22 +2868,144 @@ impl Provider for CodexProvider {
         }
     }
 }
+fn last_uuid_in_str(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.len() < 36 {
+        return None;
+    }
+    let is_hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    let mut i = b.len() - 36;
+    loop {
+        if b[i + 8] == b'-'
+            && b[i + 13] == b'-'
+            && b[i + 18] == b'-'
+            && b[i + 23] == b'-'
+            && b[i..i + 8].iter().all(|&c| is_hex(c))
+            && b[i + 9..i + 13].iter().all(|&c| is_hex(c))
+            && b[i + 14..i + 18].iter().all(|&c| is_hex(c))
+            && b[i + 19..i + 23].iter().all(|&c| is_hex(c))
+            && b[i + 24..i + 36].iter().all(|&c| is_hex(c))
+        {
+            return Some(&s[i..i + 36]);
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
+struct IsSubagentSource(bool);
+
+impl<'de> serde::Deserialize<'de> for IsSubagentSource {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsSubagentSource;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("source")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(v == "subagent"))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<IsSubagentSource, A::Error> {
+                let mut sub = false;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k == "subagent" {
+                        sub = true;
+                    }
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(IsSubagentSource(sub))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(false))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(false))
+            }
+            fn visit_i64<E: serde::de::Error>(
+                self,
+                _: i64,
+            ) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(false))
+            }
+            fn visit_u64<E: serde::de::Error>(
+                self,
+                _: u64,
+            ) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(false))
+            }
+            fn visit_f64<E: serde::de::Error>(
+                self,
+                _: f64,
+            ) -> std::result::Result<IsSubagentSource, E> {
+                Ok(IsSubagentSource(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<IsSubagentSource, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsSubagentSource(false))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CodexMetaPayload<'a> {
+    #[serde(default)]
+    source: Option<IsSubagentSource>,
+    #[serde(default, borrow)]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    parent_thread_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexMetaLine<'a> {
+    #[serde(default, borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    payload: Option<CodexMetaPayload<'a>>,
+}
+
 fn file_meta(path: &Path) -> Result<(String, String)> {
     let mut first = Vec::new();
     BufReader::new(File::open(path)?).read_until(b'\n', &mut first)?;
-    let v: Value = serde_json::from_slice(&first)?;
-    let pl = &v["payload"];
-    let source = &pl["source"];
-    if source == "subagent" || source.get("subagent").is_some() {
-        return Ok((String::new(), j::s(&v, "timestamp").into()));
+    let v: CodexMetaLine = serde_json::from_slice(&first)?;
+    let ts = v.timestamp.unwrap_or_default().into_owned();
+    let Some(pl) = v.payload else {
+        return Ok((String::new(), ts));
+    };
+    if pl.source.is_some_and(|s| s.0) {
+        return Ok((String::new(), ts));
     }
-    let id = pl["session_id"]
-        .as_str()
+    let id = pl
+        .session_id
+        .as_deref()
         .filter(|s| !s.is_empty())
-        .or_else(|| pl["parent_thread_id"].as_str().filter(|s| !s.is_empty()))
-        .or_else(|| pl["id"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| pl.parent_thread_id.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| pl.id.as_deref().filter(|s| !s.is_empty()))
         .unwrap_or("");
-    Ok((id.into(), j::s(&v, "timestamp").into()))
+    Ok((id.into(), ts))
 }
 
 fn join_text(content: &Value) -> String {
@@ -2032,9 +3196,14 @@ fn entry(it: Value, writable: bool) -> Value {
         Some("aborted" | "compact" | "config")
     );
     let mut actions = Vec::new();
+    let is_session_meta = raw_subtype.as_ref().and_then(Value::as_str) == Some("instructions")
+        || map.get("line").and_then(Value::as_str) == Some("b0");
     if writable {
         if matches!(k.as_str(), "user" | "assistant" | "system" | "tool") && !non_editable {
             actions.push("edit");
+        }
+        if !is_session_meta {
+            actions.push("del_single");
         }
         if k == "user" {
             actions.push("cut_head");
@@ -2084,6 +3253,50 @@ struct CodexKindProbe<'a> {
     typ: Option<Cow<'a, str>>,
     payload: Option<CodexPayloadProbe<'a>>,
 }
+fn codex_head_not_task_complete(head: &[u8]) -> bool {
+    let Some(mut top) = j::RawObject::at(head, 0) else {
+        return false;
+    };
+    while let Some(Some((key, v))) = top.next_field() {
+        match key {
+            b"type" => {
+                let Some(t) = j::raw_plain_str(head, v) else {
+                    return false;
+                };
+                if t != b"event_msg" {
+                    return true;
+                }
+                if top.skip(v).is_none() {
+                    return false;
+                }
+            }
+            b"payload" => {
+                let Some(mut pl) = j::RawObject::at(head, v) else {
+                    return false;
+                };
+                while let Some(Some((pk, pv))) = pl.next_field() {
+                    if pk == b"type" {
+                        let Some(pt) = j::raw_plain_str(head, pv) else {
+                            return false;
+                        };
+                        return pt != b"task_complete";
+                    }
+                    if pl.skip(pv).is_none() {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            _ => {
+                if top.skip(v).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn codex_fast_skip_inner(raw: &[u8]) -> Option<bool> {
     let mut top = j::RawObject::at(raw, 0)?;
     let mut seen_type = false;
@@ -2102,12 +3315,36 @@ fn codex_fast_skip_inner(raw: &[u8]) -> Option<bool> {
             }
             b"payload" => {
                 let mut pl = j::RawObject::at(raw, v)?;
+                let mut pt_val: Option<&[u8]> = None;
+                let mut role_val: Option<&[u8]> = None;
                 while let Some((pk, pv)) = pl.next_field()? {
                     if pk == b"type" {
                         let pt = j::raw_plain_str(raw, pv)?;
-                        return Some(pt != b"message" && pt != b"task_complete");
+                        if pt != b"message" && pt != b"task_complete" {
+                            return Some(true);
+                        }
+                        if pt == b"task_complete" {
+                            return Some(false);
+                        }
+                        pt_val = Some(pt);
+                        if role_val.is_some() {
+                            break;
+                        }
+                    } else if pk == b"role" {
+                        role_val = Some(j::raw_plain_str(raw, pv)?);
+                        if pt_val.is_some() {
+                            break;
+                        }
                     }
-                    pl.skip(pv)?;
+                    if pl.skip(pv).is_none() {
+                        break;
+                    }
+                }
+                if pt_val == Some(b"message") {
+                    if let Some(role) = role_val {
+                        return Some(role != b"user" && role != b"assistant");
+                    }
+                    return Some(false);
                 }
                 return Some(true);
             }
@@ -2120,6 +3357,9 @@ fn codex_raw_fast_skip(raw: &[u8]) -> bool {
     codex_fast_skip_inner(raw).unwrap_or(false)
 }
 fn codex_raw_may_be_dialogue(raw: &[u8]) -> bool {
+    if let Some(skip) = codex_fast_skip_inner(raw) {
+        return !skip;
+    }
     let Ok(probe) = serde_json::from_slice::<CodexKindProbe>(raw) else {
         return false;
     };
@@ -2168,9 +3408,19 @@ fn read_page(
         j::reverse_lines_filtered(
             File::open(&files[fi])?,
             if fi == last { end } else { None },
-            |head| !include && codex_raw_fast_skip(head),
+            |head| {
+                if include {
+                    codex_head_skip_non_entry(head)
+                } else {
+                    codex_raw_fast_skip(head)
+                }
+            },
             |off, raw| {
-                if !include && !codex_raw_may_be_dialogue(raw) {
+                if include {
+                    if codex_visit_skip(raw) {
+                        return Ok(true);
+                    }
+                } else if !codex_raw_may_be_dialogue(raw) {
                     return Ok(true);
                 }
                 let Ok(v) = serde_json::from_slice::<Value>(raw) else {
@@ -2238,7 +3488,7 @@ fn read_page_around(
         } else {
             0
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, f);
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
         loop {
             raw.clear();
             let n = reader.read_until(b'\n', &mut raw)?;
@@ -2248,11 +3498,14 @@ fn read_page_around(
             let cur_off = offset;
             offset += n as u64;
             let is_target = fi == target_fi && cur_off == target_off;
-            if !is_target
-                && !include
-                && (codex_raw_fast_skip(&raw) || !codex_raw_may_be_dialogue(&raw))
-            {
-                continue;
+            if !is_target {
+                if include {
+                    if codex_visit_skip(&raw) {
+                        continue;
+                    }
+                } else if codex_raw_fast_skip(&raw) || !codex_raw_may_be_dialogue(&raw) {
+                    continue;
+                }
             }
             let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
                 continue;
@@ -2301,9 +3554,19 @@ fn read_page_around(
             } else {
                 None
             },
-            |head| !include && codex_raw_fast_skip(head),
+            |head| {
+                if include {
+                    codex_head_skip_non_entry(head)
+                } else {
+                    codex_raw_fast_skip(head)
+                }
+            },
             |off, line_raw| {
-                if !include && !codex_raw_may_be_dialogue(line_raw) {
+                if include {
+                    if codex_visit_skip(line_raw) {
+                        return Ok(true);
+                    }
+                } else if !codex_raw_may_be_dialogue(line_raw) {
                     return Ok(true);
                 }
                 let Ok(v) = serde_json::from_slice::<Value>(line_raw) else {
@@ -2494,8 +3757,27 @@ fn cut_report(cid: &str, mode: &str, files: &[PathBuf], ranges: &[CutRange]) -> 
         json!({"thread":cid,"mode":mode,"files_total":files.len(),"rollout_lines":if exact{Some(lines)}else{None},"rollout_files":whole,"bytes":bytes,"count_incomplete":!exact,"will_delete":{"steps_preview":previews,"steps_preview_count":if exact{Some(messages)}else{None}}}),
     )
 }
+#[derive(serde::Deserialize)]
+struct OrdinalOnly {
+    ordinal: Option<u64>,
+}
+fn codex_raw_ordinal(raw: &[u8]) -> Option<Option<u64>> {
+    let mut obj = j::RawObject::at(raw, 0)?;
+    while let Some((k, v)) = obj.next_field()? {
+        if k == b"ordinal" {
+            return if raw.get(v..v + 4) == Some(b"null") {
+                Some(None)
+            } else {
+                let (_, n) = j::raw_u64(raw, v)?;
+                Some(Some(n))
+            };
+        }
+        obj.skip(v)?;
+    }
+    Some(None)
+}
 fn validate_ordinals(path: &Path) -> Result<()> {
-    let mut reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
     let mut first = Vec::new();
     if reader.read_until(b'\n', &mut first)? == 0 {
         bail!("Пустой rollout")
@@ -2509,13 +3791,20 @@ fn validate_ordinals(path: &Path) -> Result<()> {
             bail!("Недопустимая нумерация rollout")
         };
         let mut ordinal = start + 1;
+        let mut raw = Vec::new();
         loop {
-            let mut raw = Vec::new();
+            raw.clear();
             if reader.read_until(b'\n', &mut raw)? == 0 {
                 break;
             }
-            let row: Value = serde_json::from_slice(&raw)?;
-            if row["ordinal"].as_u64() != Some(ordinal) {
+            let found = match codex_raw_ordinal(&raw) {
+                Some(opt) => opt,
+                None => {
+                    let row: OrdinalOnly = serde_json::from_slice(&raw)?;
+                    row.ordinal
+                }
+            };
+            if found != Some(ordinal) {
                 bail!("Нарушена нумерация rollout около записи {ordinal}; изменение отменено")
             };
             ordinal += 1;
@@ -2567,25 +3856,7 @@ fn strip_tid_refs(v: &mut Value, tid: &str) -> bool {
     }
 }
 fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return false;
-    }
-    let first = needle[0];
-    let rest = &needle[1..];
-    let limit = hay.len() - rest.len();
-    let mut i = 0usize;
-    while i < limit {
-        if let Some(pos) = hay[i..limit].iter().position(|&b| b == first) {
-            let start = i + pos;
-            if &hay[start + 1..start + needle.len()] == rest {
-                return true;
-            }
-            i = start + 1;
-        } else {
-            break;
-        }
-    }
-    false
+    j::contains_bytes(hay, needle)
 }
 fn codex_raw_skip_visit(raw: &[u8]) -> bool {
     (contains_bytes(raw, b"token_count")
@@ -2702,6 +3973,387 @@ fn codex_class_skip(raw: &[u8], class: CodexVisitClass) -> bool {
         CodexVisitClass::Unknown => codex_raw_skip_visit(raw),
     }
 }
+fn codex_head_skip_non_entry(head: &[u8]) -> bool {
+    let Some(mut top) = j::RawObject::at(head, 0) else {
+        return false;
+    };
+    let mut top_type: Option<&[u8]> = None;
+    let mut payload_type: Option<&[u8]> = None;
+    let mut item_type: Option<&[u8]> = None;
+    while let Some(Some((key, v))) = top.next_field() {
+        match key {
+            b"type" => {
+                if top_type.is_some() {
+                    return false;
+                }
+                let Some(t) = j::raw_plain_str(head, v) else {
+                    return false;
+                };
+                if matches!(t, b"session_meta" | b"compacted") {
+                    return false;
+                }
+                if t != b"response_item" && t != b"event_msg" {
+                    return true;
+                }
+                top_type = Some(t);
+                if top.skip(v).is_none() {
+                    break;
+                }
+            }
+            b"payload" => {
+                if payload_type.is_some() {
+                    return false;
+                }
+                let Some(mut pl) = j::RawObject::at(head, v) else {
+                    return false;
+                };
+                while let Some(Some((pk, pv))) = pl.next_field() {
+                    if pk == b"type" {
+                        payload_type = j::raw_plain_str(head, pv);
+                        if payload_type != Some(b"item_completed") {
+                            break;
+                        }
+                    } else if pk == b"item" {
+                        if let Some(mut it) = j::RawObject::at(head, pv) {
+                            while let Some(Some((ik, iv))) = it.next_field() {
+                                if ik == b"type" {
+                                    item_type = j::raw_plain_str(head, iv);
+                                    break;
+                                }
+                                if it.skip(iv).is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        if payload_type.is_some() {
+                            break;
+                        }
+                    }
+                    if pl.skip(pv).is_none() {
+                        break;
+                    }
+                }
+                if top_type.is_some() {
+                    break;
+                }
+                if top.skip(v).is_none() {
+                    break;
+                }
+            }
+            _ => {
+                if top.skip(v).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    let (Some(tt), Some(pt)) = (top_type, payload_type) else {
+        return false;
+    };
+    if tt == b"event_msg" {
+        if pt == b"item_completed" {
+            return item_type.is_some_and(|it| it != b"Reasoning");
+        }
+        return !matches!(pt, b"task_complete" | b"turn_aborted");
+    }
+    !matches!(
+        pt,
+        b"message"
+            | b"reasoning"
+            | b"custom_tool_call"
+            | b"function_call"
+            | b"custom_tool_call_output"
+            | b"function_call_output"
+            | b"configuration_update"
+    )
+}
+enum CodexSlimProbe {
+    Skip,
+    Thinking,
+    ToolOutput(usize),
+}
+fn codex_raw_slim_probe(raw: &[u8]) -> Option<CodexSlimProbe> {
+    let mut top = j::RawObject::at(raw, 0)?;
+    let mut tt: Option<&[u8]> = None;
+    let mut pl_pos: Option<usize> = None;
+    while let Some((k, v)) = top.next_field()? {
+        match k {
+            b"type" => {
+                if tt.is_some() {
+                    return None;
+                }
+                tt = Some(j::raw_plain_str(raw, v)?);
+            }
+            b"payload" => {
+                if pl_pos.is_some() {
+                    return None;
+                }
+                pl_pos = Some(v);
+            }
+            _ => {}
+        }
+        top.skip(v)?;
+    }
+    let t = tt?;
+    if t == b"event_msg" {
+        return None;
+    }
+    if t != b"response_item" {
+        return Some(CodexSlimProbe::Skip);
+    }
+    let mut pl = j::RawObject::at(raw, pl_pos?)?;
+    let mut pt: Option<&[u8]> = None;
+    let mut out_pos: Option<usize> = None;
+    while let Some((pk, pv)) = pl.next_field()? {
+        match pk {
+            b"type" => {
+                if pt.is_some() {
+                    return None;
+                }
+                pt = Some(j::raw_plain_str(raw, pv)?);
+            }
+            b"output" => {
+                if out_pos.is_some() {
+                    return None;
+                }
+                out_pos = Some(pv);
+            }
+            _ => {}
+        }
+        pl.skip(pv)?;
+    }
+    match pt? {
+        b"reasoning" => Some(CodexSlimProbe::Thinking),
+        b"function_call_output" | b"custom_tool_call_output" => match out_pos {
+            None => Some(CodexSlimProbe::ToolOutput(0)),
+            Some(op) if raw.get(op) == Some(&b'"') => {
+                let (_, len) = j::raw_json_str_len(raw, op)?;
+                Some(CodexSlimProbe::ToolOutput(len))
+            }
+            Some(_) => Some(CodexSlimProbe::ToolOutput(0)),
+        },
+        _ => Some(CodexSlimProbe::Skip),
+    }
+}
+fn codex_raw_join_text_len(
+    raw: &[u8],
+    arr_pos: usize,
+    reject_auto_injected: bool,
+) -> Option<(usize, usize)> {
+    if raw.get(arr_pos) != Some(&b'[') {
+        return if raw.get(arr_pos..arr_pos + 4) == Some(b"null") {
+            Some((0, 0))
+        } else {
+            None
+        };
+    }
+    let mut p = j::raw_ws(raw, arr_pos + 1);
+    if *raw.get(p)? == b']' {
+        return Some((0, 0));
+    }
+    let mut total = 0usize;
+    let mut parts = 0usize;
+    loop {
+        if *raw.get(p)? == b'{' {
+            let mut obj = j::RawObject::at(raw, p)?;
+            let mut text_pos: Option<usize> = None;
+            while let Some((k, v)) = obj.next_field()? {
+                if k == b"text" {
+                    if text_pos.is_some() {
+                        return None;
+                    }
+                    text_pos = Some(v);
+                }
+                obj.skip(v)?;
+            }
+            if let Some(tp) = text_pos {
+                if raw.get(tp) == Some(&b'"') {
+                    let (end, len) = j::raw_json_str_len(raw, tp)?;
+                    if len > 0 {
+                        if reject_auto_injected && parts == 0 {
+                            let inner = raw.get(tp + 1..end - 1)?;
+                            if inner[0] == b'<'
+                                || inner[0] == b'\\'
+                                || inner[0].is_ascii_whitespace()
+                            {
+                                return None;
+                            }
+                        }
+                        total += len;
+                        parts += 1;
+                    }
+                }
+            }
+        }
+        p = j::raw_skip_value(raw, p)?;
+        p = j::raw_ws(raw, p);
+        match *raw.get(p)? {
+            b',' => p = j::raw_ws(raw, p + 1),
+            b']' => return Some((total + 2 * parts.saturating_sub(1), parts)),
+            _ => return None,
+        }
+    }
+}
+fn codex_fast_entry_size(
+    raw: &[u8],
+) -> Option<(&'static str, &'static str, Cow<'static, str>, usize)> {
+    let mut top = j::RawObject::at(raw, 0)?;
+    let mut tt: Option<&[u8]> = None;
+    let mut pl_pos: Option<usize> = None;
+    while let Some((k, v)) = top.next_field()? {
+        match k {
+            b"type" => {
+                if tt.is_some() {
+                    return None;
+                }
+                tt = Some(j::raw_plain_str(raw, v)?);
+            }
+            b"payload" => {
+                if pl_pos.is_some() {
+                    return None;
+                }
+                pl_pos = Some(v);
+            }
+            _ => {}
+        }
+        top.skip(v)?;
+    }
+    if tt != Some(b"response_item") {
+        return None;
+    }
+    let mut pl = j::RawObject::at(raw, pl_pos?)?;
+    let mut pt: Option<&[u8]> = None;
+    let mut role: Option<&[u8]> = None;
+    let mut name: Option<&[u8]> = None;
+    let mut content_pos: Option<usize> = None;
+    let mut summary_pos: Option<usize> = None;
+    let mut input_pos: Option<usize> = None;
+    let mut args_pos: Option<usize> = None;
+    let mut output_pos: Option<usize> = None;
+    while let Some((pk, pv)) = pl.next_field()? {
+        match pk {
+            b"type" => {
+                if pt.is_some() {
+                    return None;
+                }
+                pt = Some(j::raw_plain_str(raw, pv)?);
+            }
+            b"role" => {
+                if role.is_some() {
+                    return None;
+                }
+                role = Some(j::raw_plain_str(raw, pv)?);
+            }
+            b"name" => {
+                if name.is_some() {
+                    return None;
+                }
+                name = Some(j::raw_plain_str(raw, pv)?);
+            }
+            b"content" => {
+                if content_pos.is_some() {
+                    return None;
+                }
+                content_pos = Some(pv);
+            }
+            b"summary" => {
+                if summary_pos.is_some() {
+                    return None;
+                }
+                summary_pos = Some(pv);
+            }
+            b"input" => {
+                if input_pos.is_some() {
+                    return None;
+                }
+                input_pos = Some(pv);
+            }
+            b"arguments" => {
+                if args_pos.is_some() {
+                    return None;
+                }
+                args_pos = Some(pv);
+            }
+            b"output" => {
+                if output_pos.is_some() {
+                    return None;
+                }
+                output_pos = Some(pv);
+            }
+            _ => {}
+        }
+        pl.skip(pv)?;
+    }
+    match pt? {
+        b"message" => {
+            let r = role.unwrap_or(b"");
+            let reject_auto = r == b"user";
+            let bytes = match content_pos {
+                None => 0,
+                Some(cp) => codex_raw_join_text_len(raw, cp, reject_auto)?.0,
+            };
+            match r {
+                b"user" => Some(("user", "user", Cow::Borrowed("Вы"), bytes)),
+                b"assistant" => Some(("assistant", "assistant", Cow::Borrowed("Codex"), bytes)),
+                _ => Some(("system", "system", Cow::Borrowed("Система"), bytes)),
+            }
+        }
+        b"reasoning" => {
+            let bytes = match summary_pos {
+                None => 0,
+                Some(sp) => codex_raw_join_text_len(raw, sp, false)?.0,
+            };
+            Some(("tool", "thinking", Cow::Borrowed("reasoning"), bytes))
+        }
+        b"function_call_output" | b"custom_tool_call_output" => {
+            let bytes = match output_pos {
+                None => 0,
+                Some(op) => match *raw.get(op)? {
+                    b'"' => j::raw_json_str_len(raw, op)?.1,
+                    b'n' if raw.get(op..op + 4) == Some(b"null") => 0,
+                    b'[' => {
+                        let (len, parts) = codex_raw_join_text_len(raw, op, false)?;
+                        if parts == 0 {
+                            return None;
+                        }
+                        len
+                    }
+                    _ => return None,
+                },
+            };
+            Some(("tool", "tool", Cow::Borrowed("вывод"), bytes))
+        }
+        b"function_call" | b"custom_tool_call" => {
+            let val_pos = input_pos.or(args_pos);
+            let bytes = match val_pos {
+                None => 0,
+                Some(vp) => match *raw.get(vp)? {
+                    b'"' => j::raw_json_str_len(raw, vp)?.1,
+                    b'n' if raw.get(vp..vp + 4) == Some(b"null") => 0,
+                    _ => return None,
+                },
+            };
+            let label = match name
+                .filter(|s| !s.is_empty())
+                .and_then(|s| std::str::from_utf8(s).ok())
+            {
+                Some(s) => Cow::Owned(s.to_owned()),
+                None => Cow::Borrowed(if pt == Some(b"function_call") {
+                    "function_call"
+                } else {
+                    "custom_tool_call"
+                }),
+            };
+            let subtype = if label.as_ref() == "reasoning" {
+                "thinking"
+            } else {
+                "tool"
+            };
+            Some(("tool", subtype, label, bytes))
+        }
+        _ => None,
+    }
+}
 fn codex_visit_skip(raw: &[u8]) -> bool {
     codex_class_skip(raw, codex_visit_class(raw))
 }
@@ -2740,7 +4392,7 @@ impl<'de> serde::Deserialize<'de> for CodexToolPayload {
                             return Err(A::Error::custom("duplicate field"))
                         }
                         _ => {
-                            map.next_value::<Value>()?;
+                            map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
@@ -2777,7 +4429,7 @@ impl<'de> serde::Deserialize<'de> for CodexToolLine {
                         "payload" if out.payload.is_none() => out.payload = Some(map.next_value()?),
                         "type" | "payload" => return Err(A::Error::custom("duplicate field")),
                         _ => {
-                            map.next_value::<Value>()?;
+                            map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
@@ -2976,14 +4628,195 @@ fn deep_replace(v: &mut Value, old: &str, new: &str) -> bool {
         _ => false,
     }
 }
+fn align_line_start(path: &Path, approx: u64, limit: u64) -> Result<u64> {
+    if approx == 0 {
+        return Ok(0);
+    }
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(approx))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut discard = Vec::new();
+    let n = reader.read_until(b'\n', &mut discard)?;
+    let next = approx + n as u64;
+    Ok(if next > limit { limit } else { next })
+}
+fn edit_tail_candidate(
+    path: &Path,
+    offset: u64,
+    text: &str,
+) -> Result<(u64, Vec<u8>, Vec<u8>, Value)> {
+    let target_line = j::read_at(path, offset)?;
+    let mut target = target_line.obj()?;
+    let info = edit_info(&target)?;
+    let old = j::s(&info, "old");
+    let mirror = info["mirror_events"] == true && !old.trim().is_empty();
+    let role = j::s(&target["payload"], "role").to_string();
+    let id = target["payload"]["id"].clone();
+    if j::s(&target, "type") == "session_meta" {
+        if target["payload"]["base_instructions"].is_object() {
+            target["payload"]["base_instructions"]["text"] = json!(text);
+        } else {
+            target["payload"]["base_instructions"] = json!(text);
+        }
+    } else {
+        patch_item(&mut target["payload"], text)?;
+    }
+    if !mirror {
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut old_tail = Vec::new();
+        f.read_to_end(&mut old_tail)?;
+        let old_len = target_line.raw.len().min(old_tail.len());
+        let ending = j::ending(&target_line.raw);
+        let mut new_line = serde_json::to_vec(&target)?;
+        new_line.extend_from_slice(ending);
+        let mut new_tail =
+            Vec::with_capacity(old_tail.len().saturating_sub(old_len) + new_line.len());
+        new_tail.extend_from_slice(&new_line);
+        new_tail.extend_from_slice(&old_tail[old_len..]);
+        return Ok((
+            offset,
+            old_tail,
+            new_tail,
+            json!({"old":old,"new":text,"lines_changed":[offset]}),
+        ));
+    }
+    let scan_start = align_line_start(path, offset.saturating_sub(64 * 1024), offset)?;
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(scan_start))?;
+    let mut window = Vec::new();
+    f.read_to_end(&mut window)?;
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < window.len() {
+        let end = window[cursor..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| cursor + p + 1)
+            .unwrap_or(window.len());
+        lines.push((cursor, end));
+        cursor = end;
+    }
+    let old_snippet = json_plain_snippet(old);
+    let mut duplicates = 0usize;
+    for &(s, e) in &lines {
+        let raw = &window[s..e];
+        if !contains_bytes(raw, b"response_item") || !contains_bytes(raw, b"message") {
+            continue;
+        }
+        if !old_snippet.is_empty()
+            && !j::contains_backslash_u(raw)
+            && !contains_bytes(raw, old_snippet)
+        {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(raw) {
+            if j::s(&v, "type") == "response_item"
+                && j::s(&v["payload"], "type") == "message"
+                && join_text(&v["payload"]["content"]) == old
+            {
+                duplicates += 1;
+            }
+        }
+    }
+    let mut replacements: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut changed = Vec::new();
+    for (idx, &(s, e)) in lines.iter().enumerate() {
+        let pos = scan_start + s as u64;
+        let raw = &window[s..e];
+        let mut row = None;
+        if pos == offset {
+            row = Some(target.clone());
+        } else {
+            let may_mirror = contains_bytes(raw, b"event_msg")
+                && if role == "assistant" {
+                    contains_bytes(raw, b"AgentMessage")
+                        || contains_bytes(raw, b"task_complete")
+                        || contains_bytes(raw, b"agent_message")
+                } else {
+                    contains_bytes(raw, b"UserMessage") || contains_bytes(raw, b"user_message")
+                };
+            if may_mirror {
+                if let Ok(mut v) = serde_json::from_slice::<Value>(raw) {
+                    if j::s(&v, "type") == "event_msg" {
+                        let pl = &v["payload"];
+                        let item = &pl["item"];
+                        let item_id = item["id"].clone();
+                        let relevant = j::s(item, "type")
+                            == if role == "user" {
+                                "UserMessage"
+                            } else {
+                                "AgentMessage"
+                            }
+                            || if role == "assistant" {
+                                matches!(j::s(pl, "type"), "task_complete" | "agent_message")
+                            } else {
+                                j::s(pl, "type") == "user_message"
+                            };
+                        if relevant && deep_replace(&mut v, old, text) {
+                            if duplicates > 1 && (item_id.is_null() || item_id != id) {
+                                bail!("Несколько сообщений имеют одинаковый текст; безопасно определить копию не удалось")
+                            };
+                            row = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(v) = row {
+            let ending = j::ending(raw);
+            let mut ser = serde_json::to_vec(&v)?;
+            ser.extend_from_slice(ending);
+            replacements.push((idx, ser));
+            changed.push(pos);
+        }
+    }
+    let first_idx = replacements.first().map(|(i, _)| *i).unwrap_or(0);
+    let first_rel = lines.get(first_idx).map(|(s, _)| *s).unwrap_or(0);
+    let tail_off = scan_start + first_rel as u64;
+    let old_tail = window[first_rel..].to_vec();
+    let mut rep_iter = replacements.into_iter().peekable();
+    let mut new_tail = Vec::with_capacity(old_tail.len() + 256);
+    for (idx, &(s, e)) in lines.iter().enumerate().skip(first_idx) {
+        if let Some((_, bytes)) = rep_iter.next_if(|(ri, _)| *ri == idx) {
+            new_tail.extend_from_slice(&bytes);
+        } else {
+            new_tail.extend_from_slice(&window[s..e]);
+        }
+    }
+    Ok((
+        tail_off,
+        old_tail,
+        new_tail,
+        json!({"old":old,"new":text,"lines_changed":changed}),
+    ))
+}
+fn json_plain_snippet(s: &str) -> &[u8] {
+    let bytes = s.as_bytes();
+    let mut best: &[u8] = &[];
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if i - start > best.len() {
+                best = &bytes[start..i];
+            }
+            start = i + 1;
+        }
+    }
+    if bytes.len() - start > best.len() {
+        best = &bytes[start..];
+    }
+    &best[..best.len().min(64)]
+}
 fn edit_candidate(path: &Path, dst: &mut File, offset: u64, text: &str) -> Result<Value> {
     let mut target = j::read_at(path, offset)?.obj()?;
     let info = edit_info(&target)?;
     let old = j::s(&info, "old");
     let mirror = info["mirror_events"] == true && !old.trim().is_empty();
+    let old_snippet = json_plain_snippet(old);
     let mut duplicates = 0;
     if mirror {
-        let mut f = BufReader::with_capacity(256 * 1024, File::open(path)?);
+        let mut f = BufReader::with_capacity(1024 * 1024, File::open(path)?);
         let mut raw = Vec::new();
         loop {
             raw.clear();
@@ -2992,6 +4825,12 @@ fn edit_candidate(path: &Path, dst: &mut File, offset: u64, text: &str) -> Resul
                 break;
             }
             if !contains_bytes(&raw, b"response_item") || !contains_bytes(&raw, b"message") {
+                continue;
+            }
+            if !old_snippet.is_empty()
+                && !j::contains_backslash_u(&raw)
+                && !contains_bytes(&raw, old_snippet)
+            {
                 continue;
             }
             if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
@@ -3607,5 +5446,207 @@ mod tests {
             .find(|it| it["label"] == "Системный промпт (base_instructions)")
             .unwrap();
         assert_eq!(updated["text"], "Updated Codex base prompt.");
+    }
+
+    #[test]
+    fn large_codex_tail_edit_tail_cut_and_move_delete_restore_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("codex");
+        let sess_dir = root.join("sessions/2026/04/01");
+        fs::create_dir_all(&sess_dir).unwrap();
+        let path = sess_dir.join("rollout-2026-04-01-big-thread.jsonl");
+        let filler = "A".repeat(64 * 1024);
+        let mut raw = Vec::new();
+        let meta_row = json!({
+            "timestamp": "2026-04-01T10:00:00Z",
+            "type": "session_meta",
+            "payload": {"id": "big-thread", "cwd": "/work"}
+        });
+        raw.extend_from_slice(serde_json::to_string(&meta_row).unwrap().as_bytes());
+        raw.push(b'\n');
+        for idx in 0..145usize {
+            let role = if idx % 2 == 0 { "user" } else { "assistant" };
+            let ctype = if role == "user" {
+                "input_text"
+            } else {
+                "output_text"
+            };
+            let row = json!({
+                "timestamp": "2026-04-01T10:00:01Z",
+                "type": "response_item",
+                "payload": {"type": "message", "role": role, "id": format!("msg-{idx}"), "content": [{"type": ctype, "text": format!("bulk {idx} {filler}")}]}
+            });
+            raw.extend_from_slice(serde_json::to_string(&row).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        let user_off = raw.len() as u64;
+        let tail_user = json!({
+            "timestamp": "2026-04-01T10:05:00Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "id": "u-tail", "content": [{"type": "input_text", "text": "Tail original question"}]}
+        });
+        raw.extend_from_slice(serde_json::to_string(&tail_user).unwrap().as_bytes());
+        raw.push(b'\n');
+        let tail_user_mirror = json!({
+            "timestamp": "2026-04-01T10:05:00Z",
+            "type": "event_msg",
+            "payload": {"type": "item_completed", "turn_id": "t-tail", "item": {"type": "UserMessage", "id": "u-tail", "content": [{"type": "text", "text": "Tail original question"}]}}
+        });
+        raw.extend_from_slice(serde_json::to_string(&tail_user_mirror).unwrap().as_bytes());
+        raw.push(b'\n');
+        let asst_off = raw.len() as u64;
+        let tail_asst = json!({
+            "timestamp": "2026-04-01T10:05:01Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "id": "a-tail", "content": [{"type": "output_text", "text": "Tail original answer"}]}
+        });
+        raw.extend_from_slice(serde_json::to_string(&tail_asst).unwrap().as_bytes());
+        raw.push(b'\n');
+        let tc = json!({
+            "timestamp": "2026-04-01T10:05:02Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t-tail", "last_agent_message": "Tail original answer"}
+        });
+        raw.extend_from_slice(serde_json::to_string(&tc).unwrap().as_bytes());
+        raw.push(b'\n');
+
+        assert!(raw.len() as u64 > j::PARTIAL_TAIL_MIN_FILE);
+        fs::write(&path, &raw).unwrap();
+        fs::write(
+            root.join("session_index.jsonl"),
+            "{\"id\":\"big-thread\",\"thread_name\":\"Huge Codex Chat\"}\n",
+        )
+        .unwrap();
+
+        let provider = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: dir.path().join("backups"),
+        });
+
+        let user_key = format!("0:b{user_off}");
+        let asst_key = format!("0:b{asst_off}");
+        let rev = provider.revision("big-thread").unwrap();
+        let edit_res = provider
+            .call(
+                "apply_edit",
+                &json!({"cid":"big-thread","key":user_key,"text":"Tail edited question","revision":rev}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let edit_bdir = PathBuf::from(edit_res["backup"].as_str().unwrap());
+        let edit_meta = j::load_json(&edit_bdir.join("backup.meta.json")).unwrap();
+        assert!(edit_meta["tail_backup"].is_object());
+        assert!(!j::s(&edit_meta["tail_backup"], "prefix_edge_sha256").is_empty());
+        assert!(edit_bdir.join("tail.bin").metadata().unwrap().len() < 128 * 1024);
+        assert_eq!(edit_res["lines_changed"].as_array().unwrap().len(), 2);
+
+        provider
+            .call(
+                "restore",
+                &json!({"backup_dir":edit_bdir}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        let cut_pre = provider
+            .preview_cut(&json!({"cid":"big-thread","key":asst_key,"mode":"tail"}))
+            .unwrap();
+        let cut_res = provider
+            .call(
+                "apply_cut",
+                &json!({"cid":"big-thread","key":asst_key,"mode":"tail","revision":cut_pre["revision"]}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let cut_bdir = PathBuf::from(cut_res["backup"].as_str().unwrap());
+        let cut_meta = j::load_json(&cut_bdir.join("backup.meta.json")).unwrap();
+        assert!(cut_meta["tail_backup"].is_object());
+        assert!(path.metadata().unwrap().len() < raw.len() as u64);
+
+        provider
+            .call(
+                "restore",
+                &json!({"backup_dir":cut_bdir}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        let del_res = provider
+            .call(
+                "delete_conv",
+                &json!({"cid":"big-thread"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert!(!path.exists());
+        let del_bdir = PathBuf::from(del_res["backup"].as_str().unwrap());
+        let del_meta = j::load_json(&del_bdir.join("backup.meta.json")).unwrap();
+        assert_eq!(del_meta["moved"], true);
+
+        provider
+            .call(
+                "restore",
+                &json!({"backup_dir":del_bdir}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn delete_batch_preserves_monotonic_ordinals_drops_mirrors_and_restores_exact_bytes() {
+        let (_d, p, path, lines) = fixture();
+        let original = fs::read(&path).unwrap();
+        let view = p
+            .call(
+                "entries",
+                &json!({"cid":"thread-one","limit":80,"include_tools":true}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let items: Vec<&Value> = view["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap())
+            .collect();
+        assert!(items.iter().all(|it| it["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "del_single")));
+
+        let k1 = format!("0:b{}", lines[1].offset);
+        let k3 = format!("0:b{}", lines[3].offset);
+        let rev = p.revision("thread-one").unwrap();
+        let rep = p
+            .call(
+                "delete_batch",
+                &json!({"cid":"thread-one","keys":[k1, k3],"revision":rev}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(rep["deleted_count"], 2);
+        let bdir = PathBuf::from(rep["backup"].as_str().unwrap());
+
+        validate_ordinals(&path).unwrap();
+        let after_lines = j::read_lines(&path).unwrap();
+        assert_eq!(after_lines.len(), 4);
+        for (idx, l) in after_lines.iter().enumerate() {
+            assert_eq!(l.obj().unwrap()["ordinal"].as_u64(), Some(idx as u64));
+        }
+
+        p.call(
+            "restore",
+            &json!({"backup_dir":bdir}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 }

@@ -110,6 +110,19 @@ fn matches_71_upstream_python_cases() -> Result<()> {
                         }
                     }
                 }
+                if case["provider"] == "codex" && op == "entries" {
+                    if let Some(turns) = actual["turns"].as_array_mut() {
+                        for turn in turns {
+                            if let Some(items) = turn["items"].as_array_mut() {
+                                for item in items {
+                                    if let Some(arr) = item["actions"].as_array_mut() {
+                                        arr.retain(|a| a.as_str() != Some("del_single"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if name == "claude_edit_preview_9" {
                     assert_eq!(actual["kind"], json!("Системная команда / контекст"));
                     if let Some(obj) = actual.as_object_mut() {

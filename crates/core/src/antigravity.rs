@@ -1,5 +1,7 @@
 use crate::pbwire::{self, bytes_at, encode_field, parse_fields, string_at};
-use crate::provider::{truncate_preview_item, EntryRef, OpContext, Provider, ProviderPaths};
+use crate::provider::{
+    truncate_preview_item, EntryRef, OpContext, Provider, ProviderPaths, SearchHint,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use regex::Regex;
@@ -60,6 +62,32 @@ fn required<'a>(d: &'a Value, key: &str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| anyhow!("Требуется {key}."))
+}
+fn parse_step_key_val(v: &Value) -> Result<i64> {
+    if let Some(i) = v.as_i64() {
+        return Ok(i);
+    }
+    let s = v
+        .as_str()
+        .context("Недопустимый номер шага")?
+        .trim()
+        .trim_start_matches('#');
+    s.parse().context("Недопустимый номер шага")
+}
+fn parse_step_keys(d: &Value, batch: bool) -> Result<BTreeSet<i64>> {
+    let mut out = BTreeSet::new();
+    if batch {
+        let arr = d["keys"]
+            .as_array()
+            .context("Не передан список шагов для удаления.")?;
+        for item in arr {
+            out.insert(parse_step_key_val(item)?);
+        }
+    } else {
+        out.insert(key_idx(d)?);
+    }
+    ensure!(!out.is_empty(), "Не выбраны шаги для удаления.");
+    Ok(out)
 }
 fn key_idx(d: &Value) -> Result<i64> {
     if let Some(i) = d["key"].as_i64() {
@@ -464,30 +492,43 @@ fn restore_db_safe(src: &Path, dst: &Path) -> Result<()> {
     wal_checkpoint_passive(&dst_con);
     Ok(())
 }
-fn visit_jsonl_values(path: &Path, mut f: impl FnMut(Value) -> bool) {
+fn visit_jsonl_values_filtered(
+    path: &Path,
+    mut prefilter: impl FnMut(&[u8]) -> bool,
+    mut f: impl FnMut(Value) -> bool,
+) {
     let Ok(file) = File::open(path) else {
         return;
     };
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut buf = String::new();
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut buf = Vec::new();
     loop {
         buf.clear();
-        let Ok(n) = reader.read_line(&mut buf) else {
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
             break;
         };
         if n == 0 {
             break;
         }
-        let line = buf.trim();
-        if line.is_empty() {
+        let mut slice = buf.as_slice();
+        while slice.first().is_some_and(u8::is_ascii_whitespace) {
+            slice = &slice[1..];
+        }
+        while slice.last().is_some_and(u8::is_ascii_whitespace) {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.is_empty() || !prefilter(slice) {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
+        if let Ok(v) = serde_json::from_slice::<Value>(slice) {
             if !f(v) {
                 break;
             }
         }
     }
+}
+fn visit_jsonl_values(path: &Path, f: impl FnMut(Value) -> bool) {
+    visit_jsonl_values_filtered(path, |_| true, f);
 }
 fn read_lines(path: &Path) -> Vec<String> {
     fs::read(path)
@@ -513,14 +554,6 @@ fn read_value(path: &Path) -> Value {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(json!({}))
-}
-fn modified(path: &Path) -> f64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.)
 }
 fn stat_signature(path: &Path) -> (u128, u64) {
     fs::metadata(path)
@@ -1139,44 +1172,87 @@ impl AntigravityProvider {
         titles
     }
     fn convs(&self) -> Result<Value> {
-        let titles = self.titles();
-        let mut rows = Vec::new();
-        for p in file_list(&self.conv_dir()) {
-            if p.extension().and_then(|x| x.to_str()) != Some("db") {
-                continue;
+        let (titles, raw_files) = std::thread::scope(|s| {
+            let h_titles = s.spawn(|| self.titles());
+            let h_files = s.spawn(|| file_list(&self.conv_dir()));
+            (h_titles.join().unwrap(), h_files.join().unwrap())
+        });
+        let db_files: Vec<(PathBuf, String)> = raw_files
+            .into_iter()
+            .filter_map(|p| {
+                if p.extension().and_then(|x| x.to_str()) != Some("db") {
+                    return None;
+                }
+                let cid = p.file_stem().and_then(|x| x.to_str())?.to_owned();
+                Some((p, cid))
+            })
+            .collect();
+        let meta_probe = |(p, cid): &(PathBuf, String)| -> Option<(PathBuf, String, u64, f64, Vec<(u128, u64)>)> {
+            let meta = fs::metadata(p).ok()?;
+            let len = meta.len();
+            let mtime_dur = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
+            let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
+            let wal = PathBuf::from(format!("{}-wal", p.display()));
+            let sig = vec![(nanos, len), stat_signature(&wal)];
+            Some((p.clone(), cid.clone(), len, ts, sig))
+        };
+        let probed: Vec<_> = if db_files.len() >= 16 {
+            crate::jsonl::parallel_for_each(&db_files, meta_probe)
+        } else {
+            db_files.iter().map(meta_probe).collect()
+        }
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut counts: Vec<Option<Option<i64>>> = vec![None; probed.len()];
+        let mut misses: Vec<usize> = Vec::new();
+        {
+            let cache = self.count_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, (_, cid, _, _, sig)) in probed.iter().enumerate() {
+                if let Some((old_sig, count)) = cache.get(cid) {
+                    if old_sig == sig {
+                        counts[idx] = Some(*count);
+                        continue;
+                    }
+                }
+                misses.push(idx);
             }
-            let Some(cid) = p.file_stem().and_then(|x| x.to_str()) else {
-                continue;
-            };
-            let Ok(meta) = fs::metadata(&p) else {
-                continue;
-            };
-            let sig = vec![
-                stat_signature(&p),
-                stat_signature(&PathBuf::from(format!("{}-wal", p.display()))),
-            ];
-            let cached = self
-                .count_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(cid)
-                .cloned();
-            let count = if let Some((old_sig, count)) = cached.filter(|(s, _)| s == &sig) {
-                let _ = old_sig;
-                count
+        }
+        if !misses.is_empty() {
+            let queried = if misses.len() >= 4 {
+                crate::jsonl::parallel_for_each(&misses, |&idx| {
+                    let count = ro(&probed[idx].0).ok().and_then(|con| {
+                        con.query_row("SELECT count(*) FROM steps", [], |r| r.get::<_, i64>(0))
+                            .ok()
+                    });
+                    (idx, count)
+                })
             } else {
-                let count = ro(&p).ok().and_then(|con| {
-                    con.query_row("SELECT count(*) FROM steps", [], |r| r.get::<_, i64>(0))
-                        .ok()
-                });
-                self.count_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cid.to_owned(), (sig, count));
-                count
+                misses
+                    .iter()
+                    .map(|&idx| {
+                        let count = ro(&probed[idx].0).ok().and_then(|con| {
+                            con.query_row("SELECT count(*) FROM steps", [], |r| r.get::<_, i64>(0))
+                                .ok()
+                        });
+                        (idx, count)
+                    })
+                    .collect()
             };
-            let ts = modified(&p);
-            rows.push(json!({"provider":self.paths.id,"id":cid,"title":titles.get(cid).filter(|s|!s.is_empty()).cloned().unwrap_or_else(||format!("Диалог {}",cid.chars().take(8).collect::<String>())),"subtitle":count.map(|n|format!("шагов: {n}")).unwrap_or_else(||"SQLite + transcript".into()),"badge":count.map(|n|format!("{n} ш.")).unwrap_or_else(||self.paths.short.clone()),"size":meta.len(),"mtime":local_time(ts),"mtime_ts":ts,"writable":true}));
+            let mut cache = self.count_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, count) in queried {
+                cache.insert(probed[idx].1.clone(), (probed[idx].4.clone(), count));
+                counts[idx] = Some(count);
+            }
+        }
+        let mut rows = Vec::with_capacity(probed.len());
+        for ((_, cid, len, ts, _), count_slot) in probed.into_iter().zip(counts) {
+            let count = count_slot.flatten();
+            rows.push(json!({"provider":self.paths.id,"id":cid,"title":titles.get(&cid).filter(|s|!s.is_empty()).cloned().unwrap_or_else(||format!("Диалог {}",cid.chars().take(8).collect::<String>())),"subtitle":count.map(|n|format!("шагов: {n}")).unwrap_or_else(||"SQLite + transcript".into()),"badge":count.map(|n|format!("{n} ш.")).unwrap_or_else(||self.paths.short.clone()),"size":len,"mtime":local_time(ts),"mtime_ts":ts,"writable":true}));
         }
         rows.sort_by(|a, b| {
             b["mtime_ts"]
@@ -1312,6 +1388,9 @@ impl AntigravityProvider {
                 || (stype.is_some_and(|t| service_spec(*t).is_some()) && !content.trim().is_empty())
             {
                 actions.push("edit");
+            }
+            if stype.is_some() {
+                actions.push("del_single");
             }
             if orig_kind == "user" {
                 actions.push("cut_head");
@@ -1594,6 +1673,85 @@ impl AntigravityProvider {
             fs::write(chunks.join(format!("{i:08}.jsonl")), b)?;
         }
         Ok(())
+    }
+    fn move_backup_for_delete(&self, cid: &str) -> Result<(PathBuf, bool, bool)> {
+        let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f");
+        let dir = self
+            .paths
+            .backup_root
+            .join(cid)
+            .join(format!("{stamp}-delete_conv"));
+        fs::create_dir_all(&dir)?;
+        if self.summaries().is_file() {
+            copy_db(&self.summaries(), &dir.join("conversation_summaries.db"))?;
+        }
+        if self.annotation(cid).is_file() {
+            fs::create_dir_all(dir.join("annotations"))?;
+            fs::copy(
+                self.annotation(cid),
+                dir.join("annotations").join(format!("{cid}.pbtxt")),
+            )?;
+        }
+        let chapter = self.chapter_title_path(cid);
+        if chapter.is_file() {
+            fs::create_dir_all(dir.join("chapter_titles"))?;
+            fs::copy(
+                &chapter,
+                dir.join("chapter_titles").join(format!("{cid}.pb")),
+            )?;
+        }
+        let proto = self.summaries_proto_path();
+        if proto.is_file() {
+            if let Some(fname) = proto.file_name() {
+                fs::copy(&proto, dir.join(fname))?;
+            }
+        }
+        let db_src = self.db(cid);
+        let db_dst = dir.join(format!("{cid}.db"));
+        let mut db_moved = false;
+        let db_len = fs::metadata(&db_src).map(|m| m.len()).unwrap_or(0);
+        if db_len >= crate::jsonl::MOVE_BACKUP_MIN_BYTES {
+            wal_checkpoint_truncate(&db_src);
+            let wal_path = PathBuf::from(format!("{}-wal", db_src.display()));
+            let wal_empty = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) == 0;
+            if wal_empty {
+                let _ = remove_file_retry(&wal_path);
+                let _ = remove_file_retry(&PathBuf::from(format!("{}-shm", db_src.display())));
+                if fs::rename(&db_src, &db_dst).is_ok() {
+                    db_moved = true;
+                }
+            }
+        }
+        if !db_moved {
+            copy_db(&db_src, &db_dst)?;
+        }
+        let brain_src = self.brain(cid);
+        let brain_dst = dir.join("brain").join(cid).join(".system_generated");
+        let mut brain_moved = false;
+        if brain_src.is_dir() {
+            let try_move = db_moved
+                || crate::storage::dir_size(&brain_src) >= crate::jsonl::MOVE_BACKUP_MIN_BYTES;
+            if try_move {
+                if let Some(parent) = brain_dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if fs::rename(&brain_src, &brain_dst).is_ok() {
+                    brain_moved = true;
+                }
+            }
+            if !brain_moved {
+                copy_tree(&brain_src, &brain_dst)?;
+            }
+        }
+        let mut meta = json!({"conversation_id":cid,"created":Local::now().to_rfc3339(),"original_db":self.db(cid),"appdata":self.paths.root});
+        if db_moved || brain_moved {
+            meta["moved"] = json!(true);
+        }
+        atomic(
+            &dir.join("backup.meta.json"),
+            &serde_json::to_vec_pretty(&meta)?,
+        )?;
+        Ok((dir, db_moved, brain_moved))
     }
     fn full_backup(&self, cid: &str, tag: &str) -> Result<PathBuf> {
         let stamp = Local::now().format("%Y%m%d-%H%M%S-%6f");
@@ -2573,15 +2731,257 @@ impl AntigravityProvider {
         }
         leaks
     }
-    fn delete_conv(&self, cid: &str, ctx: &OpContext) -> Result<Value> {
+    fn delete_steps(
+        &self,
+        cid: &str,
+        targets: &BTreeSet<i64>,
+        ctx: &OpContext,
+        tag: &str,
+    ) -> Result<Value> {
+        ensure!(!targets.is_empty(), "Не выбраны шаги для удаления.");
         let (guard, mut warns) = self.write_gate(cid)?;
-        let mut guard = Some(guard);
         let backup = if ctx.auto_backup {
             ctx.phase("backup");
-            Some(self.full_backup(cid, "delete_conv")?)
+            Some(self.full_backup(cid, tag)?)
         } else {
             None
         };
+        ctx.phase("cut");
+        let work = (|| -> Result<(usize, i64, Vec<String>)> {
+            let mut con = rw(&self.db(cid))?;
+            let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut db_deleted = 0usize;
+            for &idx in targets {
+                db_deleted += tx.execute("DELETE FROM steps WHERE idx=?", [idx])?;
+            }
+            if table_exists(&tx, "gen_metadata") {
+                let rows = {
+                    let mut s = tx.prepare("SELECT idx,data FROM gen_metadata")?;
+                    let r = s
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+                            ))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    r
+                };
+                for (gidx, data) in rows {
+                    let attrs = gen_attrs(&data);
+                    let last = attrs
+                        .get("last_step_index")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(-1);
+                    if targets.contains(&last) {
+                        tx.execute("DELETE FROM gen_metadata WHERE idx=?", [gidx])?;
+                    }
+                }
+            }
+            let integrity: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            ensure!(integrity == "ok", "integrity_check fail: {integrity}");
+            let db_count: i64 = tx.query_row("SELECT count(*) FROM steps", [], |r| r.get(0))?;
+            tx.commit()?;
+            wal_checkpoint_passive(&con);
+            drop(con);
+
+            let mut kept_entries: Vec<Value> = Vec::new();
+            let mut transcript_captured = false;
+            for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+                let p = self.brain(cid).join("logs").join(name);
+                if !p.exists() {
+                    continue;
+                }
+                let mut kept_lines = Vec::new();
+                for line in read_lines(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        let sidx = num(&v["step_index"]);
+                        if targets.contains(&sidx) {
+                            continue;
+                        }
+                        if !transcript_captured {
+                            kept_entries.push(v);
+                        }
+                    }
+                    kept_lines.push(line);
+                }
+                if !transcript_captured {
+                    transcript_captured = true;
+                }
+                self.write_transcript(cid, name, &kept_lines)?;
+            }
+
+            let mdir = self.brain(cid).join("messages");
+            let mut removed_msgs = Vec::new();
+            let mut kept_msgs = Vec::new();
+            for path in file_list(&mdir) {
+                if path.extension().and_then(|e| e.to_str()) != Some("json")
+                    || path.file_name().and_then(|e| e.to_str()) == Some("read.json")
+                {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                if msg_step(&msg).is_some_and(|i| targets.contains(&i)) {
+                    remove_file_retry(&path)?;
+                    removed_msgs.push(msg);
+                } else {
+                    kept_msgs.push(msg);
+                }
+            }
+            let read_path = mdir.join("read.json");
+            if read_path.is_file() && !removed_msgs.is_empty() {
+                let mut obj = read_value(&read_path);
+                if let Some(map) = obj.as_object_mut() {
+                    for m in &removed_msgs {
+                        if let Some(id) = m["id"].as_str() {
+                            map.remove(id);
+                        }
+                    }
+                    atomic(&read_path, &serde_json::to_vec(&obj)?)?;
+                }
+            }
+
+            let protected = protected_refs(&kept_entries, &kept_msgs);
+            for path in file_list(&self.brain(cid).join("steps")) {
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(idx) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.parse::<i64>().ok())
+                else {
+                    continue;
+                };
+                if targets.contains(&idx) && !protected.contains(&idx) {
+                    remove_dir_all_retry(&path)?;
+                }
+            }
+            for path in file_list(&self.brain(cid).join("tasks")) {
+                if let Some(idx) = task_idx(&path) {
+                    if targets.contains(&idx) && !protected.contains(&idx) {
+                        remove_file_retry(&path)?;
+                    }
+                }
+            }
+
+            let last_user = kept_entries
+                .iter()
+                .filter(|e| txt(e, "type") == "USER_INPUT")
+                .map(|e| num(&e["step_index"]))
+                .max()
+                .unwrap_or(0)
+                .max(0);
+            if self.summaries().exists() {
+                let mut scon = rw(&self.summaries())?;
+                let stx =
+                    scon.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let rows = {
+                    let mut s = stx.prepare(
+                        "SELECT rowid,raw_summary FROM conversation_summaries WHERE conversation_id=?",
+                    )?;
+                    let v = s
+                        .query_map([cid], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+                            ))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    v
+                };
+                for (rowid, raw) in rows {
+                    let mut changes = BTreeMap::from([(2, db_count.max(0) as u64)]);
+                    changes.insert(16, last_user as u64);
+                    stx.execute(
+                        "UPDATE conversation_summaries SET step_count=?,last_user_input_step_index=?,raw_summary=? WHERE rowid=?",
+                        params![db_count, last_user, pbwire::patch_varints(&raw, &changes), rowid],
+                    )?;
+                }
+                if table_exists(&stx, "conversations_fts") {
+                    let frows = {
+                        let mut s = stx.prepare("SELECT rowid,user_step_byte_offsets,agent_step_byte_offsets,user_body,agent_body FROM conversations_fts WHERE conversation_id=?")?;
+                        let v = s
+                            .query_map([cid], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, SqlValue>(1)?,
+                                    r.get::<_, SqlValue>(2)?,
+                                    r.get::<_, SqlValue>(3)?,
+                                    r.get::<_, SqlValue>(4)?,
+                                ))
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        v
+                    };
+                    for (rowid, uoff, aoff, ubody, abody) in frows {
+                        let (nuoff, nubody, u_changed, u_empty) =
+                            prune_fts_body(&uoff, &ubody, targets)?;
+                        let (naoff, nabody, a_changed, a_empty) =
+                            prune_fts_body(&aoff, &abody, targets)?;
+                        if u_changed || a_changed {
+                            if u_empty && a_empty {
+                                stx.execute(
+                                    "DELETE FROM conversations_fts WHERE rowid=?",
+                                    [rowid],
+                                )?;
+                            } else {
+                                stx.execute("UPDATE conversations_fts SET user_step_byte_offsets=?,agent_step_byte_offsets=?,user_body=?,agent_body=? WHERE rowid=?", params![nuoff, naoff, nubody, nabody, rowid])?;
+                            }
+                        }
+                    }
+                }
+                stx.commit()?;
+                wal_checkpoint_passive(&scon);
+            }
+            update_summaries_proto_counts(
+                &self.summaries_proto_path(),
+                cid,
+                db_count.max(0) as u64,
+                last_user as u64,
+            )?;
+            let deleted_keys: Vec<String> = targets.iter().map(|i| i.to_string()).collect();
+            Ok((db_deleted, db_count, deleted_keys))
+        })();
+        drop(guard);
+        let (db_deleted, db_count, deleted_keys) = match work {
+            Ok(v) => v,
+            Err(error) => {
+                if let Some(b) = &backup {
+                    self.restore(b).with_context(|| {
+                        format!(
+                            "Ошибка удаления: {error}; восстановление не удалось. Копия: {}",
+                            b.display()
+                        )
+                    })?;
+                }
+                return Err(error);
+            }
+        };
+        let (hub_restarted, hub_pids) = self.maybe_auto_restart_hub(Some(cid), ctx, &mut warns);
+        self.invalidate(Some(cid));
+        ctx.phase("done");
+        Ok(json!({
+            "cid": cid,
+            "provider": self.paths.id,
+            "deleted_count": deleted_keys.len(),
+            "deleted_keys": deleted_keys,
+            "db_rows_removed": db_deleted,
+            "db_rows_after": db_count,
+            "backup": backup,
+            "warns": warns,
+            "hub_restarted": hub_restarted,
+            "hub_pids": hub_pids
+        }))
+    }
+    fn delete_conv(&self, cid: &str, ctx: &OpContext) -> Result<Value> {
+        let (guard, mut warns) = self.write_gate(cid)?;
+        let mut guard = Some(guard);
         let (mut hub_restarted, mut hub_pids) = (false, Vec::new());
         guard.take();
         if ctx.auto_restart_hub || (cfg!(windows) && self.is_effective_live_unlocked(cid)) {
@@ -2589,9 +2989,19 @@ impl AntigravityProvider {
             hub_restarted = pre_restarted;
             hub_pids = pre_pids;
         }
+        let (backup, db_moved) = if ctx.auto_backup {
+            ctx.phase("backup");
+            let (bdir, moved_db, _) = self.move_backup_for_delete(cid)?;
+            (Some(bdir), moved_db)
+        } else {
+            (None, false)
+        };
         ctx.phase("cut");
         let result = (|| -> Result<()> {
             for suffix in ["", "-wal", "-shm"] {
+                if suffix.is_empty() && db_moved {
+                    continue;
+                }
                 let p = PathBuf::from(format!("{}{suffix}", self.db(cid).display()));
                 remove_file_retry(&p)?;
             }
@@ -2749,6 +3159,52 @@ fn protected_refs(kept: &[Value], messages: &[Value]) -> BTreeSet<i64> {
     }
     out
 }
+fn prune_fts_body(
+    offsets: &SqlValue,
+    body: &SqlValue,
+    removed: &BTreeSet<i64>,
+) -> Result<(SqlValue, SqlValue, bool, bool)> {
+    let Ok(offs) = serde_json::from_slice::<Vec<Vec<Value>>>(&sql_bytes(offsets)) else {
+        return Ok((offsets.clone(), body.clone(), false, false));
+    };
+    let mut parsed: Vec<(i64, usize, Value)> = offs
+        .into_iter()
+        .filter(|o| o.len() >= 2)
+        .map(|o| (num(&o[0]), num(&o[1]).max(0) as usize, o[0].clone()))
+        .collect();
+    if !parsed.iter().any(|(step, _, _)| removed.contains(step)) {
+        return Ok((offsets.clone(), body.clone(), false, parsed.is_empty()));
+    }
+    parsed.sort_by_key(|&(_, off, _)| off);
+    let bytes = sql_bytes(body);
+    let mut new_body = Vec::with_capacity(bytes.len());
+    let mut new_offsets: Vec<Vec<Value>> = Vec::with_capacity(parsed.len());
+    if let Some(&(_, first_off, _)) = parsed.first() {
+        let prefix_end = first_off.min(bytes.len());
+        new_body.extend_from_slice(&bytes[..prefix_end]);
+    }
+    for i in 0..parsed.len() {
+        let (step, start, ref step_val) = parsed[i];
+        let seg_start = start.min(bytes.len());
+        let seg_end = parsed
+            .get(i + 1)
+            .map(|&(_, next, _)| next.min(bytes.len()))
+            .unwrap_or(bytes.len())
+            .max(seg_start);
+        if removed.contains(&step) {
+            continue;
+        }
+        new_offsets.push(vec![step_val.clone(), json!(new_body.len() as i64)]);
+        new_body.extend_from_slice(&bytes[seg_start..seg_end]);
+    }
+    let is_empty = new_offsets.is_empty();
+    Ok((
+        SqlValue::Text(serde_json::to_string(&new_offsets)?),
+        body_like(body, new_body),
+        true,
+        is_empty,
+    ))
+}
 fn cut_fts_body(
     offsets: &SqlValue,
     body: &SqlValue,
@@ -2857,7 +3313,7 @@ impl AntigravityProvider {
                 if !dir.is_dir() {
                     continue;
                 }
-                let bytes = size(&dir);
+                let bytes = crate::storage::cached_backup_size(&dir);
                 total_count += 1;
                 total_bytes += bytes;
                 if title.is_empty() {
@@ -3106,9 +3562,65 @@ impl AntigravityProvider {
     }
 }
 
+const AG_FIXED_LABELS: [&str; 10] = [
+    "Вы",
+    "Инструмент",
+    "Компакция",
+    "Система",
+    "Ошибка",
+    "Прочее",
+    "Размышления",
+    "Вывод инструмента",
+    "[thinking]",
+    "Antigravity CLI",
+];
+const AG_LABEL_PARTS: [&str; 3] = ["Инструмент: ", "Вывод инструмента: ", " (+)"];
+
 impl Provider for AntigravityProvider {
     fn paths(&self) -> &ProviderPaths {
         &self.paths
+    }
+    fn visit_entries_hinted(
+        &self,
+        cid: &str,
+        hint: &SearchHint<'_>,
+        f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+    ) -> Result<()> {
+        let active = !AG_FIXED_LABELS.iter().any(|t| (hint.text_may_match)(t))
+            && !(hint.text_may_match)(&self.paths.name)
+            && !AG_LABEL_PARTS.iter().any(|t| hint.shares_char(t));
+        if !active {
+            return self.visit_entries(cid, f);
+        }
+        safe_id(cid)?;
+        let history_path = self.history_path(cid);
+        if history_path.is_file() {
+            let mut has_lines = false;
+            visit_jsonl_values_filtered(
+                &history_path,
+                |raw| {
+                    has_lines = true;
+                    (hint.raw_may_match)(raw)
+                },
+                |e| {
+                    let (idx, _, k, subtype, label, text, _) = self.entry_fields(&e);
+                    let key_s = idx.to_string();
+                    let entry = EntryRef {
+                        key: &key_s,
+                        kind: k,
+                        subtype: &subtype,
+                        label: &label,
+                        ts: txt(&e, "created_at"),
+                        text: &text,
+                    };
+                    f(entry)
+                },
+            );
+            if has_lines {
+                return Ok(());
+            }
+        }
+        self.visit_entries(cid, f)
     }
     fn visit_entries(&self, cid: &str, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> Result<()> {
         safe_id(cid)?;
@@ -3380,7 +3892,8 @@ impl Provider for AntigravityProvider {
                 self.restart_hub(cid)
             }
             "entries" | "edit_preview" | "apply_edit" | "preview_cut" | "apply_cut"
-            | "delete_conv" | "export_chat" | "unlock_db" | "relock_db" => {
+            | "delete_single" | "delete_batch" | "delete_conv" | "export_chat" | "unlock_db"
+            | "relock_db" => {
                 let cid = required(d, "cid")?;
                 safe_id(cid)?;
                 match op {
@@ -3393,6 +3906,14 @@ impl Provider for AntigravityProvider {
                     "apply_cut" => {
                         self.apply_cut(cid, key_idx(d)?, d["mode"].as_str().unwrap_or("tail"), ctx)
                     }
+                    "delete_single" => {
+                        let targets = parse_step_keys(d, false)?;
+                        self.delete_steps(cid, &targets, ctx, "del_single")
+                    }
+                    "delete_batch" => {
+                        let targets = parse_step_keys(d, true)?;
+                        self.delete_steps(cid, &targets, ctx, "del_batch")
+                    }
                     "delete_conv" => self.delete_conv(cid, ctx),
                     "export_chat" => {
                         self.export_chat(cid, d["include_tools"].as_bool().unwrap_or(true))
@@ -3401,9 +3922,6 @@ impl Provider for AntigravityProvider {
                     "relock_db" => self.relock_db(cid),
                     _ => unreachable!(),
                 }
-            }
-            "delete_single" => {
-                bail!("Удаление одиночной записи не поддерживается этим провайдером")
             }
             _ => bail!("Неизвестная операция {op} для {}", self.paths.name),
         }
@@ -4040,5 +4558,75 @@ mod tests {
         assert_eq!(relock["live_unlocked"], false);
         assert_eq!(relock["locked"], true);
         assert!(p.probe_lock(Some(CID)).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_batch_removes_steps_updates_transcript_and_fts_and_restores_exact_state() {
+        let (_tmp, p) = fixture();
+        let before_entries = p
+            .call(
+                "entries",
+                &json!({"cid":CID,"limit":80,"include_tools":true}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let items = before_entries["turns"][0]["items"].as_array().unwrap();
+        assert!(items.iter().all(|it| it["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "del_single")));
+
+        let rep = p
+            .call(
+                "delete_batch",
+                &json!({"cid":CID,"keys":["1","3"]}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(rep["deleted_count"], 2);
+        assert_eq!(rep["deleted_keys"], json!(["1", "3"]));
+        let bdir = PathBuf::from(rep["backup"].as_str().unwrap());
+
+        let db = ro(&p.db(CID)).unwrap();
+        let remaining_idxs: Vec<i64> = db
+            .prepare("SELECT idx FROM steps ORDER BY idx")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(remaining_idxs, vec![0, 2]);
+        let after_history = p.read_history(CID);
+        assert_eq!(after_history.len(), 2);
+        assert_eq!(num(&after_history[0]["step_index"]), 0);
+        assert_eq!(num(&after_history[1]["step_index"]), 2);
+
+        let sum_db = ro(&p.summaries()).unwrap();
+        let step_count: i64 = sum_db
+            .query_row(
+                "SELECT step_count FROM conversation_summaries WHERE conversation_id=?",
+                [CID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(step_count, 2);
+
+        p.call(
+            "restore",
+            &json!({"backup_dir":bdir}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let db_after = ro(&p.db(CID)).unwrap();
+        let restored_idxs: Vec<i64> = db_after
+            .prepare("SELECT idx FROM steps ORDER BY idx")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(restored_idxs, vec![0, 1, 2, 3]);
+        assert_eq!(p.read_history(CID).len(), 4);
     }
 }

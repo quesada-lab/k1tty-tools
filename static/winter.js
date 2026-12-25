@@ -172,14 +172,14 @@
 
   function targetCount() {
     const area = Math.max(1, w * h);
-    return Math.max(52, Math.min(120, Math.round(area / 17500)));
+    return Math.max(32, Math.min(68, Math.round(area / 28000)));
   }
 
   function syncSize() {
     if (!ensureResources()) return;
     const nextW = Math.max(1, window.innerWidth);
     const nextH = Math.max(1, window.innerHeight);
-    const nextDpr = Math.min(2, window.devicePixelRatio || 1);
+    const nextDpr = Math.min(1.5, window.devicePixelRatio || 1);
     if (w === nextW && h === nextH && dpr === nextDpr && canvas.width > 1) return;
     w = nextW;
     h = nextH;
@@ -261,7 +261,7 @@
   function tick(ts) {
     rafId = 0;
     if (!enabled || document.hidden || isReduced() || windowBlurred || scrollPaused || !ctx) return;
-    if (prevTs && (ts - prevTs) < 32) {
+    if (prevTs && (ts - prevTs) < 40) {
       rafId = requestAnimationFrame(tick);
       return;
     }
@@ -345,7 +345,8 @@
 
   document.addEventListener("scroll", (ev) => {
     if (!enabled || document.hidden || isReduced() || windowBlurred) return;
-    if (ev.target && ev.target.id === "feedScroll") {
+    const id = ev.target?.id;
+    if (id === "feedScroll" || id === "convList") {
       scrollPaused = true;
       if (rafId) {
         cancelAnimationFrame(rafId);
@@ -357,7 +358,7 @@
         scrollResumeTimer = 0;
         scrollPaused = false;
         startLoop();
-      }, 180);
+      }, 260);
     }
   }, { capture: true, passive: true });
 

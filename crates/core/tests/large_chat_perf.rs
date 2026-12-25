@@ -758,3 +758,242 @@ fn search_thread_whole_word_and_context_stats_cache_invalidation() {
         .unwrap();
     assert!(stats3["total_bytes"].as_u64().unwrap() > initial_bytes);
 }
+
+#[test]
+fn fast_entry_sizes_match_full_visit_entries_across_claude_and_codex_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::isolated(dir.path());
+
+    let claude_proj = paths
+        .providers
+        .iter()
+        .find(|p| p.id == "claude")
+        .unwrap()
+        .root
+        .join("projects")
+        .join("edge-proj");
+    fs::create_dir_all(&claude_proj).unwrap();
+    let claude_file = claude_proj.join("edge-cl.jsonl");
+    let big_think = format!(
+        "line1\nline2\t\"quoted\"\\path\\u0416{}",
+        "x".repeat(40_000)
+    );
+    let big_tool = format!("HEAD\n{}\nTAIL", "я".repeat(30_000));
+    let mut cl_raw = String::new();
+    let push_cl = |buf: &mut String, v: Value| {
+        buf.push_str(&serde_json::to_string(&v).unwrap());
+        buf.push('\n');
+    };
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "progress", "data": "ignored progress line"}),
+    );
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "user", "uuid": "u1", "parentUuid": Value::Null, "cwd": "/work/proj", "message": {"role": "user", "content": "Clean user prompt with \"quotes\" and\nnewline"}}),
+    );
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "user", "uuid": "u2", "parentUuid": "u1", "message": {"role": "user", "content": [{"type": "text", "text": "Привет массив текста"}]}}),
+    );
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "user", "uuid": "u3", "parentUuid": "u2", "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>meta</system-reminder>"}, {"type": "text", "text": "  trimmed human  "}]}}),
+    );
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "assistant", "uuid": "a1", "parentUuid": "u3", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": big_think}]}}),
+    );
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "assistant", "uuid": "a2", "parentUuid": "a1", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "echo \"hello\"\nls -la"}}]}}),
+    );
+    push_cl(
+        &mut cl_raw,
+        json!({"type": "user", "uuid": "u4", "parentUuid": "a2", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": [{"type": "text", "text": big_tool}, "extra line"]}]}}),
+    );
+    cl_raw.push_str(
+        "{\"type\":\"assistant\",\"uuid\":\"a3\",\"parentUuid\":\"u4\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"surrogate \\uD83D\\uDE00 and \\u0416 end\"}]}}\n",
+    );
+    fs::write(&claude_file, &cl_raw).unwrap();
+
+    let codex_dir = paths
+        .providers
+        .iter()
+        .find(|p| p.id == "codex")
+        .unwrap()
+        .root
+        .join("sessions/2026/05/02");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_file = codex_dir.join("rollout-2026-05-02-edge-cx.jsonl");
+    let big_enc = "E".repeat(80_000);
+    let big_out = format!("OUT_START\n{}\nOUT_END", "ж".repeat(30_000));
+    let mut cx_raw = String::new();
+    let push_cx = |buf: &mut String, v: Value| {
+        buf.push_str(&serde_json::to_string(&v).unwrap());
+        buf.push('\n');
+    };
+    push_cx(
+        &mut cx_raw,
+        json!({"ordinal": 0, "type": "session_meta", "payload": {"id": "edge-cx", "cwd": "/tmp", "base_instructions": {"text": "Base prompt"}}}),
+    );
+    push_cx(
+        &mut cx_raw,
+        json!({"ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "id": "m1", "content": [{"type": "input_text", "text": "User part 1"}, {"type": "input_text", "text": "User part 2\nwith newline"}]}}),
+    );
+    push_cx(
+        &mut cx_raw,
+        json!({"ordinal": 2, "type": "response_item", "payload": {"type": "reasoning", "encrypted_content": big_enc, "summary": [{"type": "summary_text", "text": "Think A"}, {"type": "summary_text", "text": "Think B"}]}}),
+    );
+    push_cx(
+        &mut cx_raw,
+        json!({"ordinal": 3, "type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": "{\"cmd\":\"pwd\"}"}}),
+    );
+    push_cx(
+        &mut cx_raw,
+        json!({"ordinal": 4, "type": "response_item", "payload": {"type": "function_call_output", "output": big_out, "status": "ok"}}),
+    );
+    cx_raw.push_str(
+        "{\"ordinal\":5,\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"m2\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok \\uD83D\\uDE00 \\u0416\"}]}}\n",
+    );
+    fs::write(&codex_file, &cx_raw).unwrap();
+
+    let svc = Service::new(paths, Arc::new(|_| {})).unwrap();
+    for (pid, cid) in [("claude", "edge-cl"), ("codex", "edge-cx")] {
+        let prov = svc.provider(pid).unwrap();
+        let mut exact_entries: Vec<(String, String, String, String, usize)> = Vec::new();
+        prov.visit_entries(cid, &mut |e| {
+            exact_entries.push((
+                e.key.to_owned(),
+                e.kind.to_owned(),
+                e.subtype.to_owned(),
+                e.label.to_owned(),
+                e.text.len(),
+            ));
+            true
+        })
+        .unwrap();
+        let mut fast_sizes: Vec<(String, String, String, String, usize)> = Vec::new();
+        prov.visit_entry_sizes(cid, &mut |e| {
+            fast_sizes.push((
+                e.key.to_owned(),
+                e.kind.to_owned(),
+                e.subtype.to_owned(),
+                e.label.to_owned(),
+                e.bytes,
+            ));
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            fast_sizes, exact_entries,
+            "{pid}: fast visit_entry_sizes must match visit_entries 100%"
+        );
+    }
+
+    let slim_preview = svc
+        .rpc(
+            "preview_slim",
+            Some("codex"),
+            json!({"cid": "edge-cx", "tool_threshold_kb": 4}),
+        )
+        .unwrap();
+    assert_eq!(slim_preview["thinking_count"], 1);
+    assert_eq!(slim_preview["heavy_tool_count"], 1);
+    assert!(slim_preview["heavy_tool_bytes"].as_u64().unwrap() as usize >= big_out.len() - 48);
+}
+
+#[test]
+fn startup_convs_parallel_scan_and_opencode_antigravity_hinted_search_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::isolated(dir.path());
+    let claude_proj = paths
+        .providers
+        .iter()
+        .find(|p| p.id == "claude")
+        .unwrap()
+        .root
+        .join("projects")
+        .join("many-proj");
+    fs::create_dir_all(&claude_proj).unwrap();
+    for i in 0..24 {
+        let f = claude_proj.join(format!("sess-{i:02}.jsonl"));
+        let line = json!({
+            "type": "user",
+            "uuid": format!("u-{i}"),
+            "cwd": "/tmp/many",
+            "message": {"role": "user", "content": format!("Session prompt number {i}")}
+        });
+        fs::write(&f, format!("{}\n", serde_json::to_string(&line).unwrap())).unwrap();
+    }
+    let codex_dir = paths
+        .providers
+        .iter()
+        .find(|p| p.id == "codex")
+        .unwrap()
+        .root
+        .join("sessions/2026/05/03");
+    fs::create_dir_all(&codex_dir).unwrap();
+    for i in 0..24 {
+        let f = codex_dir.join(format!("rollout-2026-05-03-cx-{i:02}.jsonl"));
+        let line = json!({
+            "ordinal": 0,
+            "type": "session_meta",
+            "payload": {"id": format!("cx-{i:02}"), "cwd": "/tmp/many", "base_instructions": {"text": "B".repeat(4096)}}
+        });
+        fs::write(&f, format!("{}\n", serde_json::to_string(&line).unwrap())).unwrap();
+    }
+
+    let svc = Service::new(paths, Arc::new(|_| {})).unwrap();
+    let all1 = svc.rpc("convs", Some("all"), json!({})).unwrap();
+    assert_eq!(all1["counts"]["claude"], 24);
+    assert_eq!(all1["counts"]["codex"], 24);
+    let all2 = svc.rpc("convs", Some("all"), json!({})).unwrap();
+    assert_eq!(all2["counts"]["claude"], 24);
+    assert_eq!(all2["counts"]["codex"], 24);
+
+    let doc = json!({
+        "meta": {
+            "source_provider": "fixture",
+            "source_id": "hinted-search",
+            "title": "Hinted Search",
+            "directory": ""
+        },
+        "entries": [
+            {"kind": "user", "subtype": "prompt", "text": "Первый запрос с уникальной фразой квант_777", "ts": "2026-05-03T10:00:00Z"},
+            {"kind": "assistant", "subtype": "reply", "text": "Ответ содержит маркер alpha_beta_999", "ts": "2026-05-03T10:00:01Z"}
+        ]
+    });
+    for pid in ["opencode", "antigravity"] {
+        let prov = svc.provider(pid).unwrap();
+        let imp = converter::import_doc_to_provider(&doc, prov.as_ref(), None, true).unwrap();
+        let cid = imp["cid"].as_str().unwrap().to_owned();
+        let h1 = svc
+            .rpc(
+                "search_thread",
+                Some(pid),
+                json!({"cid": cid, "query": "alpha_beta_999"}),
+            )
+            .unwrap();
+        assert_eq!(h1["total"], 1, "{pid}: ascii hinted search");
+        let h2 = svc
+            .rpc(
+                "search_thread",
+                Some(pid),
+                json!({"cid": cid, "query": "квант_777"}),
+            )
+            .unwrap();
+        assert_eq!(h2["total"], 1, "{pid}: cyrillic hinted search");
+        let h3 = svc
+            .rpc(
+                "search_thread",
+                Some(pid),
+                json!({"cid": cid, "query": "Вы"}),
+            )
+            .unwrap();
+        assert!(
+            h3["total"].as_u64().unwrap() >= 1,
+            "{pid}: fixed label search"
+        );
+    }
+}

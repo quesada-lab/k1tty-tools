@@ -48,18 +48,28 @@ fn discover_opencode_root(home: &Path) -> PathBuf {
     let default_root = home.join(".local/share/opencode");
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let candidate = PathBuf::from(xdg).join("opencode");
-        if candidate.join("opencode.db").is_file() {
+        if crate::opencode::has_opencode_db(&candidate) {
             return candidate;
         }
     }
-    if default_root.join("opencode.db").is_file() {
+    if crate::opencode::has_opencode_db(&default_root) {
         return default_root;
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         let candidate = PathBuf::from(local).join("opencode");
-        if candidate.join("opencode.db").is_file() {
+        if crate::opencode::has_opencode_db(&candidate) {
             return candidate;
         }
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(roaming).join("opencode");
+        if crate::opencode::has_opencode_db(&candidate) {
+            return candidate;
+        }
+    }
+    let mac_candidate = home.join("Library/Application Support/opencode");
+    if crate::opencode::has_opencode_db(&mac_candidate) {
+        return mac_candidate;
     }
     default_root
 }
@@ -216,6 +226,7 @@ pub struct Service {
     active_jobs: AtomicUsize,
     thread_search_gen: AtomicU64,
     global_search_gen: AtomicU64,
+    context_stats_gen: AtomicU64,
     context_stats_cache: Arc<Mutex<HashMap<(String, String), (String, Value)>>>,
     boot_id: String,
 }
@@ -274,6 +285,7 @@ impl Service {
             active_jobs: AtomicUsize::new(0),
             thread_search_gen: AtomicU64::new(0),
             global_search_gen: AtomicU64::new(0),
+            context_stats_gen: AtomicU64::new(0),
             context_stats_cache: Arc::new(Mutex::new(HashMap::new())),
             boot_id: uuid::Uuid::new_v4().simple().to_string(),
         }))
@@ -320,11 +332,15 @@ impl Service {
             }
             "set_view" => {
                 let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
-                *view = if self.providers.contains_key(pid) {
+                let next_view = if self.providers.contains_key(pid) {
                     data["cid"].as_str().map(|s| (pid.into(), s.into()))
                 } else {
                     None
                 };
+                if *view != next_view {
+                    self.context_stats_gen.fetch_add(1, Ordering::Relaxed);
+                }
+                *view = next_view;
                 return Ok(json!({"ok":true}));
             }
             "get_settings" => return Ok(json!({"settings":self.settings()})),
@@ -580,18 +596,21 @@ impl Service {
                 return Ok(json!({"query": raw_q, "results": results}));
             }
             "backups" => {
+                let targets = self.targets(pid)?;
+                let ctx = self.context();
+                let d = if pid == "all" {
+                    json!({})
+                } else {
+                    data.clone()
+                };
+                let results = parallel_map(&targets, |p| p.call(op, &d, &ctx));
                 let mut groups = Vec::new();
                 let mut roots = Map::new();
                 let mut summary = Vec::new();
                 let mut count = 0u64;
                 let mut bytes = 0u64;
-                for p in self.targets(pid)? {
-                    let d = if pid == "all" {
-                        json!({})
-                    } else {
-                        data.clone()
-                    };
-                    let r = match p.call(op, &d, &self.context()) {
+                for (p, res) in targets.iter().zip(results) {
+                    let r = match res {
                         Ok(v) => v,
                         Err(_) if pid == "all" => continue,
                         Err(e) => return Err(e),
@@ -611,11 +630,8 @@ impl Service {
                 );
             }
             "backups_summary" => {
-                let rows = self
-                    .targets(pid)?
-                    .iter()
-                    .map(|p| storage::backup_summary(p.paths()))
-                    .collect::<Vec<_>>();
+                let targets = self.targets(pid)?;
+                let rows = parallel_map(&targets, |p| storage::backup_summary(p.paths()));
                 return Ok(
                     json!({"total_count":rows.iter().filter_map(|r|r["count"].as_u64()).sum::<u64>(),"total_bytes":rows.iter().filter_map(|r|r["bytes"].as_u64()).sum::<u64>(),"providers":rows}),
                 );
@@ -821,10 +837,16 @@ impl Service {
                     }
                 }
             }
-            let stats = match context_stats_scan(p.as_ref(), pid, cid, true)? {
+            let stats_gen = self.context_stats_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let live = || self.context_stats_gen.load(Ordering::Relaxed) == stats_gen;
+            let stats = match context_stats_scan(p.as_ref(), pid, cid, true, &live)? {
                 Some(stats) => stats,
-                None => context_stats_scan(p.as_ref(), pid, cid, false)?
-                    .context("Не удалось посчитать статистику контекста.")?,
+                None if !live() => return Ok(json!({"cancelled": true})),
+                None => match context_stats_scan(p.as_ref(), pid, cid, false, &live)? {
+                    Some(stats) => stats,
+                    None if !live() => return Ok(json!({"cancelled": true})),
+                    None => bail!("Не удалось посчитать статистику контекста."),
+                },
             };
             if let Some(s) = sig {
                 let mut cache = self
@@ -858,6 +880,7 @@ impl Service {
                 | "apply_cut"
                 | "apply_slim"
                 | "delete_single"
+                | "delete_batch"
                 | "delete_conv"
                 | "restore"
                 | "unlock_chat"
@@ -913,8 +936,12 @@ impl Service {
             });
         }
         if op == "entries" {
-            *self.view.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((pid.into(), required(&data, "cid")?.into()));
+            let next_view = Some((pid.into(), required(&data, "cid")?.into()));
+            let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            if *view != next_view {
+                self.context_stats_gen.fetch_add(1, Ordering::Relaxed);
+                *view = next_view;
+            }
         }
         p.call(op, &data, &self.context())
     }
@@ -1144,6 +1171,9 @@ impl Service {
                     }
                     previous = current;
                 }
+                if service.active_jobs() > 0 {
+                    continue;
+                }
                 let view = service
                     .view
                     .lock()
@@ -1222,6 +1252,7 @@ fn context_stats_scan(
     pid: &str,
     cid: &str,
     sized: bool,
+    is_live: &dyn Fn() -> bool,
 ) -> Result<Option<Value>> {
     let mut total_steps = 0usize;
     let mut total_bytes = 0usize;
@@ -1232,8 +1263,13 @@ fn context_stats_scan(
     let mut tool_bytes = 0usize;
     let mut tool_steps = 0usize;
     let mut top5: Vec<TopEntry> = Vec::with_capacity(6);
+    let mut aborted = false;
     let mut on_entry = |entry: EntrySize<'_>| {
         total_steps += 1;
+        if (total_steps & 63) == 0 && !is_live() {
+            aborted = true;
+            return false;
+        }
         let bytes = entry.bytes;
         total_bytes += bytes;
         if matches!(entry.kind, "user" | "assistant") {
@@ -1275,6 +1311,9 @@ fn context_stats_scan(
                 text: Some(e.text),
             })
         })?;
+    }
+    if aborted || !is_live() {
+        return Ok(None);
     }
     let mut heaviest = Vec::with_capacity(top5.len());
     for row in top5 {
@@ -1322,9 +1361,12 @@ struct RawHint {
 }
 
 fn has_unsafe_unicode_escape(raw: &[u8]) -> bool {
+    if !crate::jsonl::contains_backslash_u(raw) {
+        return false;
+    }
     let mut i = 0usize;
     while i < raw.len() {
-        let Some(rel) = raw[i..].iter().position(|&b| b == b'\\') else {
+        let Some(rel) = crate::jsonl::memchr_byte(&raw[i..], b'\\') else {
             return false;
         };
         let at = i + rel;
@@ -1396,11 +1438,14 @@ impl RawHint {
     }
 
     fn raw_may_match(&self, raw: &[u8]) -> bool {
+        if let Some(t) = &self.ascii {
+            if find_ascii_token(raw, t, 0).is_some() {
+                return true;
+            }
+            return has_unsafe_unicode_escape(raw);
+        }
         if has_unsafe_unicode_escape(raw) {
             return true;
-        }
-        if let Some(t) = &self.ascii {
-            return find_ascii_token(raw, t, 0).is_some();
         }
         match std::str::from_utf8(raw) {
             Ok(s) => self.unicode.as_ref().map_or(true, |q| q.matches(s)),
@@ -1715,35 +1760,7 @@ impl SearchQuery {
 }
 
 fn find_ascii_token(hay: &[u8], needle: &[u8], from: usize) -> Option<(usize, usize)> {
-    let nlen = needle.len();
-    if nlen == 0 || from + nlen > hay.len() {
-        return None;
-    }
-    let first_lo = needle[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let last = hay.len() - nlen;
-    let mut pos = from;
-    if first_lo == first_hi {
-        while let Some(rel) = hay[pos..=last].iter().position(|&b| b == first_lo) {
-            let idx = pos + rel;
-            if nlen == 1 || hay[idx + 1..idx + nlen].eq_ignore_ascii_case(&needle[1..]) {
-                return Some((idx, idx + nlen));
-            }
-            pos = idx + 1;
-        }
-    } else {
-        while let Some(rel) = hay[pos..=last]
-            .iter()
-            .position(|&b| b == first_lo || b == first_hi)
-        {
-            let idx = pos + rel;
-            if nlen == 1 || hay[idx + 1..idx + nlen].eq_ignore_ascii_case(&needle[1..]) {
-                return Some((idx, idx + nlen));
-            }
-            pos = idx + 1;
-        }
-    }
-    None
+    crate::jsonl::find_ascii_ci(hay, needle, from)
 }
 
 fn match_unicode_tokens_at(text: &str, start: usize, tokens: &[Vec<char>]) -> Option<usize> {

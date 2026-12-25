@@ -43,7 +43,7 @@ pub fn sha(bytes: &[u8]) -> String {
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
-    let mut b = vec![0u8; 256 * 1024];
+    let mut b = vec![0u8; 1024 * 1024];
     loop {
         let n = f.read(&mut b)?;
         if n == 0 {
@@ -207,9 +207,9 @@ pub fn copy_checked_with_stats(src: &Path, dst: &Path) -> Result<(String, usize,
     }
     let mut reader = File::open(src)?;
     let out = File::create(dst)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, out);
+    let mut writer = BufWriter::with_capacity(1024 * 1024, out);
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut lines = 0usize;
     let mut total_bytes = 0u64;
     let mut last_byte = None;
@@ -220,7 +220,7 @@ pub fn copy_checked_with_stats(src: &Path, dst: &Path) -> Result<(String, usize,
         }
         let chunk = &buf[..n];
         h.update(chunk);
-        lines += chunk.iter().filter(|&&b| b == b'\n').count();
+        lines += count_newlines(chunk);
         total_bytes += n as u64;
         last_byte = Some(chunk[n - 1]);
         writer.write_all(chunk)?;
@@ -235,6 +235,62 @@ pub fn copy_checked_with_stats(src: &Path, dst: &Path) -> Result<(String, usize,
         .sync_all()?;
     Ok((format!("{:x}", h.finalize()), lines, total_bytes))
 }
+pub const MOVE_BACKUP_MIN_BYTES: u64 = 4 * 1024 * 1024;
+pub const PARTIAL_TAIL_MIN_FILE: u64 = 8 * 1024 * 1024;
+pub const PARTIAL_TAIL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+pub fn prefix_edge_hash(file: &mut File, tail_offset: u64) -> Result<String> {
+    let edge_start = tail_offset.saturating_sub(4096);
+    let edge_len = (tail_offset - edge_start) as usize;
+    file.seek(SeekFrom::Start(edge_start))?;
+    let mut buf = vec![0u8; edge_len];
+    file.read_exact(&mut buf)?;
+    Ok(sha(&buf))
+}
+
+pub fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .with_context(|| format!("Нет родительской папки для {}", dst.display()))?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::create_dir_all(parent)?;
+    #[cfg(windows)]
+    let parent = parent.canonicalize()?;
+    #[cfg(windows)]
+    let destination = parent.join(dst.file_name().context("Нет имени файла назначения")?);
+    #[cfg(not(windows))]
+    let destination = dst;
+    let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
+    let mut reader = File::open(src)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        tmp.write_all(&buf[..n])?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(&destination).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub fn move_into_backup(src: &Path, dst: &Path) -> Result<(String, usize, u64, bool)> {
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let size = fs::metadata(src)?.len();
+    if size >= MOVE_BACKUP_MIN_BYTES && fs::rename(src, dst).is_ok() {
+        return Ok((String::new(), 0, size, true));
+    }
+    let (sha, lines, total) = copy_checked_with_stats(src, dst)?;
+    Ok((sha, lines, total, false))
+}
+
 pub fn copy_checked(src: &Path, dst: &Path) -> Result<String> {
     Ok(copy_checked_with_stats(src, dst)?.0)
 }
@@ -301,7 +357,7 @@ impl LockedFile {
     pub fn replace_from(&mut self, src: &Path) -> Result<()> {
         let mut f = File::open(src)?;
         self.file.seek(SeekFrom::Start(0))?;
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; 1024 * 1024];
         let mut len = 0u64;
         loop {
             let n = f.read(&mut buf)?;
@@ -320,6 +376,47 @@ impl LockedFile {
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(bytes)?;
         self.file.set_len(bytes.len() as u64)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+    pub fn replace_tail_bytes(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)?;
+        self.file.flush()?;
+        self.file.set_len(offset + bytes.len() as u64)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+    pub fn replace_tail_from_file(&mut self, offset: u64, src: &mut File) -> Result<u64> {
+        src.seek(SeekFrom::Start(0))?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.file.write_all(&buf[..n])?;
+            written += n as u64;
+        }
+        self.file.flush()?;
+        self.file.set_len(offset + written)?;
+        self.file.sync_all()?;
+        Ok(written)
+    }
+    pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.file.seek(SeekFrom::End(0))?;
+        self.file.write_all(bytes)?;
+        self.file.flush()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+    pub fn write_tail_bytes(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(bytes)?;
+        self.file.flush()?;
+        self.file.set_len(offset + bytes.len() as u64)?;
         self.file.sync_all()?;
         Ok(())
     }
@@ -347,7 +444,7 @@ impl LockedFile {
             return Ok(());
         }
         let mut tmp = tempfile::tempfile()?;
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; 1024 * 1024];
         self.file.seek(SeekFrom::Start(tail_start))?;
         let mut tail_len = 0u64;
         loop {
@@ -529,14 +626,17 @@ pub fn reverse_lines_filtered(
     if pos > size {
         bail!("Некорректный курсор истории.")
     };
-    const CHUNK_SIZE: usize = 256 * 1024;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    const INIT_CHUNK: usize = 128 * 1024;
+    const MAX_CHUNK: usize = 1024 * 1024;
+    let mut chunk_cap = INIT_CHUNK;
+    let mut buf = vec![0u8; chunk_cap];
     let mut scratch = Vec::<u8>::new();
     let mut head = Vec::<u8>::new();
     let mut head_tmp = Vec::<u8>::new();
     let mut pending_end: Option<u64> = None;
+    let mut chunks_read = 0usize;
     while pos > 0 {
-        let n = pos.min(CHUNK_SIZE as u64) as usize;
+        let n = pos.min(chunk_cap as u64) as usize;
         pos -= n as u64;
         f.seek(SeekFrom::Start(pos))?;
         f.read_exact(&mut buf[..n])?;
@@ -592,6 +692,14 @@ pub fn reverse_lines_filtered(
                 }
                 break;
             }
+        }
+        chunks_read += 1;
+        if chunks_read == 2 && chunk_cap < MAX_CHUNK && pos > 0 {
+            chunk_cap = 512 * 1024;
+            buf.resize(chunk_cap, 0);
+        } else if chunks_read == 4 && chunk_cap < MAX_CHUNK && pos > 0 {
+            chunk_cap = MAX_CHUNK;
+            buf.resize(chunk_cap, 0);
         }
     }
     if let Some(line_end) = pending_end {
@@ -653,14 +761,17 @@ impl<'de> serde::Deserialize<'de> for RawLen {
                 self,
                 mut seq: A,
             ) -> std::result::Result<RawLen, A::Error> {
-                while seq.next_element::<Value>()?.is_some() {}
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
                 Ok(RawLen::Other)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> std::result::Result<RawLen, A::Error> {
-                while map.next_entry::<String, Value>()?.is_some() {}
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
                 Ok(RawLen::Other)
             }
         }
@@ -682,10 +793,7 @@ pub(crate) fn raw_string_end(raw: &[u8], i: usize) -> Option<(usize, bool)> {
     let mut j = i + 1;
     let mut escaped = false;
     loop {
-        let rel = raw
-            .get(j..)?
-            .iter()
-            .position(|&b| b == b'"' || b == b'\\')?;
+        let rel = memchr2_byte(raw.get(j..)?, b'"', b'\\')?;
         j += rel;
         if raw[j] == b'"' {
             return Some((j + 1, escaped));
@@ -693,6 +801,99 @@ pub(crate) fn raw_string_end(raw: &[u8], i: usize) -> Option<(usize, bool)> {
         escaped = true;
         j += 2;
     }
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+pub(crate) fn raw_json_str_len(raw: &[u8], i: usize) -> Option<(usize, usize)> {
+    if raw.get(i) != Some(&b'"') {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut decoded = 0usize;
+    loop {
+        let rel = memchr2_byte(raw.get(j..)?, b'"', b'\\')?;
+        decoded += rel;
+        j += rel;
+        if raw[j] == b'"' {
+            return Some((j + 1, decoded));
+        }
+        let esc = *raw.get(j + 1)?;
+        match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                decoded += 1;
+                j += 2;
+            }
+            b'u' => {
+                let code = parse_hex4(raw.get(j + 2..j + 6)?)?;
+                j += 6;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if raw.get(j..j + 2) != Some(b"\\u") {
+                        return None;
+                    }
+                    let low = parse_hex4(raw.get(j + 2..j + 6)?)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    j += 6;
+                    decoded += 4;
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    return None;
+                } else if code < 0x80 {
+                    decoded += 1;
+                } else if code < 0x800 {
+                    decoded += 2;
+                } else {
+                    decoded += 3;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn raw_u64(raw: &[u8], i: usize) -> Option<(usize, u64)> {
+    let b = *raw.get(i)?;
+    if !b.is_ascii_digit() {
+        return None;
+    }
+    let mut j = i;
+    let mut val = 0u64;
+    if b == b'0' {
+        j += 1;
+        if raw.get(j).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+    } else {
+        while let Some(&d) = raw.get(j) {
+            if !d.is_ascii_digit() {
+                break;
+            }
+            val = val.checked_mul(10)?.checked_add((d - b'0') as u64)?;
+            j += 1;
+        }
+    }
+    if let Some(&next) = raw.get(j) {
+        if !matches!(next, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+            return None;
+        }
+    }
+    Some((j, val))
 }
 
 pub(crate) fn raw_skip_value(raw: &[u8], i: usize) -> Option<usize> {
@@ -732,9 +933,13 @@ pub(crate) fn raw_skip_value(raw: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn raw_plain_str(raw: &[u8], v: usize) -> Option<&[u8]> {
+pub(crate) fn raw_plain_str_with_end(raw: &[u8], v: usize) -> Option<(usize, &[u8])> {
     let (end, escaped) = raw_string_end(raw, v)?;
-    (!escaped).then(|| &raw[v + 1..end - 1])
+    (!escaped).then(|| (end, &raw[v + 1..end - 1]))
+}
+
+pub(crate) fn raw_plain_str(raw: &[u8], v: usize) -> Option<&[u8]> {
+    raw_plain_str_with_end(raw, v).map(|(_, s)| s)
 }
 
 pub(crate) struct RawObject<'a> {
@@ -863,18 +1068,235 @@ pub fn strip_long_prefix(path: &str) -> String {
         path.strip_prefix("\\\\?\\").unwrap_or(path).to_string()
     }
 }
-fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > hay.len() {
+pub(crate) fn memchr_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mask = LO * needle as u64;
+    let mut i = 0usize;
+    let len = hay.len();
+    while i + 16 <= len {
+        let a = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8])) ^ mask;
+        let b = u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap_or([0; 8])) ^ mask;
+        let za = a.wrapping_sub(LO) & !a & HI;
+        let zb = b.wrapping_sub(LO) & !b & HI;
+        if za != 0 {
+            return Some(i + (za.trailing_zeros() as usize / 8));
+        }
+        if zb != 0 {
+            return Some(i + 8 + (zb.trailing_zeros() as usize / 8));
+        }
+        i += 16;
+    }
+    hay[i..].iter().position(|&b| b == needle).map(|p| i + p)
+}
+
+pub(crate) fn memchr2_byte(hay: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m1 = LO * b1 as u64;
+    let m2 = LO * b2 as u64;
+    let mut i = 0usize;
+    let len = hay.len();
+    while i + 16 <= len {
+        let w0 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8]));
+        let a0 = w0 ^ m1;
+        let b0 = w0 ^ m2;
+        let z0 = (a0.wrapping_sub(LO) & !a0 & HI) | (b0.wrapping_sub(LO) & !b0 & HI);
+        if z0 != 0 {
+            return Some(i + (z0.trailing_zeros() as usize / 8));
+        }
+        let w1 = u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap_or([0; 8]));
+        let a1 = w1 ^ m1;
+        let b1 = w1 ^ m2;
+        let z1 = (a1.wrapping_sub(LO) & !a1 & HI) | (b1.wrapping_sub(LO) & !b1 & HI);
+        if z1 != 0 {
+            return Some(i + 8 + (z1.trailing_zeros() as usize / 8));
+        }
+        i += 16;
+    }
+    hay[i..]
+        .iter()
+        .position(|&b| b == b1 || b == b2)
+        .map(|p| i + p)
+}
+
+pub(crate) fn count_newlines(hay: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const NL: u64 = LO * b'\n' as u64;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let len = hay.len();
+    while i + 16 <= len {
+        let a = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8])) ^ NL;
+        let b = u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap_or([0; 8])) ^ NL;
+        let za = !(((a & MASK7F) + MASK7F) | a) & HI;
+        let zb = !(((b & MASK7F) + MASK7F) | b) & HI;
+        count += (za.count_ones() + zb.count_ones()) as usize;
+        i += 16;
+    }
+    for &b in &hay[i..] {
+        if b == b'\n' {
+            count += 1;
+        }
+    }
+    count
+}
+
+pub(crate) fn contains_backslash_u(hay: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const BS: u64 = LO * b'\\' as u64;
+    const U: u64 = LO * b'u' as u64;
+    if hay.len() < 2 {
         return false;
     }
-    let first = needle[0];
-    let rest = &needle[1..];
-    let limit = hay.len() - rest.len();
+    let limit = hay.len() - 1;
     let mut i = 0usize;
+    while i + 8 <= limit {
+        let w0 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8]));
+        let w1 = u64::from_le_bytes(hay[i + 1..i + 9].try_into().unwrap_or([0; 8]));
+        let m = (w0 ^ BS) | (w1 ^ U);
+        let z = !(((m & MASK7F) + MASK7F) | m) & HI;
+        if z != 0 {
+            return true;
+        }
+        i += 8;
+    }
     while i < limit {
-        if let Some(pos) = hay[i..limit].iter().position(|&b| b == first) {
+        if hay[i] == b'\\' && hay[i + 1] == b'u' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn find_ascii_ci(
+    hay: &[u8],
+    needle_lower: &[u8],
+    from: usize,
+) -> Option<(usize, usize)> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const CASE_MASK: u64 = 0x2020_2020_2020_2020;
+    let nlen = needle_lower.len();
+    if nlen == 0 || from + nlen > hay.len() {
+        return None;
+    }
+    let n0 = needle_lower[0];
+    let cm0 = if n0.is_ascii_lowercase() {
+        CASE_MASK
+    } else {
+        0
+    };
+    let m0 = LO * n0 as u64;
+    let limit = hay.len() - nlen + 1;
+    if nlen == 1 {
+        let mut i = from;
+        while i + 16 <= limit {
+            let w0 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8]));
+            let a0 = (w0 | cm0) ^ m0;
+            let z0 = !(((a0 & MASK7F) + MASK7F) | a0) & HI;
+            if z0 != 0 {
+                let start = i + (z0.trailing_zeros() as usize / 8);
+                return Some((start, start + 1));
+            }
+            let w1 = u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap_or([0; 8]));
+            let a1 = (w1 | cm0) ^ m0;
+            let z1 = !(((a1 & MASK7F) + MASK7F) | a1) & HI;
+            if z1 != 0 {
+                let start = i + 8 + (z1.trailing_zeros() as usize / 8);
+                return Some((start, start + 1));
+            }
+            i += 16;
+        }
+        let hi0 = n0.to_ascii_uppercase();
+        while i < limit {
+            let b = hay[i];
+            if b == n0 || b == hi0 {
+                return Some((i, i + 1));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let nl = needle_lower[nlen - 1];
+    let cml = if nl.is_ascii_lowercase() {
+        CASE_MASK
+    } else {
+        0
+    };
+    let ml = LO * nl as u64;
+    let mid = &needle_lower[1..nlen - 1];
+    let mut i = from;
+    while i + 8 <= limit {
+        let w0 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8]));
+        let w1 = u64::from_le_bytes(hay[i + nlen - 1..i + nlen + 7].try_into().unwrap_or([0; 8]));
+        let m = ((w0 | cm0) ^ m0) | ((w1 | cml) ^ ml);
+        let mut z = !(((m & MASK7F) + MASK7F) | m) & HI;
+        while z != 0 {
+            let off = z.trailing_zeros() as usize / 8;
+            z &= z - 1;
+            let start = i + off;
+            if mid.is_empty() || hay[start + 1..start + nlen - 1].eq_ignore_ascii_case(mid) {
+                return Some((start, start + nlen));
+            }
+        }
+        i += 8;
+    }
+    let hi0 = n0.to_ascii_uppercase();
+    while i < limit {
+        let b = hay[i];
+        if (b == n0 || b == hi0) && hay[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
+            return Some((i, i + nlen));
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const MASK7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let nlen = needle.len();
+    if nlen == 0 || nlen > hay.len() {
+        return false;
+    }
+    if nlen == 1 {
+        return memchr_byte(hay, needle[0]).is_some();
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let mf = LO * first as u64;
+    let ml = LO * last as u64;
+    let mid = &needle[1..nlen - 1];
+    let limit = hay.len() - nlen + 1;
+    let mut i = 0usize;
+    while i + 8 <= limit {
+        let w0 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap_or([0; 8]));
+        let w1 = u64::from_le_bytes(hay[i + nlen - 1..i + nlen + 7].try_into().unwrap_or([0; 8]));
+        let m = (w0 ^ mf) | (w1 ^ ml);
+        let mut z = !(((m & MASK7F) + MASK7F) | m) & HI;
+        while z != 0 {
+            let off = z.trailing_zeros() as usize / 8;
+            z &= z - 1;
+            let start = i + off;
+            if mid.is_empty() || &hay[start + 1..start + nlen - 1] == mid {
+                return true;
+            }
+        }
+        i += 8;
+    }
+    let rest = &needle[1..];
+    while i < limit {
+        if let Some(pos) = memchr_byte(&hay[i..limit], first) {
             let start = i + pos;
-            if &hay[start + 1..start + needle.len()] == rest {
+            if &hay[start + 1..start + nlen] == rest {
                 return true;
             }
             i = start + 1;
@@ -884,15 +1306,73 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     }
     false
 }
+
+pub(crate) fn parallel_for_each<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let len = items.len();
+    if len <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(len);
+    if workers <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let f_ref = &f;
+    let next_ref = &next;
+    let chunks: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= len {
+                            break;
+                        }
+                        local.push((idx, f_ref(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut slots: Vec<Option<R>> = (0..len).map(|_| None).collect();
+    for chunk in chunks {
+        for (idx, val) in chunk {
+            slots[idx] = Some(val);
+        }
+    }
+    slots.into_iter().map(Option::unwrap).collect()
+}
 pub fn leak_check(targets: &[PathBuf], texts: &[String]) -> Value {
-    let mut frags = Vec::new();
+    let pairs: Vec<(&Path, u64)> = targets.iter().map(|p| (p.as_path(), 0)).collect();
+    leak_check_from(&pairs, texts)
+}
+pub fn leak_check_from(targets: &[(&Path, u64)], texts: &[String]) -> Value {
+    let mut frags: Vec<String> = Vec::new();
     for t in texts {
+        let mut per_text = 0usize;
         for line in t.lines() {
             let f = line.replace(['\r', '\n', '\t'], " ");
             let f = f.trim();
             if f.chars().count() >= 40 {
-                frags.push(truncate(f, 80));
-                if frags.len() >= 15 {
+                let frag = truncate(f, 80);
+                if !frags.contains(&frag) {
+                    frags.push(frag);
+                }
+                per_text += 1;
+                if per_text >= 15 || frags.len() >= 25 {
                     break;
                 }
             }
@@ -905,13 +1385,16 @@ pub fn leak_check(targets: &[PathBuf], texts: &[String]) -> Value {
         return Value::Array(Vec::new());
     }
     let max_frag_bytes = frags.iter().map(|s| s.len()).max().unwrap_or(0);
-    let chunk_size = 256 * 1024;
+    let chunk_size = 1024 * 1024;
     let mut buf = vec![0u8; max_frag_bytes + chunk_size];
     let mut leaks = Vec::new();
-    for p in targets {
+    for &(p, start_off) in targets {
         let Ok(mut f) = File::open(p) else {
             continue;
         };
+        if start_off > 0 && f.seek(SeekFrom::Start(start_off)).is_err() {
+            continue;
+        }
         let mut found = vec![false; frags.len()];
         let mut carry = 0usize;
         loop {
@@ -973,5 +1456,52 @@ mod tests {
         assert!(safe_join(d.path(), "../outside").is_err());
         assert!(safe_join(d.path(), "a/../../outside").is_err());
         assert!(safe_join(d.path(), "a/file.jsonl").is_ok());
+    }
+    #[test]
+    fn swar_helpers_and_raw_json_str_len_exact() {
+        assert_eq!(count_newlines(b""), 0);
+        assert_eq!(count_newlines(b"\n\x0b\n\n\x0b\x0b\n\n"), 5);
+        let big = format!("{}\n\x0b{}", "a".repeat(33), "b".repeat(19));
+        assert_eq!(count_newlines(big.as_bytes()), 1);
+
+        assert!(contains_bytes(b"0123456789abcdefNEEDLExyz", b"NEEDLE"));
+        assert!(!contains_bytes(b"0123456789abcdefNEEDLx", b"NEEDLE"));
+        assert!(contains_bytes(b"ab", b"ab"));
+        assert!(contains_bytes(b"a", b"a"));
+
+        assert!(!contains_backslash_u(b"plain text \\n \\t \\\" no uni"));
+        assert!(contains_backslash_u(b"01234567\\u0041rest"));
+        assert!(contains_backslash_u(b"0123456\\u0041rest"));
+
+        assert_eq!(
+            find_ascii_ci(b"0123456789abcdefTool_Tail_999!", b"tool_tail_999", 0),
+            Some((16, 29))
+        );
+        assert_eq!(find_ascii_ci(b"hello WORLD", b"world", 0), Some((6, 11)));
+        assert_eq!(find_ascii_ci(b"hello WORLD", b"x", 0), None);
+        assert_eq!(find_ascii_ci(b"0123456789abcdefZ", b"z", 0), Some((16, 17)));
+
+        let cases = [
+            "simple ascii string",
+            "line1\nline2\t\"quoted\"\\slash",
+            "Привет мир \u{1F408}\u{1F680}",
+            "escaped \\u0041 and emoji",
+        ];
+        for s in cases {
+            let encoded = serde_json::to_vec(s).unwrap();
+            let (end, len) = raw_json_str_len(&encoded, 0).unwrap();
+            assert_eq!(end, encoded.len());
+            assert_eq!(len, s.len());
+        }
+        let surr = br#""a\uD83D\uDE00b\u0416\u0020""#;
+        let parsed: String = serde_json::from_slice(surr).unwrap();
+        let (end, len) = raw_json_str_len(surr, 0).unwrap();
+        assert_eq!(end, surr.len());
+        assert_eq!(len, parsed.len());
+
+        assert_eq!(raw_u64(b"0,1", 0), Some((1, 0)));
+        assert_eq!(raw_u64(b"12345}", 0), Some((5, 12345)));
+        assert_eq!(raw_u64(b"01,", 0), None);
+        assert_eq!(raw_u64(b"12.3,", 0), None);
     }
 }

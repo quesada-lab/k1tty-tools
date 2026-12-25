@@ -1,7 +1,7 @@
 use super::*;
 use rusqlite::{params, types::Value as SqlValue};
 use sha1::{Digest, Sha1};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Schema {
@@ -43,10 +43,36 @@ fn table_cols(c: &Connection, table: &str) -> Result<HashSet<String>> {
 
 fn detect_schema(c: &Connection) -> Result<Schema> {
     let tables = table_set(c)?;
-    if tables.contains("session") && tables.contains("message") && tables.contains("part") {
-        Ok(Schema::V1)
-    } else {
+    let has_v1 =
+        tables.contains("session") && tables.contains("message") && tables.contains("part");
+    if !has_v1 {
+        return Ok(Schema::V2);
+    }
+    let has_v2 = tables.contains("session_v2") && tables.contains("session_message");
+    if !has_v2 {
+        return Ok(Schema::V1);
+    }
+    let v2_cols = table_cols(c, "session_v2")?;
+    if !v2_cols.contains("project_id") || !v2_cols.contains("time_updated") {
+        return Ok(Schema::V1);
+    }
+    let (v2_count, v2_max): (i64, i64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM session_v2",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if v2_count == 0 {
+        return Ok(Schema::V1);
+    }
+    let (v1_count, v1_max): (i64, i64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM session",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if v1_count == 0 || v2_max >= v1_max {
         Ok(Schema::V2)
+    } else {
+        Ok(Schema::V1)
     }
 }
 
@@ -103,10 +129,32 @@ fn insert_cols(
     Ok(())
 }
 
+fn is_temp_project(path: &str) -> bool {
+    if ephemeral(path) {
+        return true;
+    }
+    let p = strip_long(path).replace('\\', "/").to_lowercase();
+    p.contains("/appdata/local/temp/")
+        || p.contains("/temp/opencode")
+        || p.contains("/.gemini/antigravity/brain/")
+        || p.starts_with("/tmp/")
+        || p == "/tmp"
+        || p.starts_with("/private/tmp/")
+        || p.starts_with("/var/folders/")
+}
+
+fn is_drive_root(norm: &str) -> bool {
+    norm == "/"
+        || (norm.len() == 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':')
+}
+
 fn select_or_create_project(
     tx: &Connection,
     meta_dir: &str,
     now_ms: i64,
+    is_v1: bool,
     prefer_native_sep: bool,
 ) -> Result<(String, String, String)> {
     let pcols = table_cols(tx, "project")?;
@@ -140,36 +188,65 @@ fn select_or_create_project(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(q);
 
     let meta_norm = if meta_dir.is_empty() {
         String::new()
     } else {
         norm_worktree(meta_dir)
     };
+    let home_norm = norm_worktree(&home_dir().to_string_lossy());
 
-    let mut picked: Option<(String, String)> = None;
-    if !meta_norm.is_empty() {
-        picked = rows
-            .iter()
-            .find(|(_, wt, arch, _, _)| arch.is_none() && norm_worktree(wt) == meta_norm)
-            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
-    }
-    if picked.is_none() {
-        picked = rows
-            .iter()
-            .find(|(id, wt, arch, _, _)| arch.is_none() && id != "global" && wt != "/")
-            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
-    }
-    if picked.is_none() {
-        picked = rows
-            .iter()
-            .find(|(_, _, arch, _, _)| arch.is_none())
-            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
-    }
-    if picked.is_none() {
-        picked = rows
-            .first()
-            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone()));
+    let sess_table = if is_v1 { "session" } else { "session_v2" };
+    let mut proj_stats: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut latest_dir_by_proj: HashMap<String, String> = HashMap::new();
+    let mut dir_match: Option<(String, String, String)> = None;
+
+    if let Ok(scols) = table_cols(tx, sess_table) {
+        if scols.contains("project_id")
+            && scols.contains("directory")
+            && scols.contains("time_updated")
+        {
+            let not_arch = if scols.contains("time_archived") {
+                "WHERE time_archived IS NULL"
+            } else {
+                ""
+            };
+            let active_projects: HashMap<&str, &str> = rows
+                .iter()
+                .filter(|(_, _, arch, _, _)| arch.is_none())
+                .map(|(id, wt, _, _, _)| (id.as_str(), wt.as_str()))
+                .collect();
+            if let Ok(mut sq) = tx.prepare(&format!(
+                "SELECT project_id, directory, COALESCE(time_updated, 0) FROM \"{sess_table}\" {not_arch} ORDER BY time_updated DESC"
+            )) {
+                if let Ok(srows) = sq.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                }) {
+                    for (pid, sdir, supd) in srows.flatten() {
+                        let entry = proj_stats.entry(pid.clone()).or_insert((0, 0));
+                        entry.0 += 1;
+                        if supd > entry.1 {
+                            entry.1 = supd;
+                        }
+                        if !sdir.trim().is_empty() && !latest_dir_by_proj.contains_key(&pid) {
+                            latest_dir_by_proj.insert(pid.clone(), sdir.clone());
+                        }
+                        if dir_match.is_none() && !meta_norm.is_empty() {
+                            if let Some(&wt) = active_projects.get(pid.as_str()) {
+                                if norm_worktree(&sdir) == meta_norm {
+                                    dir_match = Some((pid, sdir, wt.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let raw_fallback = if meta_dir.is_empty() {
@@ -183,20 +260,121 @@ fn select_or_create_project(
         raw_fallback.replace('\\', "/")
     };
 
-    if let Some((pid, worktree)) = picked {
-        let dir = if worktree.is_empty() || worktree == "/" {
-            fallback.clone()
+    let mut picked_dir_override: Option<String> = None;
+    let mut picked: Option<(String, String, bool)> = None;
+
+    if let Some((pid, sdir, wt)) = dir_match {
+        picked_dir_override = Some(sdir);
+        picked = Some((pid, wt, false));
+    }
+    if picked.is_none() && !meta_norm.is_empty() {
+        picked = rows
+            .iter()
+            .find(|(_, wt, arch, _, _)| arch.is_none() && norm_worktree(wt) == meta_norm)
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    if picked.is_none() && !meta_norm.is_empty() {
+        picked = rows
+            .iter()
+            .filter(|(id, wt, arch, _, _)| {
+                if arch.is_some() || id == "global" {
+                    return false;
+                }
+                let wt_norm = norm_worktree(wt);
+                !is_drive_root(&wt_norm)
+                    && wt_norm != home_norm
+                    && meta_norm.starts_with(&format!("{wt_norm}/"))
+            })
+            .max_by_key(|(_, wt, _, _, _)| norm_worktree(wt).len())
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    let rank = |id: &str, active: i64, updated: i64| -> (i64, i64, i64, i64) {
+        let (cnt, max_upd) = proj_stats.get(id).copied().unwrap_or((0, 0));
+        (max_upd, cnt, active, updated)
+    };
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .filter(|(id, wt, arch, _, _)| {
+                arch.is_none()
+                    && id != "global"
+                    && wt != "/"
+                    && !is_temp_project(wt)
+                    && proj_stats.get(id).is_some_and(|(cnt, _)| *cnt > 0)
+            })
+            .max_by_key(|(id, _, _, active, updated)| rank(id, *active, *updated))
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .find(|(id, _, arch, _, _)| {
+                arch.is_none()
+                    && id == "global"
+                    && proj_stats.get(id).is_some_and(|(cnt, _)| *cnt > 0)
+            })
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .filter(|(id, wt, arch, _, _)| {
+                arch.is_none() && id != "global" && wt != "/" && !is_temp_project(wt)
+            })
+            .max_by_key(|(_, _, _, active, updated)| (*active, *updated))
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .filter(|(id, wt, arch, _, _)| arch.is_none() && id != "global" && wt != "/")
+            .max_by_key(|(id, _, _, active, updated)| rank(id, *active, *updated))
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    if picked.is_none() {
+        picked = rows
+            .iter()
+            .find(|(_, _, arch, _, _)| arch.is_none())
+            .map(|(id, wt, _, _, _)| (id.clone(), wt.clone(), false));
+    }
+    if picked.is_none() {
+        picked = rows
+            .first()
+            .map(|(id, wt, arch, _, _)| (id.clone(), wt.clone(), arch.is_some()));
+    }
+
+    if let Some((pid, worktree, was_archived)) = picked {
+        let dir = if let Some(override_dir) = picked_dir_override {
+            override_dir
+        } else if worktree.is_empty() || worktree == "/" {
+            if meta_dir.is_empty() {
+                latest_dir_by_proj
+                    .get(&pid)
+                    .cloned()
+                    .unwrap_or_else(|| fallback.clone())
+            } else {
+                fallback.clone()
+            }
         } else {
             worktree.clone()
         };
+        let unarchive = if was_archived && pcols.contains("time_archived") {
+            ", time_archived = NULL"
+        } else {
+            ""
+        };
         if pcols.contains("time_active") {
             let _ = tx.execute(
-                "UPDATE project SET time_updated = MAX(COALESCE(time_updated, 0), ?), time_active = MAX(COALESCE(time_active, 0), ?) WHERE id = ?",
+                &format!(
+                    "UPDATE project SET time_updated = MAX(COALESCE(time_updated, 0), ?), time_active = MAX(COALESCE(time_active, 0), ?){unarchive} WHERE id = ?"
+                ),
                 params![now_ms, now_ms, pid],
             );
         } else if pcols.contains("time_updated") {
             let _ = tx.execute(
-                "UPDATE project SET time_updated = MAX(COALESCE(time_updated, 0), ?) WHERE id = ?",
+                &format!(
+                    "UPDATE project SET time_updated = MAX(COALESCE(time_updated, 0), ?){unarchive} WHERE id = ?"
+                ),
                 params![now_ms, pid],
             );
         }
@@ -374,6 +552,7 @@ struct WriterV1<'a> {
     provider_id: &'a str,
     directory: &'a str,
     worktree: &'a str,
+    user_model: Value,
     tokens: Value,
     msg_counter: i64,
     part_counter: i64,
@@ -410,6 +589,28 @@ impl WriterV1<'_> {
         )?;
         Ok(())
     }
+    fn ensure_parent_user(&mut self, ms: i64) -> Result<()> {
+        if !self.last_user_id.is_empty() {
+            return Ok(());
+        }
+        let user_ts = ms.saturating_sub(1);
+        let mid = self.next_msg_id(user_ts);
+        let msg = json!({
+            "role": "user",
+            "time": { "created": user_ts },
+            "agent": self.agent,
+            "model": self.user_model
+        });
+        self.insert_msg(&mid, user_ts, user_ts, &msg)?;
+        self.insert_part(
+            &mid,
+            user_ts,
+            user_ts,
+            &json!({"type":"text","text":"Imported dialogue","synthetic":true}),
+        )?;
+        self.last_user_id = mid;
+        Ok(())
+    }
     fn push_part(&mut self, part: Value, start: i64, end: i64) {
         if self.start.is_none() {
             self.start = Some(start);
@@ -426,6 +627,7 @@ impl WriterV1<'_> {
         }
         let start = self.start.unwrap_or(self.first);
         let end = self.end.unwrap_or(start);
+        self.ensure_parent_user(start)?;
         let tool = self.has_tool();
         let mid = self.next_msg_id(start);
         let msg_data = json!({
@@ -583,6 +785,7 @@ pub(super) fn import(
     let sid = id("ses", now_ms, 1, true);
     let slug = format!("imported-{}", &uuid_hex()[..8]);
     let mut c = connection(db)?;
+    let _ = c.execute_batch("PRAGMA foreign_keys = ON;");
     let schema = detect_schema(&c)?;
     let out = match schema {
         Schema::V1 => import_v1(
@@ -592,7 +795,9 @@ pub(super) fn import(
             &mut c, &entries, &times, &title, &meta_dir, &sid, &slug, first, last, now_ms,
         )?,
     };
-    let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    if c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_err() {
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
     Ok(out)
 }
 
@@ -621,7 +826,7 @@ fn import_v2(
     let session_model = serde_json::to_string(&json!({"id":model_id,"providerID":provider}))?;
     let tokens = json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}});
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (project_id, directory, _) = select_or_create_project(&tx, meta_dir, now_ms, false)?;
+    let (project_id, directory, _) = select_or_create_project(&tx, meta_dir, now_ms, false, false)?;
     insert_cols(
         &tx,
         "session_v2",
@@ -804,7 +1009,8 @@ fn import_v1(
     let session_model = serde_json::to_string(&json!({"id": model_id, "providerID": provider_id}))?;
     let tokens = json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}});
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (project_id, directory, worktree) = select_or_create_project(&tx, meta_dir, now_ms, true)?;
+    let (project_id, directory, worktree) =
+        select_or_create_project(&tx, meta_dir, now_ms, true, true)?;
     insert_cols(
         &tx,
         "session",
@@ -838,6 +1044,7 @@ fn import_v1(
         provider_id: &provider_id,
         directory: &directory,
         worktree: &worktree,
+        user_model: user_model.clone(),
         tokens: tokens.clone(),
         msg_counter: 1,
         part_counter: 1,
@@ -860,7 +1067,11 @@ fn import_v1(
             if w.has_tool() {
                 w.flush()?;
             }
-            w.push_part(json!({"type":"text","text":text}), ms, ms);
+            w.push_part(
+                json!({"type":"text","text":text,"time":{"start":ms,"end":ms}}),
+                ms,
+                ms,
+            );
             continue;
         }
         if kind == "tool" && e["subtype"] == "thinking" {
@@ -949,6 +1160,7 @@ fn import_v1(
                 w.last_user_id = mid;
             }
             "error" => {
+                w.ensure_parent_user(ms)?;
                 let mid = w.next_msg_id(ms);
                 let msg = json!({
                     "role": "assistant",

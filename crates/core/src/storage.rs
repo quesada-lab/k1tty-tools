@@ -2,9 +2,12 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::UNIX_EPOCH,
 };
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -140,20 +143,134 @@ pub fn backup_path(root: &Path, requested: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+fn backup_size_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, u64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cached_backup_size(bdir: &Path) -> u64 {
+    let meta_path = bdir.join("backup.meta.json");
+    let sig = fs::metadata(&meta_path).ok().map(|m| {
+        let len = m.len();
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        (len, mtime)
+    });
+    if let Some((len, mtime)) = sig {
+        let cache = backup_size_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&(clen, cmtime, csize)) = cache.get(bdir) {
+            if clen == len && cmtime == mtime {
+                return csize;
+            }
+        }
+    }
+    let sz = dir_size(bdir);
+    if let Some((len, mtime)) = sig {
+        let mut cache = backup_size_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(bdir.to_path_buf(), (len, mtime, sz));
+    }
+    sz
+}
+
+pub fn evict_backup_size_cache(bdir: &Path) {
+    backup_size_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(bdir);
+}
+
 pub fn backup_summary(paths: &crate::provider::ProviderPaths) -> Value {
-    let mut count = 0u64;
-    let mut bytes = 0u64;
+    let mut bdirs = Vec::new();
     if let Ok(dirs) = fs::read_dir(&paths.backup_root) {
         for dir in dirs.flatten() {
             if dir.file_type().is_ok_and(|t| t.is_dir()) {
                 if let Ok(entries) = fs::read_dir(dir.path()) {
                     for entry in entries.flatten() {
                         if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                            count += 1;
-                            bytes += dir_size(&entry.path());
+                            bdirs.push(entry.path());
                         }
                     }
                 }
+            }
+        }
+    }
+    let count = bdirs.len() as u64;
+    if count == 0 {
+        return json!({"provider":paths.id,"name":paths.name,"short":paths.short,"root":paths.backup_root,"count":0,"bytes":0});
+    }
+    let probed: Vec<(PathBuf, Option<(u64, u128)>)> = if bdirs.len() >= 16 {
+        crate::jsonl::parallel_for_each(&bdirs, |bdir| {
+            let sig = fs::metadata(bdir.join("backup.meta.json")).ok().map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (m.len(), mtime)
+            });
+            (bdir.clone(), sig)
+        })
+    } else {
+        bdirs
+            .into_iter()
+            .map(|bdir| {
+                let sig = fs::metadata(bdir.join("backup.meta.json")).ok().map(|m| {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    (m.len(), mtime)
+                });
+                (bdir, sig)
+            })
+            .collect()
+    };
+    let mut bytes = 0u64;
+    let mut misses: Vec<(PathBuf, Option<(u64, u128)>)> = Vec::new();
+    {
+        let cache = backup_size_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (bdir, sig) in probed {
+            if let Some((len, mtime)) = sig {
+                if let Some(&(clen, cmtime, csize)) = cache.get(&bdir) {
+                    if clen == len && cmtime == mtime {
+                        bytes += csize;
+                        continue;
+                    }
+                }
+            }
+            misses.push((bdir, sig));
+        }
+    }
+    if !misses.is_empty() {
+        let computed = crate::jsonl::parallel_for_each(&misses, |(bdir, sig)| {
+            (bdir.clone(), *sig, dir_size(bdir))
+        });
+        let mut cache = backup_size_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() + computed.len() >= 4096 {
+            cache.clear();
+        }
+        for (bdir, sig, sz) in computed {
+            bytes += sz;
+            if let Some((len, mtime)) = sig {
+                cache.insert(bdir, (len, mtime, sz));
             }
         }
     }
@@ -162,7 +279,8 @@ pub fn backup_summary(paths: &crate::provider::ProviderPaths) -> Value {
 
 pub fn delete_backup(paths: &crate::provider::ProviderPaths, requested: &str) -> Result<Value> {
     let p = backup_path(&paths.backup_root, requested)?;
-    let bytes = dir_size(&p);
+    let bytes = cached_backup_size(&p);
+    evict_backup_size_cache(&p);
     fs::remove_dir_all(&p)?;
     if let Some(parent) = p.parent() {
         let _ = fs::remove_dir(parent);

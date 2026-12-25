@@ -333,8 +333,8 @@
       canvas: "Фон окна", sidebar: "Сайдбар", surface: "Панели", text: "Текст", border: "Границы",
       resetColors: "Вернуть цвета темы", contrastNote: "Текст сливается с фоном", fixContrast: "Подобрать цвет текста", hexHint: "Цвет в формате #RRGGBB",
       corners: "Скругление", controlRadius: "Кнопки и поля", panelRadius: "Панели и сообщения",
-      toolsGroup: "Инструменты в шапке", showTokenCounter: "Счетчик токенов", showTokenCounterNote: "Показывать примерный вес контекста в шапке чата",
-      showSlimTool: "Очистка тяжелых шагов", showSlimToolNote: "Кнопка быстрого удаления thinking и больших выводов",
+      toolsGroup: "Инспектор чата", showTokenCounter: "Счетчик токенов", showTokenCounterNote: "Показывать примерный вес контекста в инспекторе",
+      showSlimTool: "Очистка тяжелых шагов", showSlimToolNote: "Быстрое удаление thinking и больших выводов",
       reading: "Чтение и вид", density: "Плотность", comfortable: "Обычная", compact: "Компактная",
       textSize: "Размер текста", lineHeight: "Межстрочный интервал", width: "Ширина диалога", normal: "Обычная", wide: "Широкая", full: "Вся ширина",
       general: "Язык и анимации", language: "Язык", motion: "Анимации", motionSystem: "По системе", motionFull: "Плавные", motionReduced: "Без анимаций",
@@ -361,8 +361,8 @@
       canvas: "Тло вікна", sidebar: "Бічна панель", surface: "Панелі", text: "Текст", border: "Межі",
       resetColors: "Повернути кольори теми", contrastNote: "Текст зливається з тлом", fixContrast: "Підібрати колір тексту", hexHint: "Колір у форматі #RRGGBB",
       corners: "Заокруглення", controlRadius: "Кнопки й поля", panelRadius: "Панелі й повідомлення",
-      toolsGroup: "Інструменти у шапці", showTokenCounter: "Лічильник токенів", showTokenCounterNote: "Показувати приблизну вагу контексту в шапці чату",
-      showSlimTool: "Очищення важких кроків", showSlimToolNote: "Кнопка швидкого видалення thinking і великих виводів",
+      toolsGroup: "Інспектор чату", showTokenCounter: "Лічильник токенів", showTokenCounterNote: "Показувати приблизну вагу контексту в інспекторі",
+      showSlimTool: "Очищення важких кроків", showSlimToolNote: "Швидке видалення thinking і великих виводів",
       reading: "Читання та вигляд", density: "Щільність", comfortable: "Звичайна", compact: "Компактна",
       textSize: "Розмір тексту", lineHeight: "Міжрядковий інтервал", width: "Ширина діалогу", normal: "Звичайна", wide: "Широка", full: "Уся ширина",
       general: "Мова та анімації", language: "Мова", motion: "Анімації", motionSystem: "За системою", motionFull: "Плавні", motionReduced: "Без анімацій",
@@ -389,8 +389,8 @@
       canvas: "Window background", sidebar: "Sidebar", surface: "Panels", text: "Text", border: "Borders",
       resetColors: "Restore theme colors", contrastNote: "The text blends into the background", fixContrast: "Choose readable text", hexHint: "Color in #RRGGBB format",
       corners: "Corner radius", controlRadius: "Buttons and fields", panelRadius: "Panels and messages",
-      toolsGroup: "Header tools", showTokenCounter: "Token counter", showTokenCounterNote: "Show estimated context size in the chat header",
-      showSlimTool: "Heavy-step cleaner", showSlimToolNote: "Quick button to strip thinking blocks and oversized outputs",
+      toolsGroup: "Chat inspector", showTokenCounter: "Token counter", showTokenCounterNote: "Show estimated context size in the inspector",
+      showSlimTool: "Heavy-step cleaner", showSlimToolNote: "Strip thinking blocks and oversized tool outputs",
       reading: "Reading layout", density: "Density", comfortable: "Comfortable", compact: "Compact",
       textSize: "Text size", lineHeight: "Line spacing", width: "Reading width", normal: "Standard", wide: "Wide", full: "Full width",
       general: "Language and motion", language: "Language", motion: "Motion", motionSystem: "Follow OS", motionFull: "Smooth", motionReduced: "None",
@@ -702,6 +702,12 @@
   function setTab(name, immediate = false) {
     if (!dialog) return;
     activeTab = name;
+    const tabKeyMap = { appearance: "tabAppearance", workspace: "tabWorkspace", app: "tabApp" };
+    const paneTitle = dialog.querySelector("#appearancePaneTitle");
+    if (paneTitle && tabKeyMap[name]) {
+      paneTitle.dataset.appearanceText = tabKeyMap[name];
+      paneTitle.textContent = t(tabKeyMap[name]);
+    }
     dialog.querySelectorAll("[data-appearance-tab]").forEach(btn => {
       const on = btn.dataset.appearanceTab === name;
       btn.setAttribute("aria-selected", String(on));
@@ -712,6 +718,8 @@
       panel.hidden = !on;
       panel.classList.toggle("is-active", on);
     });
+    const content = dialog.querySelector(".appearance-content");
+    if (content) content.scrollTop = 0;
     closePicker(false);
     raf(() => syncAllSegs(immediate));
   }
@@ -730,19 +738,38 @@
         button.tabIndex = active ? 0 : -1;
       });
     }
-    syncControls();
-    raf(() => syncAllSegs(false));
+    if (dialog.open) {
+      syncControls();
+      raf(() => syncAllSegs(false));
+    }
   }
   function setText(element, value) { if (element && element.textContent !== value) element.textContent = value; }
-  function syncSaveNote() { if (dialog) setText(dialog.querySelector("#appearanceSaveNote"), t(persisted ? "saved" : "temporary")); }
-  function syncControls() {
+  function syncSaveNote() {
     if (!dialog) return;
+    const note = dialog.querySelector("#appearanceSaveNote");
+    if (!note) return;
+    note.hidden = persisted;
+    setText(note, persisted ? "" : t("temporary"));
+  }
+  function syncRangeFill(input) {
+    if (!input || input.type !== "range") return;
+    const min = Number(input.min || 0);
+    const max = Number(input.max || 100);
+    const val = Number(input.value);
+    const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+    input.style.setProperty("--range-pct", pct.toFixed(2) + "%");
+  }
+  function syncControls(force = false) {
+    if (!dialog || (!force && !dialog.open)) return;
     const p = palette();
     for (const input of preferenceInputs) {
       const value = settings[input.dataset.pref];
       if (input.type === "radio") { if (input.checked !== (value === input.value)) input.checked = value === input.value; }
       else if (input.type === "checkbox") { if (input.checked !== !!value) input.checked = !!value; }
-      else if (input.value !== String(value)) input.value = String(value);
+      else {
+        if (input.value !== String(value)) input.value = String(value);
+        if (input.type === "range") syncRangeFill(input);
+      }
     }
     for (const btn of tintButtons) {
       const target = btn.dataset.tintPreset;
@@ -909,58 +936,82 @@
       `<button type="button" class="appearance-tint-swatch${item.key ? "" : " is-none"}" role="radio" data-tint-preset="${item.key}" data-appearance-label="${item.label}" aria-checked="false"${item.color ? ` style="--swatch:${item.color}"` : ""}><span aria-hidden="true"></span></button>`
     ).join("");
     dialog.innerHTML = `
-      <header class="appearance-head">
-        <div class="appearance-head-top">
-          <div><h2 id="appearanceTitle" data-appearance-text="title"></h2><p data-appearance-text="subtitle"></p></div>
-          <button type="button" class="btn icon-only ghost" data-appearance-close data-appearance-label="close"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
-        </div>
-        <div class="appearance-tabs" role="tablist" data-seg-group>
-          <span class="appearance-seg-thumb" aria-hidden="true"></span>
-          <button type="button" class="appearance-tab" role="tab" data-appearance-tab="appearance" aria-selected="true" data-appearance-text="tabAppearance"></button>
-          <button type="button" class="appearance-tab" role="tab" data-appearance-tab="workspace" aria-selected="false" data-appearance-text="tabWorkspace"></button>
-          <button type="button" class="appearance-tab" role="tab" data-appearance-tab="app" aria-selected="false" data-appearance-text="tabApp"></button>
-        </div>
-      </header>
-      <div class="appearance-content">
-        <div class="appearance-panel is-active" data-appearance-panel="appearance">
-          <fieldset class="appearance-section">
-            <legend data-appearance-text="theme"></legend>
-            <div class="appearance-themes-sub" data-appearance-text="classicThemes"></div>
-            <div class="appearance-themes">${classicThemes.map(themeTile).join("")}</div>
-            <div class="appearance-themes-sub appearance-themes-sub-cat" data-appearance-text="catThemes"></div>
-            <div class="appearance-themes">${catThemes.map(themeTile).join("")}</div>
-            <div class="appearance-themes-sub appearance-themes-sub-cat" data-appearance-text="manulThemes"></div>
-            <div class="appearance-themes">${manulThemes.map(themeTile).join("")}</div>
-          </fieldset>
-          <div class="appearance-card">
-            <div class="appearance-card-block">
-              <div class="appearance-block-head"><strong data-appearance-text="surfaceTint"></strong><small data-appearance-text="surfaceTintNote"></small></div>
-              <div class="appearance-accents appearance-tints" role="radiogroup">${tintSwatches}<button type="button" class="appearance-custom-accent appearance-custom-tint" data-color-open="surfaceTint" data-appearance-label="chooseColor" aria-haspopup="dialog" aria-expanded="false" aria-controls="appearanceColorPicker"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg></button></div>
-            </div>
-            ${effect("ambientGradient", "ambientGradientNote")}
+      <div class="appearance-shell">
+        <aside class="appearance-nav">
+          <div class="appearance-nav-head">
+            <h2 id="appearanceTitle" data-appearance-text="title"></h2>
           </div>
-          <div class="appearance-card">
-            <div class="appearance-card-block">
-              <div class="appearance-block-head"><strong data-appearance-text="accent"></strong></div>
-              <div class="appearance-accents">${Object.entries(accents).map(([name, a]) => `<label class="appearance-accent" style="--swatch:${a.dark}"><input type="radio" name="appearance-accent" data-pref="accent" value="${name}" data-appearance-label="${name}"><span aria-hidden="true"></span></label>`).join("")}<button type="button" class="appearance-custom-accent" data-color-open="accent" data-appearance-label="chooseColor" aria-haspopup="dialog" aria-expanded="false" aria-controls="appearanceColorPicker"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg></button></div>
-            </div>
-            <div class="appearance-row" role="group" aria-labelledby="lblPrimaryStyle"><span class="appearance-row-label" id="lblPrimaryStyle" data-appearance-text="primaryStyle"></span>${seg(radio("primaryStyle", "neutral") + radio("primaryStyle", "accent", "accentButtons"))}</div>
+          <div class="appearance-tabs" role="tablist">
+            <button type="button" class="appearance-tab" role="tab" data-appearance-tab="appearance" aria-selected="true">
+              <svg class="ico appearance-tab-ico" aria-hidden="true"><use href="#i-sparkles"/></svg>
+              <span class="appearance-tab-lbl" data-appearance-text="tabAppearance"></span>
+            </button>
+            <button type="button" class="appearance-tab" role="tab" data-appearance-tab="workspace" aria-selected="false">
+              <svg class="ico appearance-tab-ico" aria-hidden="true"><use href="#i-layers"/></svg>
+              <span class="appearance-tab-lbl" data-appearance-text="tabWorkspace"></span>
+            </button>
+            <button type="button" class="appearance-tab" role="tab" data-appearance-tab="app" aria-selected="false">
+              <svg class="ico appearance-tab-ico" aria-hidden="true"><use href="#i-sliders"/></svg>
+              <span class="appearance-tab-lbl" data-appearance-text="tabApp"></span>
+            </button>
           </div>
-          <details class="appearance-palette"><summary><span><strong data-appearance-text="customPalette"></strong><small data-appearance-text="paletteNote"></small></span><svg class="ico" aria-hidden="true"><use href="#i-chev-down"/></svg></summary><div class="appearance-colors">${[...colorKeys, "accent"].map(colorField).join("")}</div><div class="appearance-contrast" id="appearanceContrastNote" hidden><span data-appearance-text="contrastNote"></span><button type="button" data-appearance-fix-contrast data-appearance-text="fixContrast"></button></div><button type="button" class="appearance-reset appearance-reset-colors" data-appearance-reset-colors data-appearance-text="resetColors"></button></details>
-          <section class="appearance-group"><h3 data-appearance-text="corners"></h3><div class="appearance-card">${range("controlRadius", "ControlRadius", 0, 16)}${range("panelRadius", "PanelRadius", 0, 20)}</div></section>
-        </div>
+          <div class="appearance-nav-foot">
+            <button type="button" class="appearance-reset" data-appearance-reset>
+              <svg class="ico" aria-hidden="true"><use href="#i-restore"/></svg>
+              <span data-appearance-text="reset"></span>
+            </button>
+          </div>
+        </aside>
+        <div class="appearance-main">
+          <header class="appearance-main-head">
+            <h3 id="appearancePaneTitle" data-appearance-text="tabAppearance"></h3>
+            <button type="button" class="btn icon-only ghost sm" data-appearance-close data-appearance-label="close"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
+          </header>
+          <div class="appearance-content">
+            <div class="appearance-panel is-active" data-appearance-panel="appearance">
+              <fieldset class="appearance-section">
+                <legend data-appearance-text="theme"></legend>
+                <div class="appearance-themes-sub" data-appearance-text="classicThemes"></div>
+                <div class="appearance-themes">${classicThemes.map(themeTile).join("")}</div>
+                <div class="appearance-themes-sub appearance-themes-sub-cat" data-appearance-text="catThemes"></div>
+                <div class="appearance-themes">${catThemes.map(themeTile).join("")}</div>
+                <div class="appearance-themes-sub appearance-themes-sub-cat" data-appearance-text="manulThemes"></div>
+                <div class="appearance-themes">${manulThemes.map(themeTile).join("")}</div>
+              </fieldset>
+              <div class="appearance-card">
+                <div class="appearance-card-block">
+                  <div class="appearance-block-head"><strong data-appearance-text="surfaceTint"></strong><small data-appearance-text="surfaceTintNote"></small></div>
+                  <div class="appearance-accents appearance-tints" role="radiogroup">${tintSwatches}<button type="button" class="appearance-custom-accent appearance-custom-tint" data-color-open="surfaceTint" data-appearance-label="chooseColor" aria-haspopup="dialog" aria-expanded="false" aria-controls="appearanceColorPicker"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg></button></div>
+                </div>
+                ${effect("ambientGradient", "ambientGradientNote")}
+              </div>
+              <div class="appearance-card">
+                <div class="appearance-card-block">
+                  <div class="appearance-block-head"><strong data-appearance-text="accent"></strong></div>
+                  <div class="appearance-accents">${Object.entries(accents).map(([name, a]) => `<label class="appearance-accent" style="--swatch:${a.dark}"><input type="radio" name="appearance-accent" data-pref="accent" value="${name}" data-appearance-label="${name}"><span aria-hidden="true"></span></label>`).join("")}<button type="button" class="appearance-custom-accent" data-color-open="accent" data-appearance-label="chooseColor" aria-haspopup="dialog" aria-expanded="false" aria-controls="appearanceColorPicker"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg></button></div>
+                </div>
+                <div class="appearance-row" role="group" aria-labelledby="lblPrimaryStyle"><span class="appearance-row-label" id="lblPrimaryStyle" data-appearance-text="primaryStyle"></span>${seg(radio("primaryStyle", "neutral") + radio("primaryStyle", "accent", "accentButtons"))}</div>
+              </div>
+              <details class="appearance-palette"><summary><span><strong data-appearance-text="customPalette"></strong><small data-appearance-text="paletteNote"></small></span><svg class="ico" aria-hidden="true"><use href="#i-chev-down"/></svg></summary><div class="appearance-colors">${[...colorKeys, "accent"].map(colorField).join("")}</div><div class="appearance-contrast" id="appearanceContrastNote" hidden><span data-appearance-text="contrastNote"></span><button type="button" data-appearance-fix-contrast data-appearance-text="fixContrast"></button></div><button type="button" class="appearance-reset appearance-reset-colors" data-appearance-reset-colors data-appearance-text="resetColors"></button></details>
+              <section class="appearance-group"><h3 data-appearance-text="corners"></h3><div class="appearance-card">${range("controlRadius", "ControlRadius", 0, 16)}${range("panelRadius", "PanelRadius", 0, 20)}</div></section>
+            </div>
 
-        <div class="appearance-panel" data-appearance-panel="workspace" hidden>
-          <section class="appearance-group appearance-group-first"><h3 data-appearance-text="toolsGroup"></h3><div class="appearance-card">${effect("showTokenCounter", "showTokenCounterNote")}${effect("showSlimTool", "showSlimToolNote")}</div></section>
-          <section class="appearance-group"><h3 data-appearance-text="reading"></h3><div class="appearance-card"><div class="appearance-row" role="group" aria-labelledby="lblDensity"><span class="appearance-row-label" id="lblDensity" data-appearance-text="density"></span>${seg(radio("density", "comfortable") + radio("density", "compact"))}</div>${range("textSize", "TextSize", 12, 20)}${range("lineHeight", "LineHeight", 1.4, 2, .1)}<div class="appearance-row" role="group" aria-labelledby="lblWidth"><span class="appearance-row-label" id="lblWidth" data-appearance-text="width"></span>${seg(radio("readingWidth", "normal") + radio("readingWidth", "wide") + radio("readingWidth", "full"))}</div></div></section>
-        </div>
+            <div class="appearance-panel" data-appearance-panel="workspace" hidden>
+              <section class="appearance-group appearance-group-first"><h3 data-appearance-text="toolsGroup"></h3><div class="appearance-card">${effect("showTokenCounter", "showTokenCounterNote")}${effect("showSlimTool", "showSlimToolNote")}</div></section>
+              <section class="appearance-group"><h3 data-appearance-text="reading"></h3><div class="appearance-card"><div class="appearance-row" role="group" aria-labelledby="lblDensity"><span class="appearance-row-label" id="lblDensity" data-appearance-text="density"></span>${seg(radio("density", "comfortable") + radio("density", "compact"))}</div>${range("textSize", "TextSize", 12, 20)}${range("lineHeight", "LineHeight", 1.4, 2, .1)}<div class="appearance-row" role="group" aria-labelledby="lblWidth"><span class="appearance-row-label" id="lblWidth" data-appearance-text="width"></span>${seg(radio("readingWidth", "normal") + radio("readingWidth", "wide") + radio("readingWidth", "full"))}</div></div></section>
+            </div>
 
-        <div class="appearance-panel" data-appearance-panel="app" hidden>
-          <section class="appearance-group appearance-group-first"><h3 data-appearance-text="general"></h3><div class="appearance-card"><div class="appearance-row appearance-language-row"><span class="appearance-row-label" id="appearanceLanguageLabel" data-appearance-text="language"></span><div class="appearance-options appearance-lang-seg" role="radiogroup" aria-labelledby="appearanceLanguageLabel" data-seg-group><span class="appearance-seg-thumb" aria-hidden="true"></span>${langButtons}</div></div><div class="appearance-row" role="group" aria-labelledby="lblMotion"><span class="appearance-row-label" id="lblMotion" data-appearance-text="motion"></span>${seg(radio("motion", "system", "motionSystem") + radio("motion", "full", "motionFull") + radio("motion", "reduced", "motionReduced"))}</div></div></section>
-          <section class="appearance-group"><h3 data-appearance-text="effects"></h3><div class="appearance-card">${effect("snow", "snowNote")}${effect("cat", "catNote")}</div><p class="appearance-note appearance-effects-note" id="appearanceEffectsNote" data-appearance-text="effectsPaused" hidden></p></section>
+            <div class="appearance-panel" data-appearance-panel="app" hidden>
+              <section class="appearance-group appearance-group-first"><h3 data-appearance-text="general"></h3><div class="appearance-card"><div class="appearance-row appearance-language-row"><span class="appearance-row-label" id="appearanceLanguageLabel" data-appearance-text="language"></span><div class="appearance-options appearance-lang-seg" role="radiogroup" aria-labelledby="appearanceLanguageLabel" data-seg-group><span class="appearance-seg-thumb" aria-hidden="true"></span>${langButtons}</div></div><div class="appearance-row" role="group" aria-labelledby="lblMotion"><span class="appearance-row-label" id="lblMotion" data-appearance-text="motion"></span>${seg(radio("motion", "system", "motionSystem") + radio("motion", "full", "motionFull") + radio("motion", "reduced", "motionReduced"))}</div></div></section>
+              <section class="appearance-group"><h3 data-appearance-text="effects"></h3><div class="appearance-card">${effect("snow", "snowNote")}${effect("cat", "catNote")}</div><p class="appearance-note appearance-effects-note" id="appearanceEffectsNote" data-appearance-text="effectsPaused" hidden></p></section>
+            </div>
+          </div>
+          <footer class="appearance-foot">
+            <span class="appearance-note" id="appearanceSaveNote" role="status" hidden></span>
+            <button type="button" class="btn sm primary" data-appearance-close data-appearance-text="done"></button>
+          </footer>
         </div>
-      </div>
-      <footer class="appearance-foot"><div class="appearance-foot-copy"><button type="button" class="appearance-reset" data-appearance-reset data-appearance-text="reset"></button><span class="appearance-note" id="appearanceSaveNote" role="status"></span></div><button type="button" class="btn primary" data-appearance-close data-appearance-text="done"></button></footer>${pickerMarkup()}`;
+      </div>${pickerMarkup()}`;
     document.body.appendChild(dialog);
     picker = dialog.querySelector("#appearanceColorPicker");
     preferenceInputs = [...dialog.querySelectorAll("input[data-pref]")]; colorButtons = [...dialog.querySelectorAll("[data-color-open]")]; hexInputs = [...dialog.querySelectorAll(".appearance-hex")];
@@ -976,6 +1027,15 @@
     }
     dialog.addEventListener("input", event => {
       const input = event.target;
+      if (input.type === "range") {
+        syncRangeFill(input);
+        const pref = input.dataset.pref;
+        const num = Number(input.value);
+        if (pref === "textSize") setText(dialog.querySelector("#appearanceTextValue"), num + " px");
+        else if (pref === "controlRadius") setText(dialog.querySelector("#appearanceControlRadiusValue"), num + " px");
+        else if (pref === "panelRadius") setText(dialog.querySelector("#appearancePanelRadiusValue"), num + " px");
+        else if (pref === "lineHeight") setText(dialog.querySelector("#appearanceLineHeightValue"), num.toFixed(1));
+      }
       if (input.type === "range" || input.dataset.colorKey) { const patch = inputPatch(input); if (patch) queuePreview(patch); }
     });
     dialog.addEventListener("change", event => {
@@ -1021,7 +1081,12 @@
     dialog.addEventListener("pointerdown", event => { if (pickerState && !picker.contains(event.target) && !event.target.closest("[data-color-open]")) closePicker(); });
     dialog.addEventListener("focusin", event => { if (pickerState && !picker.contains(event.target) && !event.target.closest("[data-color-open]")) closePicker(false); });
     dialog.querySelector(".appearance-content").addEventListener("scroll", () => closePicker(), { passive: true });
-    window.addEventListener("resize", () => { closePicker(); syncAllSegs(true); });
+    let segResizeFrame = 0;
+    window.addEventListener("resize", () => {
+      if (!dialog?.open) return;
+      closePicker();
+      if (!segResizeFrame) segResizeFrame = raf(() => { segResizeFrame = 0; if (dialog?.open) syncAllSegs(true); });
+    }, { passive: true });
     const plane = picker.querySelector("#appearancePickerPlane");
     function movePointer(event) {
       if (!pickerState || !pickerPointer || event.pointerId !== pickerPointer.id) return;
@@ -1096,9 +1161,17 @@
       closePicker(false); settlePreview();
       if (opener?.isConnected) opener.focus({ preventScroll: true });
     });
+    setLanguage(root.lang);
+  }
+  let shellInitialized = false;
+  function initShell() {
+    if (shellInitialized) return;
+    shellInitialized = true;
+    labelButton();
     document.getElementById("appearanceBtn")?.addEventListener("click", () => open());
-    new MutationObserver(() => setLanguage(root.lang)).observe(root, { attributes: true, attributeFilter: ["lang"] });
-    setLanguage(root.lang); apply();
+    if (typeof MutationObserver !== "undefined") {
+      new MutationObserver(() => setLanguage(root.lang)).observe(root, { attributes: true, attributeFilter: ["lang"] });
+    }
   }
   function open(tab) {
     mount();
@@ -1106,7 +1179,7 @@
     dialog.classList.remove("is-closing");
     if (!dialog.open) {
       opener = document.activeElement;
-      syncControls();
+      syncControls(true);
       dialog.showModal();
     }
     const nextTab = typeof tab === "string" && ["appearance", "workspace", "app"].includes(tab) ? tab : activeTab;
@@ -1147,5 +1220,5 @@
     allThemes: Object.freeze([...classicThemes, ...catThemes, ...manulThemes]),
   });
   apply();
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, { once: true }); else mount();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initShell, { once: true }); else initShell();
 })();

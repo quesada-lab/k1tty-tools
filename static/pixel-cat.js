@@ -438,13 +438,16 @@
        
       idleTimer = setTimeout(() => {
         idleTimer = 0;
-        if (enabled && !document.hidden && !windowBlurred && !isReduced()) rafId = requestAnimationFrame(step);
-      }, idleTime > 14 ? 250 : 100);
+        if (enabled && !document.hidden && !windowBlurred && !scrollPaused && !isReduced()) rafId = requestAnimationFrame(step);
+      }, idleTime > 14 ? 420 : 220);
     }
   }
 
+  let scrollPaused = false;
+  let scrollResumeTimer = 0;
+
   function startLoop() {
-    if (!enabled || document.hidden || windowBlurred || isReduced() || !hasPointer || rafId) return;
+    if (!enabled || document.hidden || windowBlurred || scrollPaused || isReduced() || !hasPointer || rafId) return;
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
     rafId = requestAnimationFrame(step);
   }
@@ -515,9 +518,23 @@
     if (enabled && !document.hidden && !isReduced()) startLoop();
   });
 
+  document.addEventListener("scroll", (ev) => {
+    if (!enabled || ev.target?.id !== "feedScroll") return;
+    if (!scrollPaused) {
+      scrollPaused = true;
+      stopLoop();
+    }
+    if (scrollResumeTimer) clearTimeout(scrollResumeTimer);
+    scrollResumeTimer = setTimeout(() => {
+      scrollResumeTimer = 0;
+      scrollPaused = false;
+      if (enabled && !document.hidden && !windowBlurred && !isReduced()) startLoop();
+    }, 200);
+  }, { capture: true, passive: true });
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopLoop();
-    else if (enabled && !windowBlurred) startLoop();
+    else if (enabled && !windowBlurred && !scrollPaused) startLoop();
   });
 
   function syncMotion() {

@@ -3,6 +3,7 @@ use crate::{
     process,
     provider::{
         required, truncate_preview_item, valid_id, EntryRef, OpContext, Provider, ProviderPaths,
+        SearchHint,
     },
     storage,
 };
@@ -15,7 +16,7 @@ use rusqlite::{
 };
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -44,14 +45,166 @@ const BACKUP_TABLES_V1: [(&str, &str); 4] = [
     ("todo", "session_id"),
 ];
 
+pub(crate) fn find_opencode_db(root: &Path) -> PathBuf {
+    let default = root.join("opencode.db");
+    let default_meta = fs::metadata(&default).ok();
+    let default_size = default_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mut best_channel: Option<(u128, u64, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "opencode.db" || !name.starts_with("opencode-") || !name.ends_with(".db") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let len = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            if best_channel
+                .as_ref()
+                .is_none_or(|(bm, bl, _)| (mtime, len) > (*bm, *bl))
+            {
+                best_channel = Some((mtime, len, p));
+            }
+        }
+    }
+    if default_meta.is_some() {
+        if default_size < 4096 {
+            if let Some((_, ch_len, ch_path)) = best_channel {
+                if ch_len > default_size {
+                    return ch_path;
+                }
+            }
+        }
+        return default;
+    }
+    best_channel.map(|(_, _, p)| p).unwrap_or(default)
+}
+
+pub(crate) fn has_opencode_db(root: &Path) -> bool {
+    find_opencode_db(root).is_file()
+}
+
+fn col_str(r: &rusqlite::Row<'_>, idx: usize) -> Option<String> {
+    match r.get_ref(idx).ok()? {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Integer(n) => Some(n.to_string()),
+        ValueRef::Real(n) => Some(n.to_string()),
+    }
+}
+
+fn col_i64(r: &rusqlite::Row<'_>, idx: usize) -> Option<i64> {
+    match r.get_ref(idx).ok()? {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Integer(n) => Some(n),
+        ValueRef::Real(n) => n.is_finite().then_some(n as i64),
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim();
+            if s.is_empty() {
+                return None;
+            }
+            s.parse::<i64>()
+                .ok()
+                .or_else(|| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(|n| n as i64)
+                })
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|d| d.timestamp_millis())
+                })
+        }
+    }
+}
+
 fn is_v1_tables(tables: &[String]) -> bool {
     ["session", "message", "part"]
         .iter()
         .all(|t| tables.iter().any(|x| x == t))
 }
 
-fn is_v1_db(c: &Connection) -> Result<bool> {
-    Ok(is_v1_tables(&table_names(c)?))
+fn is_v2_tables(tables: &[String]) -> bool {
+    ["session_v2", "session_message"]
+        .iter()
+        .all(|t| tables.iter().any(|x| x == t))
+}
+
+fn is_v1_db_with_tables(c: &Connection, tables: &[String]) -> Result<bool> {
+    if !is_v1_tables(tables) {
+        return Ok(false);
+    }
+    if !is_v2_tables(tables) {
+        return Ok(true);
+    }
+    let v2_cols = columns(c, "session_v2")?;
+    if !v2_cols.iter().any(|x| x == "project_id") || !v2_cols.iter().any(|x| x == "time_updated") {
+        return Ok(true);
+    }
+    let (v2_count, v2_max): (i64, i64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(CAST(time_updated AS INTEGER)), 0) FROM session_v2",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if v2_count == 0 {
+        return Ok(true);
+    }
+    let (v1_count, v1_max): (i64, i64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(CAST(time_updated AS INTEGER)), 0) FROM session",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(v1_count > 0 && v1_max > v2_max)
+}
+
+fn session_is_v1_with_tables(c: &Connection, tables: &[String], sid: &str) -> Result<bool> {
+    let has_v1 = is_v1_tables(tables);
+    let has_v2 = is_v2_tables(tables);
+    if has_v1 && has_v2 {
+        let in_v2 = c
+            .query_row("SELECT 1 FROM session_v2 WHERE id=? LIMIT 1", [sid], |_| {
+                Ok(true)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if in_v2 {
+            return Ok(false);
+        }
+        let in_v1 = c
+            .query_row("SELECT 1 FROM session WHERE id=? LIMIT 1", [sid], |_| {
+                Ok(true)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if in_v1 {
+            return Ok(true);
+        }
+    }
+    is_v1_db_with_tables(c, tables)
+}
+
+fn session_is_v1(c: &Connection, sid: &str) -> Result<bool> {
+    let tables = table_names(c)?;
+    session_is_v1_with_tables(c, &tables, sid)
 }
 
 fn v1_message_from_parts(
@@ -156,9 +309,15 @@ fn load_v1_messages(c: &Connection, sid: &str) -> Result<Vec<Message>> {
     let mut by_msg: HashMap<String, Vec<(String, Value)>> = HashMap::new();
     let mut prows = pq.query([sid])?;
     while let Some(r) = prows.next()? {
-        let pid: String = r.get(0)?;
-        let mid: String = r.get(1)?;
-        let raw: String = r.get(2)?;
+        let Some(pid) = col_str(r, 0) else {
+            continue;
+        };
+        let Some(mid) = col_str(r, 1) else {
+            continue;
+        };
+        let Some(raw) = col_str(r, 2) else {
+            continue;
+        };
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if v.is_object() {
                 by_msg.entry(mid).or_default().push((pid, v));
@@ -172,9 +331,13 @@ fn load_v1_messages(c: &Connection, sid: &str) -> Result<Vec<Message>> {
     let mut out = Vec::new();
     let mut seq = 1i64;
     while let Some(r) = mrows.next()? {
-        let mid: String = r.get(0)?;
-        let created: i64 = r.get(1)?;
-        let raw: String = r.get(2)?;
+        let Some(mid) = col_str(r, 0).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let created = col_i64(r, 1).unwrap_or(0);
+        let Some(raw) = col_str(r, 2) else {
+            continue;
+        };
         let Ok(mdata) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -192,7 +355,12 @@ fn load_v1_single(c: &Connection, sid: &str, mid: &str) -> Result<Message> {
         .query_row(
             "SELECT time_created,data FROM message WHERE id=? AND session_id=?",
             params![mid, sid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok((
+                    col_i64(r, 0).unwrap_or(0),
+                    col_str(r, 1).unwrap_or_default(),
+                ))
+            },
         )
         .with_context(|| format!("Сообщение {mid} не найдено в сессии {sid}"))?;
     let mdata: Value = serde_json::from_str(&raw)?;
@@ -200,11 +368,11 @@ fn load_v1_single(c: &Connection, sid: &str, mid: &str) -> Result<Message> {
         "SELECT id,data FROM part WHERE message_id=? AND session_id=? ORDER BY time_created,id",
     )?;
     let parts = pq
-        .query_map(params![mid, sid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
+        .query_map(params![mid, sid], |r| Ok((col_str(r, 0), col_str(r, 1))))?
         .filter_map(|r| r.ok())
         .filter_map(|(pid, raw)| {
+            let pid = pid?;
+            let raw = raw?;
             serde_json::from_str::<Value>(&raw)
                 .ok()
                 .filter(Value::is_object)
@@ -275,6 +443,7 @@ fn iso(ms: i64) -> String {
 }
 
 struct CachedSessionItems {
+    file_sig: Option<(u64, u128, u64, u128)>,
     sig: (i64, i64),
     items: Arc<Vec<Value>>,
     last_used: u64,
@@ -283,6 +452,7 @@ struct CachedSessionItems {
 pub struct OpenCodeProvider {
     paths: ProviderPaths,
     items_cache: Mutex<HashMap<(String, bool), CachedSessionItems>>,
+    sessions_cache: Mutex<Option<((u64, u128, u64, u128), Vec<Value>)>>,
     cache_tick: AtomicU64,
 }
 #[derive(Clone, Debug)]
@@ -299,10 +469,15 @@ impl OpenCodeProvider {
         Self {
             paths,
             items_cache: Mutex::new(HashMap::new()),
+            sessions_cache: Mutex::new(None),
             cache_tick: AtomicU64::new(0),
         }
     }
     fn invalidate(&self, sid: Option<&str>) {
+        *self
+            .sessions_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let mut cache = self.items_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sid) = sid {
             cache.remove(&(sid.to_owned(), false));
@@ -312,12 +487,30 @@ impl OpenCodeProvider {
         }
     }
     fn db(&self) -> PathBuf {
-        self.paths.root.join("opencode.db")
+        find_opencode_db(&self.paths.root)
+    }
+    fn db_file_sig(&self) -> Option<(u64, u128, u64, u128)> {
+        let db = self.db();
+        let (db_len, db_mtime) = file_stat_sig(&db)?;
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let (wal_len, wal_mtime) = file_stat_sig(&wal).unwrap_or((0, 0));
+        Some((db_len, db_mtime, wal_len, wal_mtime))
     }
     fn ro(&self) -> Result<Connection> {
-        let c = Connection::open_with_flags(self.db(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        c.busy_timeout(Duration::from_secs(10))?;
-        Ok(c)
+        let path = self.db();
+        match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(c) => {
+                c.busy_timeout(Duration::from_secs(10))?;
+                let _ = c.execute_batch("PRAGMA temp_store = MEMORY;");
+                Ok(c)
+            }
+            Err(_) => {
+                let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                c.busy_timeout(Duration::from_secs(10))?;
+                let _ = c.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;");
+                Ok(c)
+            }
+        }
     }
     fn rw(&self) -> Result<Connection> {
         if !self.db().is_file() {
@@ -342,45 +535,152 @@ impl OpenCodeProvider {
         )
     }
     fn sessions(&self) -> Result<Vec<Value>> {
-        if !self.db().is_file() {
+        let Some(fsig) = self.db_file_sig() else {
             return Ok(vec![]);
+        };
+        if let Some((cached_sig, cached_list)) = self
+            .sessions_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *cached_sig == fsig {
+                return Ok(cached_list.clone());
+            }
         }
         let c = self.ro()?;
-        if is_v1_db(&c)? {
-            return self.sessions_v1(&c);
+        let tables = table_names(&c)?;
+        let has_v1 = is_v1_tables(&tables);
+        let has_v2 = is_v2_tables(&tables);
+        let list = if has_v2 && has_v1 {
+            let mut v2_list = self.sessions_v2(&c).unwrap_or_default();
+            let v1_list = self.sessions_v1(&c).unwrap_or_default();
+            if v1_list.is_empty() {
+                v2_list
+            } else if v2_list.is_empty() {
+                v1_list
+            } else {
+                let seen: HashSet<String> = v2_list
+                    .iter()
+                    .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                    .collect();
+                for item in v1_list {
+                    if item["id"].as_str().is_some_and(|id| !seen.contains(id)) {
+                        v2_list.push(item);
+                    }
+                }
+                v2_list.sort_by(|a, b| {
+                    b["mtime_ts"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .total_cmp(&a["mtime_ts"].as_f64().unwrap_or(0.0))
+                });
+                v2_list
+            }
+        } else if has_v1 {
+            self.sessions_v1(&c)?
+        } else if has_v2 {
+            self.sessions_v2(&c)?
+        } else {
+            vec![]
+        };
+        *self
+            .sessions_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((fsig, list.clone()));
+        Ok(list)
+    }
+    fn sessions_v2(&self, c: &Connection) -> Result<Vec<Value>> {
+        let scols = columns(c, "session_v2")?;
+        if !scols.iter().any(|x| x == "id") {
+            return Ok(vec![]);
         }
-        let mut stat=c.prepare("SELECT session_id,COUNT(*),COALESCE(SUM(OCTET_LENGTH(data)),0) FROM session_message GROUP BY session_id")?;
-        let stats = stat
+        let mut stats = BTreeMap::<String, (i64, i64)>::new();
+        if let Ok(mut stat) = c.prepare(
+            "SELECT session_id,COUNT(*),COALESCE(SUM(OCTET_LENGTH(data)),0) FROM session_message WHERE session_id IS NOT NULL GROUP BY session_id",
+        ) {
+            if let Ok(rows) = stat.query_map([], |r| {
+                Ok((
+                    col_str(r, 0),
+                    col_i64(r, 1).unwrap_or(0),
+                    col_i64(r, 2).unwrap_or(0),
+                ))
+            }) {
+                for (sid, cnt, sz) in rows.flatten() {
+                    if let Some(sid) = sid.filter(|s| !s.is_empty()) {
+                        stats.insert(sid, (cnt, sz));
+                    }
+                }
+            }
+        }
+        let opt_col = |name: &'static str| -> &'static str {
+            if scols.iter().any(|x| x == name) {
+                name
+            } else {
+                "NULL"
+            }
+        };
+        let parent_expr = opt_col("parent_id");
+        let slug_expr = opt_col("slug");
+        let dir_expr = opt_col("directory");
+        let title_expr = opt_col("title");
+        let created_expr = opt_col("time_created");
+        let updated_expr = opt_col("time_updated");
+        let archived_expr = opt_col("time_archived");
+        let order_clause = if scols.iter().any(|x| x == "time_updated") {
+            "ORDER BY CAST(time_updated AS INTEGER) DESC"
+        } else {
+            ""
+        };
+        let mut query = c.prepare(&format!(
+            "SELECT id,{parent_expr},{slug_expr},{dir_expr},{title_expr},{created_expr},{updated_expr},{archived_expr} FROM session_v2 {order_clause}"
+        ))?;
+        let records: Vec<_> = query
             .query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
+                    col_str(r, 0),
+                    col_str(r, 1),
+                    col_str(r, 2),
+                    col_str(r, 3),
+                    col_str(r, 4),
+                    col_i64(r, 5),
+                    col_i64(r, 6),
+                    col_i64(r, 7),
                 ))
             })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        let mut query=c.prepare("SELECT id,parent_id,slug,directory,title,time_created,time_updated,time_archived FROM session_v2 ORDER BY time_updated DESC")?;
-        let records = query
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = vec![];
+            .flatten()
+            .filter_map(|(id, p, sl, d, t, cr, up, ar)| {
+                let id = id.filter(|s| !s.is_empty())?;
+                Some((id, p, sl, d, t, cr, up, ar))
+            })
+            .collect();
+        let need_fallback = records
+            .iter()
+            .any(|(_, _, _, _, title, _, _, _)| title.as_deref().unwrap_or("").trim().is_empty());
+        let mut first_user_data = HashMap::<String, String>::new();
+        if need_fallback {
+            if let Ok(mut fq) = c.prepare(
+                "SELECT sm.session_id, sm.data FROM session_message sm JOIN (SELECT session_id, MIN(seq) AS min_seq FROM session_message WHERE type='user' AND session_id IS NOT NULL GROUP BY session_id) fu ON sm.session_id=fu.session_id AND sm.seq=fu.min_seq WHERE sm.type='user'",
+            ) {
+                if let Ok(rows) = fq.query_map([], |r| Ok((col_str(r, 0), col_str(r, 1)))) {
+                    for (sid, raw) in rows.flatten() {
+                        if let (Some(sid), Some(raw)) = (sid, raw) {
+                            first_user_data.entry(sid).or_insert(raw);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(records.len());
         for (id, parent, slug, directory, title, created, updated, archived) in records {
             let slug = slug.unwrap_or_default();
             let directory = directory.unwrap_or_default();
             let mut title = title.unwrap_or_default().trim().to_owned();
             if title.is_empty() {
-                let raw:Option<String>=c.query_row("SELECT data FROM session_message WHERE session_id=? AND type='user' ORDER BY seq ASC LIMIT 1",[&id],|r|r.get(0)).optional()?;
-                if let Some(v) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()) {
+                if let Some(v) = first_user_data
+                    .get(&id)
+                    .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                {
                     let value = if !s(&v["text"]).is_empty() {
                         s(&v["text"])
                     } else {
@@ -403,48 +703,83 @@ impl OpenCodeProvider {
         Ok(out)
     }
     fn sessions_v1(&self, c: &Connection) -> Result<Vec<Value>> {
-        let mut mstat = c.prepare(
-            "SELECT session_id,COUNT(*),COALESCE(SUM(OCTET_LENGTH(data)),0) FROM message GROUP BY session_id",
-        )?;
-        let mut stats: BTreeMap<String, (i64, i64)> = mstat
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
-                ))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        let mut pstat = c.prepare(
-            "SELECT session_id,COALESCE(SUM(OCTET_LENGTH(data)),0) FROM part GROUP BY session_id",
-        )?;
-        for row in pstat.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-            let (sid, psz) = row?;
-            stats.entry(sid).or_insert((0, 0)).1 += psz;
-        }
         let scols = columns(c, "session")?;
-        let archived_expr = if scols.iter().any(|x| x == "time_archived") {
-            "time_archived"
+        if !scols.iter().any(|x| x == "id") {
+            return Ok(vec![]);
+        }
+        let mut stats = BTreeMap::<String, (i64, i64)>::new();
+        if let Ok(mut mstat) = c.prepare(
+            "SELECT session_id,COUNT(*),COALESCE(SUM(OCTET_LENGTH(data)),0) FROM message WHERE session_id IS NOT NULL GROUP BY session_id",
+        ) {
+            if let Ok(rows) = mstat.query_map([], |r| {
+                Ok((
+                    col_str(r, 0),
+                    col_i64(r, 1).unwrap_or(0),
+                    col_i64(r, 2).unwrap_or(0),
+                ))
+            }) {
+                for (sid, cnt, sz) in rows.flatten() {
+                    if let Some(sid) = sid.filter(|s| !s.is_empty()) {
+                        stats.insert(sid, (cnt, sz));
+                    }
+                }
+            }
+        }
+        if let Ok(mut pstat) = c.prepare(
+            "SELECT session_id,COALESCE(SUM(OCTET_LENGTH(data)),0) FROM part WHERE session_id IS NOT NULL GROUP BY session_id",
+        ) {
+            if let Ok(rows) =
+                pstat.query_map([], |r| Ok((col_str(r, 0), col_i64(r, 1).unwrap_or(0))))
+            {
+                for (sid, psz) in rows.flatten() {
+                    if let Some(sid) = sid.filter(|s| !s.is_empty()) {
+                        stats.entry(sid).or_insert((0, 0)).1 += psz;
+                    }
+                }
+            }
+        }
+        let opt_col = |name: &'static str| -> &'static str {
+            if scols.iter().any(|x| x == name) {
+                name
+            } else {
+                "NULL"
+            }
+        };
+        let parent_expr = opt_col("parent_id");
+        let slug_expr = opt_col("slug");
+        let dir_expr = opt_col("directory");
+        let title_expr = opt_col("title");
+        let created_expr = opt_col("time_created");
+        let updated_expr = opt_col("time_updated");
+        let archived_expr = opt_col("time_archived");
+        let order_clause = if scols.iter().any(|x| x == "time_updated") {
+            "ORDER BY CAST(time_updated AS INTEGER) DESC"
         } else {
-            "NULL"
+            ""
         };
         let mut query = c.prepare(&format!(
-            "SELECT id,parent_id,slug,directory,title,time_created,time_updated,{archived_expr} FROM session ORDER BY time_updated DESC"
+            "SELECT id,{parent_expr},{slug_expr},{dir_expr},{title_expr},{created_expr},{updated_expr},{archived_expr} FROM session {order_clause}"
         ))?;
-        let records = query
+        let records: Vec<_> = query
             .query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
+                    col_str(r, 0),
+                    col_str(r, 1),
+                    col_str(r, 2),
+                    col_str(r, 3),
+                    col_str(r, 4),
+                    col_i64(r, 5),
+                    col_i64(r, 6),
+                    col_i64(r, 7),
                 ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = vec![];
+            .flatten()
+            .filter_map(|(id, p, sl, d, t, cr, up, ar)| {
+                let id = id.filter(|s| !s.is_empty())?;
+                Some((id, p, sl, d, t, cr, up, ar))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(records.len());
         for (id, parent, slug, directory, title, created, updated, archived) in records {
             let slug = slug.unwrap_or_default();
             let directory = directory.unwrap_or_default();
@@ -452,11 +787,12 @@ impl OpenCodeProvider {
             if title.is_empty() {
                 let raw: Option<String> = c
                     .query_row(
-                        "SELECT p.data FROM part p JOIN message m ON p.message_id=m.id WHERE p.session_id=? AND json_extract(m.data,'$.role')='user' AND json_extract(p.data,'$.type')='text' ORDER BY p.time_created ASC LIMIT 1",
+                        "SELECT p.data FROM part p JOIN message m ON p.message_id=m.id WHERE p.session_id=? AND json_valid(m.data)=1 AND json_valid(p.data)=1 AND json_extract(m.data,'$.role')='user' AND json_extract(p.data,'$.type')='text' ORDER BY p.time_created ASC LIMIT 1",
                         [&id],
-                        |r| r.get(0),
+                        |r| Ok(col_str(r, 0)),
                     )
-                    .optional()?;
+                    .ok()
+                    .flatten();
                 if let Some(v) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()) {
                     let value = s(&v["text"]);
                     title = chars(&value.split_whitespace().collect::<Vec<_>>().join(" "), 72);
@@ -480,24 +816,28 @@ impl OpenCodeProvider {
             return Ok(vec![]);
         }
         let c = self.ro()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             return load_v1_messages(&c, sid);
         }
         let mut q=c.prepare("SELECT id,type,seq,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id")?;
-        let rows = q
+        let rows: Vec<_> = q
             .query_map([sid], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
+                    col_str(r, 0),
+                    col_str(r, 1),
+                    col_i64(r, 2).unwrap_or(0),
+                    col_i64(r, 3).unwrap_or(0),
+                    col_str(r, 4),
                 ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .flatten()
+            .collect();
         Ok(rows
             .into_iter()
             .filter_map(|(id, kind, seq, created, raw)| {
+                let id = id.filter(|s| !s.is_empty())?;
+                let kind = kind?;
+                let raw = raw?;
                 serde_json::from_str::<Value>(&raw)
                     .ok()
                     .filter(Value::is_object)
@@ -515,20 +855,31 @@ impl OpenCodeProvider {
         Ok(items_from_messages(&self.messages(sid)?, false, true))
     }
     fn cached_preview_items(&self, sid: &str, include_tools: bool) -> Result<Arc<Vec<Value>>> {
-        if !self.db().is_file() {
+        let Some(fsig) = self.db_file_sig() else {
             return Ok(Arc::new(Vec::new()));
+        };
+        let cache_key = (sid.to_owned(), include_tools);
+        {
+            let mut cache = self.items_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache
+                .get_mut(&cache_key)
+                .filter(|e| e.file_sig == Some(fsig))
+            {
+                entry.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
+                return Ok(Arc::clone(&entry.items));
+            }
         }
         let c = self.ro()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             let sig: (i64, i64) = c.query_row(
-                "SELECT MAX(t), SUM(cnt) FROM (SELECT COALESCE(MAX(time_updated),0) AS t, COUNT(*) AS cnt FROM message WHERE session_id=?1 UNION ALL SELECT COALESCE(MAX(time_updated),0) AS t, COUNT(*) AS cnt FROM part WHERE session_id=?1)",
+                "SELECT MAX(t), SUM(cnt) FROM (SELECT COALESCE(MAX(CAST(time_updated AS INTEGER)),0) AS t, COUNT(*) AS cnt FROM message WHERE session_id=?1 UNION ALL SELECT COALESCE(MAX(CAST(time_updated AS INTEGER)),0) AS t, COUNT(*) AS cnt FROM part WHERE session_id=?1)",
                 [sid],
-                |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+                |r| Ok((col_i64(r, 0).unwrap_or(0), col_i64(r, 1).unwrap_or(0))),
             )?;
-            let cache_key = (sid.to_owned(), include_tools);
             {
                 let mut cache = self.items_cache.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = cache.get_mut(&cache_key).filter(|e| e.sig == sig) {
+                    entry.file_sig = Some(fsig);
                     entry.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
                     return Ok(Arc::clone(&entry.items));
                 }
@@ -565,6 +916,7 @@ impl OpenCodeProvider {
             cache.insert(
                 cache_key,
                 CachedSessionItems {
+                    file_sig: Some(fsig),
                     sig,
                     items: Arc::clone(&items),
                     last_used: tick,
@@ -573,14 +925,14 @@ impl OpenCodeProvider {
             return Ok(items);
         }
         let sig: (i64, i64) = c.query_row(
-            "SELECT COALESCE(MAX(time_updated),0),COUNT(*) FROM session_message WHERE session_id=?",
+            "SELECT COALESCE(MAX(CAST(time_updated AS INTEGER)),0),COUNT(*) FROM session_message WHERE session_id=?",
             [sid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((col_i64(r, 0).unwrap_or(0), col_i64(r, 1).unwrap_or(0))),
         )?;
-        let cache_key = (sid.to_owned(), include_tools);
         {
             let mut cache = self.items_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get_mut(&cache_key).filter(|e| e.sig == sig) {
+                entry.file_sig = Some(fsig);
                 entry.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
                 return Ok(Arc::clone(&entry.items));
             }
@@ -589,11 +941,17 @@ impl OpenCodeProvider {
         let mut rows = q.query([sid])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let kind: String = r.get(1)?;
-            let seq: i64 = r.get(2)?;
-            let created: i64 = r.get(3)?;
-            let raw: String = r.get(4)?;
+            let Some(id) = col_str(r, 0).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(kind) = col_str(r, 1) else {
+                continue;
+            };
+            let seq = col_i64(r, 2).unwrap_or(0);
+            let created = col_i64(r, 3).unwrap_or(0);
+            let Some(raw) = col_str(r, 4) else {
+                continue;
+            };
             let Ok(data) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
@@ -629,6 +987,7 @@ impl OpenCodeProvider {
         cache.insert(
             cache_key,
             CachedSessionItems {
+                file_sig: Some(fsig),
                 sig,
                 items: Arc::clone(&items),
                 last_used: tick,
@@ -637,10 +996,10 @@ impl OpenCodeProvider {
         Ok(items)
     }
     fn load(c: &Connection, sid: &str, mid: &str) -> Result<Message> {
-        if is_v1_db(c)? {
+        if session_is_v1(c, sid)? {
             return load_v1_single(c, sid, mid);
         }
-        let(id,kind,seq,created,raw):(String,String,i64,i64,String)=c.query_row("SELECT id,type,seq,time_created,data FROM session_message WHERE id=? AND session_id=?",params![mid,sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).with_context(||format!("Сообщение {mid} не найдено в сессии {sid}"))?;
+        let(id,kind,seq,created,raw):(String,String,i64,i64,String)=c.query_row("SELECT id,type,seq,time_created,data FROM session_message WHERE id=? AND session_id=?",params![mid,sid],|r|Ok((col_str(r,0).unwrap_or_default(),col_str(r,1).unwrap_or_default(),col_i64(r,2).unwrap_or(0),col_i64(r,3).unwrap_or(0),col_str(r,4).unwrap_or_default()))).with_context(||format!("Сообщение {mid} не найдено в сессии {sid}"))?;
         let data: Value = serde_json::from_str(&raw)?;
         if !data.is_object() {
             bail!("Некорректное сообщение OpenCode {mid}: ожидается JSON-объект");
@@ -696,7 +1055,7 @@ impl OpenCodeProvider {
                     .context("Фрагмент не найден")?;
                 match s(&p["type"]) {
                     "text" => (text(&p["text"]), "Ответ OpenCode".into()),
-                    "reasoning" => (text(&p["text"]), "Размышления".into()),
+                    "reasoning" | "thinking" => (text(&p["text"]), "Размышления".into()),
                     "tool" => (
                         tool_text(p).0,
                         format!("Инструмент: {}", p["name"].as_str().unwrap_or("Инструмент")),
@@ -710,7 +1069,7 @@ impl OpenCodeProvider {
     fn edit(&self, sid: &str, key: &str, body: &str) -> Result<Value> {
         let (k, mid, part) = parse_key(key)?;
         let mut c = self.rw()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Utc::now().timestamp_millis();
             match k {
@@ -837,7 +1196,7 @@ impl OpenCodeProvider {
                     .filter(|p| p.is_object())
                     .context("Фрагмент не найден")?;
                 match s(&p["type"]) {
-                    "text" | "reasoning" => p["text"] = json!(body),
+                    "text" | "reasoning" | "thinking" => p["text"] = json!(body),
                     "tool" => {
                         let mode = tool_text(p).1;
                         if !p["state"].is_object() {
@@ -870,10 +1229,65 @@ impl OpenCodeProvider {
         self.invalidate(Some(sid));
         Ok(json!({"session_id":sid,"key":key,"seq":m.seq,"integrity_check":"ok"}))
     }
+    fn delete_batch(&self, sid: &str, keys: &[String]) -> Result<Value> {
+        let mut whole_msgs = HashSet::new();
+        let mut parsed = Vec::new();
+        for k in keys {
+            let trimmed = k.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (kind, mid, part) = parse_key(trimmed)?;
+            if kind == "m" {
+                whole_msgs.insert(mid.to_owned());
+            }
+            parsed.push((trimmed.to_owned(), kind.to_owned(), mid.to_owned(), part));
+        }
+        if parsed.is_empty() {
+            bail!("Выберите хотя бы одно сообщение для удаления.");
+        }
+        let mut seen = HashSet::new();
+        let mut filtered = Vec::new();
+        for item in parsed {
+            if item.1 != "m" && whole_msgs.contains(&item.2) {
+                continue;
+            }
+            if seen.insert(item.0.clone()) {
+                filtered.push(item);
+            }
+        }
+        filtered.sort_by(|a, b| {
+            let ord_a = match a.1.as_str() {
+                "p" => 0,
+                "e" => 1,
+                _ => 2,
+            };
+            let ord_b = match b.1.as_str() {
+                "p" => 0,
+                "e" => 1,
+                _ => 2,
+            };
+            ord_a
+                .cmp(&ord_b)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.3.unwrap_or(0).cmp(&a.3.unwrap_or(0)))
+        });
+        let mut deleted_keys = Vec::new();
+        for (raw_key, _, _, _) in filtered {
+            self.delete_single(sid, &raw_key)?;
+            deleted_keys.push(raw_key);
+        }
+        Ok(json!({
+            "session_id": sid,
+            "deleted_count": deleted_keys.len(),
+            "deleted_keys": deleted_keys,
+            "integrity_check": "ok"
+        }))
+    }
     fn delete_single(&self, sid: &str, key: &str) -> Result<Value> {
         let (k, mid, part) = parse_key(key)?;
         let mut c = self.rw()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Utc::now().timestamp_millis();
             let deleted = match k {
@@ -1023,7 +1437,7 @@ impl OpenCodeProvider {
             ">="
         };
         let c = self.ro()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             let msgs = load_v1_messages(&c, sid)?;
             let cut_mids: Vec<&str> = msgs
                 .iter()
@@ -1056,7 +1470,7 @@ impl OpenCodeProvider {
     fn cut(&self, sid: &str, key: &str, mode: &str) -> Result<Value> {
         let (k, mid, part) = parse_key(key)?;
         let mut c = self.rw()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Utc::now().timestamp_millis();
             let ordered: Vec<String> = {
@@ -1162,7 +1576,7 @@ impl OpenCodeProvider {
         let c = self.ro()?;
         c.execute_batch("BEGIN")?;
         let tables = table_names(&c)?;
-        let v1 = is_v1_tables(&tables);
+        let v1 = session_is_v1_with_tables(&c, &tables, sid)?;
         let backup_spec: &[(&str, &str)] = if v1 {
             &BACKUP_TABLES_V1
         } else {
@@ -1364,7 +1778,7 @@ impl OpenCodeProvider {
                 if meta_title.is_empty() {
                     meta_title = text(&meta["title"]);
                 }
-                let size = storage::dir_size(&dir);
+                let size = storage::cached_backup_size(&dir);
                 bytes += size;
                 count += 1;
                 let has = dir.join("session_backup.json").is_file();
@@ -1692,7 +2106,7 @@ impl OpenCodeProvider {
         let mut heavy_tool_bytes = 0usize;
         if self.db().is_file() {
             let c = self.ro()?;
-            if is_v1_db(&c)? {
+            if session_is_v1(&c, sid)? {
                 let mut q =
                     c.prepare("SELECT data FROM part WHERE session_id=? ORDER BY time_created,id")?;
                 let mut rows = q.query([sid])?;
@@ -1781,7 +2195,7 @@ impl OpenCodeProvider {
             bail!("Выберите хотя бы одну опцию очистки.");
         }
         let mut c = self.rw()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, sid)? {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let rows: Vec<(String, String)> = {
                 let mut q = tx.prepare(
@@ -1958,15 +2372,23 @@ impl OpenCodeProvider {
     }
 }
 
+const OPENCODE_FIXED_LABELS: [&str; 8] = [
+    "Вы",
+    "OpenCode",
+    "Размышления",
+    "Компакция",
+    "Система",
+    "Служебное",
+    "Ошибка OpenCode",
+    "tool",
+];
+
 impl Provider for OpenCodeProvider {
     fn paths(&self) -> &ProviderPaths {
         &self.paths
     }
     fn content_signature(&self, _cid: &str) -> Option<String> {
-        let db = self.db();
-        let (db_len, db_mtime) = file_stat_sig(&db)?;
-        let wal = PathBuf::from(format!("{}-wal", db.display()));
-        let (wal_len, wal_mtime) = file_stat_sig(&wal).unwrap_or((0, 0));
+        let (db_len, db_mtime, wal_len, wal_mtime) = self.db_file_sig()?;
         Some(format!("{db_len}:{db_mtime}:{wal_len}:{wal_mtime}"))
     }
     fn visit_entries(&self, cid: &str, f: &mut dyn FnMut(EntryRef<'_>) -> bool) -> Result<()> {
@@ -1975,7 +2397,7 @@ impl Provider for OpenCodeProvider {
             return Ok(());
         }
         let c = self.ro()?;
-        if is_v1_db(&c)? {
+        if session_is_v1(&c, cid)? {
             for m in load_v1_messages(&c, cid)? {
                 if !visit_message_entries(&m.id, &m.kind, m.created, &m.data, f) {
                     break;
@@ -1988,10 +2410,71 @@ impl Provider for OpenCodeProvider {
         )?;
         let mut rows = q.query([cid])?;
         while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let kind: String = r.get(1)?;
-            let created: i64 = r.get(2)?;
-            let raw: String = r.get(3)?;
+            let Some(id) = col_str(r, 0).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(kind) = col_str(r, 1) else {
+                continue;
+            };
+            let created = col_i64(r, 2).unwrap_or(0);
+            let Some(raw) = col_str(r, 3) else {
+                continue;
+            };
+            let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if !data.is_object() {
+                continue;
+            }
+            if !visit_message_entries(&id, &kind, created, &data, f) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn visit_entries_hinted(
+        &self,
+        cid: &str,
+        hint: &SearchHint<'_>,
+        f: &mut dyn FnMut(EntryRef<'_>) -> bool,
+    ) -> Result<()> {
+        let active = !OPENCODE_FIXED_LABELS
+            .iter()
+            .any(|l| (hint.text_may_match)(l));
+        if !active {
+            return self.visit_entries(cid, f);
+        }
+        valid_id(cid)?;
+        if !self.db().is_file() {
+            return Ok(());
+        }
+        let c = self.ro()?;
+        if session_is_v1(&c, cid)? {
+            for m in load_v1_messages(&c, cid)? {
+                if !visit_message_entries(&m.id, &m.kind, m.created, &m.data, f) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut q = c.prepare(
+            "SELECT id,type,time_created,data FROM session_message WHERE session_id=? ORDER BY seq,time_created,id",
+        )?;
+        let mut rows = q.query([cid])?;
+        while let Some(r) = rows.next()? {
+            let Some(raw) = col_str(r, 3) else {
+                continue;
+            };
+            if !(hint.raw_may_match)(raw.as_bytes()) {
+                continue;
+            }
+            let Some(id) = col_str(r, 0).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(kind) = col_str(r, 1) else {
+                continue;
+            };
+            let created = col_i64(r, 2).unwrap_or(0);
             let Ok(data) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
@@ -2046,7 +2529,7 @@ impl Provider for OpenCodeProvider {
                 let i = part.unwrap();
                 match d["content"].get(i).filter(|p| p.is_object()) {
                     Some(p) => match s(&p["type"]) {
-                        "text" | "reasoning" => Some(text(&p["text"])),
+                        "text" | "reasoning" | "thinking" => Some(text(&p["text"])),
                         "tool" => Some(tool_display(p)),
                         _ => None,
                     },
@@ -2055,6 +2538,10 @@ impl Provider for OpenCodeProvider {
             }
         };
         Ok(out)
+    }
+    fn after_external_import(&self, _cid: &str, _ctx: &OpContext) -> Result<()> {
+        self.invalidate(None);
+        Ok(())
     }
     fn probe_lock(&self, _cid: Option<&str>) -> Result<Option<String>> {
         if !self.db().is_file() {
@@ -2139,7 +2626,8 @@ impl Provider for OpenCodeProvider {
                 ctx.phase("done");
                 Ok(json!({"restored":dir,"provider":"opencode"}))
             }
-            "apply_edit" | "apply_cut" | "apply_slim" | "delete_single" | "delete_conv" => {
+            "apply_edit" | "apply_cut" | "apply_slim" | "delete_single" | "delete_batch"
+            | "delete_conv" => {
                 let sid = required(data, "cid")?;
                 let warns = self.gate()?;
                 let mode = data["mode"].as_str().unwrap_or("tail");
@@ -2151,6 +2639,7 @@ impl Provider for OpenCodeProvider {
                     "apply_cut" => format!("cut_{mode}"),
                     "apply_slim" => "slim".into(),
                     "delete_single" => "del_single".into(),
+                    "delete_batch" => "del_batch".into(),
                     _ => "delete_conv".into(),
                 };
                 if op == "apply_edit" && s(&data["text"]).trim().is_empty() {
@@ -2168,11 +2657,23 @@ impl Provider for OpenCodeProvider {
                     "apply_cut" => self.cut(sid, required(data, "key")?, mode),
                     "apply_slim" => self.apply_slim(sid, data),
                     "delete_single" => self.delete_single(sid, required(data, "key")?),
+                    "delete_batch" => {
+                        let keys: Vec<String> = data["keys"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.delete_batch(sid, &keys)
+                    }
                     _ => (|| -> Result<Value> {
                         let mut c = self.rw()?;
                         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                         let tables = table_names(&tx)?;
-                        let v1 = is_v1_tables(&tables);
+                        let v1 = session_is_v1_with_tables(&tx, &tables, sid)?;
                         let sess_table = if v1 { "session" } else { "session_v2" };
                         let spec: &[(&str, &str)] = if v1 {
                             &BACKUP_TABLES_V1
@@ -2387,7 +2888,7 @@ fn push_message_items(
                                 truncate,
                             )
                         }
-                        "reasoning" => build_item(
+                        "reasoning" | "thinking" => build_item(
                             msg_id,
                             seq,
                             key,
@@ -2560,7 +3061,7 @@ fn visit_message_entries(
                                 text: &body,
                             })
                         }
-                        "reasoning" => {
+                        "reasoning" | "thinking" => {
                             let body = text(&p["text"]);
                             f(EntryRef {
                                 key: &pkey,
@@ -3364,5 +3865,357 @@ mod tests {
             )
             .unwrap();
         assert!(active_ts > 1700000005000);
+    }
+
+    #[test]
+    fn generated_dialogue_routes_to_real_v2_project_over_temp_and_legacy_v1_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("opencode");
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE project (
+                id TEXT PRIMARY KEY, worktree TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, time_active INTEGER NOT NULL DEFAULT 0,
+                time_archived INTEGER, sandboxes TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL,
+                directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL,
+                directory TEXT NOT NULL, path TEXT, title TEXT, version TEXT NOT NULL,
+                cost REAL NOT NULL DEFAULT 0, tokens_input INTEGER NOT NULL DEFAULT 0,
+                tokens_output INTEGER NOT NULL DEFAULT 0, tokens_reasoning INTEGER NOT NULL DEFAULT 0,
+                tokens_cache_read INTEGER NOT NULL DEFAULT 0, tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+                permission TEXT, agent TEXT, model TEXT,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+                time_busy INTEGER, time_idle INTEGER, time_viewed INTEGER,
+                idle_outcome TEXT, time_archived INTEGER, resume_attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, owner_id TEXT);
+            INSERT INTO project(id,worktree,time_created,time_updated,time_active)
+                VALUES('real','C:/Users/demo/Documents/DefaultProject',1700000000000,1700000000000,1790000001000);
+            INSERT INTO project(id,worktree,time_created,time_updated,time_active)
+                VALUES('temp_empty','C:/Users/demo/AppData/Local/Temp/opencode/scratch',1700000000000,1790000099000,1790000099000);
+            INSERT INTO project(id,worktree,time_created,time_updated,time_active)
+                VALUES('ag_scratch','C:/Users/demo/.gemini/antigravity/brain/abc/scratch',1700000000000,1790000098000,1790000098000);
+            INSERT INTO session(id,project_id,slug,directory,title,version,time_created,time_updated)
+                VALUES('ses_old_v1','real','old-v1','C:/Users/demo/Documents/DefaultProject','Old V1','1.4.0',1700000000000,1700000005000);
+            INSERT INTO session_v2(id,project_id,slug,directory,path,title,version,agent,model,time_created,time_updated)
+                VALUES('ses_active_v2','real','real-v2','C:/Users/demo/Documents/DefaultProject','','Real V2','2.2.5','build','{\"id\":\"deepseek-v4\",\"providerID\":\"deepseek\"}',1790000000000,1790000005000);",
+        )
+        .unwrap();
+        drop(c);
+
+        let params = crate::deepseek::GenerateParams {
+            provider: crate::deepseek::PROVIDER_OPENROUTER.into(),
+            base_url: crate::deepseek::OPENROUTER_API_BASE.into(),
+            model: "openrouter/free".into(),
+            effort: "low".into(),
+            temperature: 0.7,
+            use_folder: true,
+            folder_path: "C:\\Users\\demo\\Desktop\\unregistered-folder".into(),
+            topic: "Synthetic OpenCode V2 topic".into(),
+            length: "short".into(),
+            custom_turns: None,
+            language: "en".into(),
+            include_tools: true,
+            generator_prompt: String::new(),
+            system_prompt: String::new(),
+            title: "Generated V2 Session".into(),
+        };
+        let raw = r#"{"title":"Generated V2 Session","entries":[{"kind":"user","text":"Inspect main.rs"},{"kind":"tool","subtype":"thinking","text":"Checking file"},{"kind":"tool","subtype":"tool_use","tool":"read_file","text":{"path":"src/main.rs"}},{"kind":"tool","subtype":"tool_result","tool":"read_file","status":"ok","text":"fn main() {}"},{"kind":"assistant","text":"Looks clean."}]}"#;
+        let (generated, _) = crate::deepseek::parse_generated_dialogue(raw, &params).unwrap();
+        let prepared = crate::deepseek::prepare_doc_for_save(&generated, None, true).unwrap();
+
+        let p = OpenCodeProvider::new(ProviderPaths {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            short: "OC".into(),
+            root: root.clone(),
+            backup_root: temp.path().join("backups"),
+        });
+        let imported = crate::converter::import_doc_to_provider(&prepared, &p, None, true).unwrap();
+        let sid = imported["cid"].as_str().unwrap().to_owned();
+
+        let c = p.ro().unwrap();
+        let (proj_id, dir, ver): (String, String, String) = c
+            .query_row(
+                "SELECT project_id, directory, version FROM session_v2 WHERE id=?",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(proj_id, "real");
+        assert_eq!(dir, "C:/Users/demo/Documents/DefaultProject");
+        assert_eq!(ver, "2.2.5");
+        let v1_cnt: i64 = c
+            .query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v1_cnt, 1);
+        drop(c);
+
+        let sessions = p.sessions().unwrap();
+        assert!(sessions
+            .iter()
+            .any(|s| s["id"] == sid && s["title"] == "Generated V2 Session"));
+        let items = p.items(&sid).unwrap();
+        assert!(items
+            .iter()
+            .any(|i| i["kind"] == "user" && i["text"] == "Inspect main.rs"));
+        assert!(items
+            .iter()
+            .any(|i| i["kind"] == "assistant" && i["text"] == "Looks clean."));
+    }
+
+    #[test]
+    fn generated_dialogue_v1_matches_global_session_dir_and_keeps_valid_parent_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("opencode");
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE project (
+                id TEXT PRIMARY KEY, worktree TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, sandboxes TEXT NOT NULL
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL,
+                directory TEXT NOT NULL, title TEXT NOT NULL, version TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+            );
+            INSERT INTO project(id,worktree,time_created,time_updated,sandboxes)
+                VALUES('git_old','C:/old/unused-repo',1700000000000,1700000001000,'[]');
+            INSERT INTO project(id,worktree,time_created,time_updated,sandboxes)
+                VALUES('global','/',1700000000000,1700000002000,'[]');
+            INSERT INTO session(id,project_id,slug,directory,title,version,time_created,time_updated)
+                VALUES('ses_g1','global','g1','C:/work/my-folder','Existing Global','1.4.5',1700000000000,1700000010000);",
+        )
+        .unwrap();
+        drop(c);
+
+        let params = crate::deepseek::GenerateParams {
+            provider: crate::deepseek::PROVIDER_OPENROUTER.into(),
+            base_url: crate::deepseek::OPENROUTER_API_BASE.into(),
+            model: "openrouter/free".into(),
+            effort: "off".into(),
+            temperature: 0.7,
+            use_folder: false,
+            folder_path: String::new(),
+            topic: "Pure topical chat".into(),
+            length: "short".into(),
+            custom_turns: None,
+            language: "en".into(),
+            include_tools: false,
+            generator_prompt: String::new(),
+            system_prompt: String::new(),
+            title: "Generated V1 Global".into(),
+        };
+        let raw = r#"{"title":"Generated V1 Global","entries":[{"kind":"assistant","text":"Opening note"},{"kind":"user","text":"Follow up"},{"kind":"assistant","text":"Final answer"}]}"#;
+        let (generated, _) = crate::deepseek::parse_generated_dialogue(raw, &params).unwrap();
+        assert_eq!(generated["meta"]["directory"], "");
+        let prepared = crate::deepseek::prepare_doc_for_save(&generated, None, false).unwrap();
+
+        let p = OpenCodeProvider::new(ProviderPaths {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            short: "OC".into(),
+            root: root.clone(),
+            backup_root: temp.path().join("backups"),
+        });
+        let imported =
+            crate::converter::import_doc_to_provider(&prepared, &p, None, false).unwrap();
+        let sid = imported["cid"].as_str().unwrap().to_owned();
+
+        let c = p.ro().unwrap();
+        let (proj_id, dir): (String, String) = c
+            .query_row(
+                "SELECT project_id, directory FROM session WHERE id=?",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(proj_id, "global");
+        assert_eq!(dir, "C:/work/my-folder");
+        let mut q = c
+            .prepare("SELECT data FROM message WHERE session_id=? ORDER BY time_created,id")
+            .unwrap();
+        let msgs: Vec<Value> = q
+            .query_map([&sid], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+            .collect();
+        for m in &msgs {
+            if m["role"] == "assistant" {
+                assert!(
+                    !m["parentID"].as_str().unwrap_or("").is_empty(),
+                    "assistant message must have non-empty parentID"
+                );
+            }
+        }
+        drop(q);
+        drop(c);
+
+        let sessions = p.sessions().unwrap();
+        assert!(sessions
+            .iter()
+            .any(|s| s["id"] == sid && s["title"] == "Generated V1 Global"));
+        let items = p.items(&sid).unwrap();
+        assert!(items.iter().any(|i| i["text"] == "Opening note"));
+        assert!(items.iter().any(|i| i["text"] == "Final answer"));
+    }
+
+    #[test]
+    fn lists_and_reads_custom_api_sessions_with_float_timestamps_missing_project_thinking_parts_and_hybrid_v1_v2(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("opencode");
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, project_id TEXT, slug TEXT, directory TEXT, title TEXT,
+                model TEXT, time_created ANY, time_updated ANY, time_archived ANY
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq ANY,
+                time_created ANY, time_updated ANY, data TEXT
+            );
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT,
+                directory TEXT, title TEXT, version TEXT, time_created ANY, time_updated ANY
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT, time_created ANY, time_updated ANY, data TEXT
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created ANY,
+                time_updated ANY, data TEXT
+            );
+            INSERT INTO session_v2(id,project_id,slug,directory,title,model,time_created,time_updated,time_archived)
+                VALUES('ses_custom_api','orphan_proj','custom-slug','C:/work/custom',NULL,'{\"id\":\"deepseek-v4\",\"providerID\":\"openrouter\"}',1797000001000.5,1797000009000.25,0);
+            INSERT INTO session_v2(id,project_id,slug,directory,title,model,time_created,time_updated,time_archived)
+                VALUES('ses_num_title','orphan_proj','num-slug','C:/work/custom',12345,'custom-string-model','2026-12-20T10:00:00Z','1797000005000',NULL);
+            INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+                VALUES('m1','ses_custom_api','user',1,1797000001000.5,1797000001000.5,'{\"text\":\"Custom API prompt\",\"metadata\":{\"displayText\":\"Custom API prompt\",\"model\":{\"providerID\":\"custom-api\",\"modelID\":\"my-local-llm\"}}}');
+            INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+                VALUES('m2','ses_custom_api','assistant',2,1797000002000.0,1797000002000.0,'{\"content\":[{\"type\":\"thinking\",\"text\":\"Deep custom thought\"},{\"type\":\"text\",\"text\":\"Custom API answer\"}]}');
+            INSERT INTO session(id,project_id,parent_id,slug,directory,title,version,time_created,time_updated)
+                VALUES('ses_v1_custom','global',NULL,'v1-custom','C:/work/v1',NULL,'1.4.0',1797000003000.0,1797000004000.0);
+            INSERT INTO message(id,session_id,time_created,time_updated,data)
+                VALUES('mv1_bad','ses_v1_custom',1797000002900,1797000002900,'not-json-at-all');
+            INSERT INTO message(id,session_id,time_created,time_updated,data)
+                VALUES('mv1_u','ses_v1_custom',1797000003000,1797000003000,'{\"role\":\"user\",\"model\":{\"providerID\":\"custom-openai\",\"modelID\":\"qwen3\"}}');
+            INSERT INTO part(id,message_id,session_id,time_created,time_updated,data)
+                VALUES('pv1_u','mv1_u','ses_v1_custom',1797000003000,1797000003000,'{\"type\":\"text\",\"text\":\"V1 custom provider chat\"}');
+            INSERT INTO message(id,session_id,time_created,time_updated,data)
+                VALUES('mv1_a','ses_v1_custom',1797000003500,1797000003500,'{\"role\":\"assistant\",\"providerID\":\"custom-openai\",\"modelID\":\"qwen3\"}');
+            INSERT INTO part(id,message_id,session_id,time_created,time_updated,data)
+                VALUES('pv1_a','mv1_a','ses_v1_custom',1797000003500,1797000003500,'{\"type\":\"text\",\"text\":\"V1 custom answer\"}');",
+        )
+        .unwrap();
+        drop(c);
+
+        let p = OpenCodeProvider::new(ProviderPaths {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            short: "OC".into(),
+            root,
+            backup_root: temp.path().join("backups"),
+        });
+        let sessions = p.sessions().unwrap();
+        assert_eq!(sessions.len(), 3);
+        let custom = sessions
+            .iter()
+            .find(|s| s["id"] == "ses_custom_api")
+            .unwrap();
+        assert_eq!(custom["title"], "Custom API prompt");
+        assert_eq!(custom["archived"], false);
+        let num = sessions
+            .iter()
+            .find(|s| s["id"] == "ses_num_title")
+            .unwrap();
+        assert_eq!(num["title"], "12345");
+        let v1_s = sessions
+            .iter()
+            .find(|s| s["id"] == "ses_v1_custom")
+            .unwrap();
+        assert_eq!(v1_s["title"], "V1 custom provider chat");
+
+        let v2_items = p.items("ses_custom_api").unwrap();
+        assert!(v2_items
+            .iter()
+            .any(|i| i["subtype"] == "thinking" && i["text"] == "Deep custom thought"));
+        assert!(v2_items
+            .iter()
+            .any(|i| i["kind"] == "assistant" && i["text"] == "Custom API answer"));
+
+        let v1_items = p.items("ses_v1_custom").unwrap();
+        assert!(v1_items
+            .iter()
+            .any(|i| i["kind"] == "user" && i["text"] == "V1 custom provider chat"));
+        assert!(v1_items
+            .iter()
+            .any(|i| i["kind"] == "assistant" && i["text"] == "V1 custom answer"));
+    }
+
+    #[test]
+    fn discovers_channel_specific_opencode_db_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("opencode");
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("opencode-beta.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, slug TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO session_v2 VALUES('ses_beta','beta','/tmp','Beta Channel Chat',1797000000000,1797000001000);
+            INSERT INTO session_message VALUES('mb1','ses_beta','user',1,1797000000000,1797000000000,'{\"text\":\"Hello beta\"}');",
+        )
+        .unwrap();
+        drop(c);
+
+        assert!(has_opencode_db(&root));
+        assert_eq!(find_opencode_db(&root), db);
+        let p = OpenCodeProvider::new(ProviderPaths {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            short: "OC".into(),
+            root,
+            backup_root: temp.path().join("backups"),
+        });
+        let sessions = p.sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["id"], "ses_beta");
+        assert_eq!(sessions[0]["title"], "Beta Channel Chat");
     }
 }
