@@ -1159,12 +1159,23 @@ impl CodexProvider {
             Ok(())
         };
 
+        let mut plans_by_file: BTreeMap<usize, DeleteFilePlan> = BTreeMap::new();
+        for (&fi, offsets) in &by_file {
+            plans_by_file.insert(fi, resolve_delete_plan_for_file(&files[fi], offsets)?);
+        }
+        let deleted_keys: Vec<String> = by_file
+            .iter()
+            .flat_map(|(&fi, offsets)| offsets.iter().map(move |&off| format!("{fi}:b{off}")))
+            .collect();
+
         if files.len() == 1 {
             let p = &files[0];
-            let offsets = by_file
+            let plan = plans_by_file
                 .get(&0)
                 .context("Не выбраны сообщения для удаления.")?;
-            let min_off = *offsets.iter().next().unwrap();
+            let min_off = plan
+                .min_off()
+                .context("Не выбраны сообщения для удаления.")?;
             let file_len = p.metadata()?.len();
             let tail_len = file_len.saturating_sub(min_off);
             let has_ordinals = j::read_at(p, 0)?
@@ -1183,8 +1194,6 @@ impl CodexProvider {
             let use_fast_mem = tail_len <= j::PARTIAL_TAIL_MAX_BYTES;
             let use_partial_backup =
                 min_off > 0 && file_len >= j::PARTIAL_TAIL_MIN_FILE && use_fast_mem;
-            let mut deleted_keys = Vec::new();
-            let mut deleted_item_ids: HashSet<String> = HashSet::new();
 
             if use_fast_mem {
                 let mut f = File::open(p)?;
@@ -1202,44 +1211,26 @@ impl CodexProvider {
                     spans.push((cursor, end));
                     cursor = end;
                 }
-                for &(s, e) in &spans {
-                    let line_off = min_off + s as u64;
-                    if offsets.contains(&line_off) {
-                        deleted_keys.push(format!("0:b{line_off}"));
-                        if let Ok(v) = serde_json::from_slice::<Value>(&old_tail[s..e]) {
-                            if j::s(&v, "type") == "response_item"
-                                && j::s(&v["payload"], "type") == "message"
-                                && matches!(j::s(&v["payload"], "role"), "user" | "assistant")
-                            {
-                                let item_id = j::s(&v["payload"], "id");
-                                if !item_id.is_empty() {
-                                    deleted_item_ids.insert(item_id.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
                 let mut new_tail = Vec::with_capacity(old_tail.len());
                 for &(s, e) in &spans {
                     let line_off = min_off + s as u64;
                     let raw = &old_tail[s..e];
-                    if offsets.contains(&line_off) {
+                    if plan.drop_offsets.contains(&line_off) {
                         continue;
                     }
-                    if !deleted_item_ids.is_empty()
-                        && contains_bytes(raw, b"event_msg")
-                        && contains_bytes(raw, b"item_completed")
-                    {
-                        if let Ok(v) = serde_json::from_slice::<Value>(raw) {
-                            let mid = j::s(&v["payload"]["item"], "id");
-                            if j::s(&v, "type") == "event_msg"
-                                && j::s(&v["payload"], "type") == "item_completed"
-                                && !mid.is_empty()
-                                && deleted_item_ids.contains(mid)
-                            {
-                                continue;
-                            }
+                    if plan.clear_task_complete_offsets.contains(&line_off) {
+                        let mut v: Value = serde_json::from_slice(raw)?;
+                        if let Some(pl) = v.get_mut("payload").and_then(Value::as_object_mut) {
+                            pl.insert("last_agent_message".into(), Value::Null);
                         }
+                        if let Some(ord) = next_ordinal {
+                            v["ordinal"] = json!(ord);
+                            next_ordinal = Some(ord + 1);
+                        }
+                        let ending = j::ending(raw);
+                        new_tail.extend_from_slice(&serde_json::to_vec(&v)?);
+                        new_tail.extend_from_slice(ending);
+                        continue;
                     }
                     if let Some(ord) = next_ordinal {
                         let mut v: Value = serde_json::from_slice(raw)?;
@@ -1310,26 +1301,6 @@ impl CodexProvider {
             }
         }
 
-        let mut deleted_keys = Vec::new();
-        let mut deleted_item_ids: HashSet<String> = HashSet::new();
-        for (&fi, offsets) in &by_file {
-            for &off in offsets {
-                deleted_keys.push(format!("{fi}:b{off}"));
-                if let Ok(line) = j::read_at(&files[fi], off) {
-                    if let Ok(v) = line.obj() {
-                        if j::s(&v, "type") == "response_item"
-                            && j::s(&v["payload"], "type") == "message"
-                            && matches!(j::s(&v["payload"], "role"), "user" | "assistant")
-                        {
-                            let item_id = j::s(&v["payload"], "id");
-                            if !item_id.is_empty() {
-                                deleted_item_ids.insert(item_id.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let backup = if ctx.auto_backup {
             ctx.phase("backup");
             Some(self.backup_files_for(cid, tag, &files)?)
@@ -1337,9 +1308,11 @@ impl CodexProvider {
             None
         };
         let mut tail_plans: Vec<(usize, u64, File)> = Vec::new();
-        for (&fi, offsets) in &by_file {
+        for (&fi, plan) in &plans_by_file {
             let p = &files[fi];
-            let min_off = *offsets.iter().next().unwrap();
+            let min_off = plan
+                .min_off()
+                .context("Не выбраны сообщения для удаления.")?;
             let has_ordinals = j::read_at(p, 0)?
                 .obj()
                 .ok()
@@ -1369,23 +1342,23 @@ impl CodexProvider {
                     }
                     let line_off = cur_off;
                     cur_off += n as u64;
-                    if offsets.contains(&line_off) {
+                    if plan.drop_offsets.contains(&line_off) {
                         continue;
                     }
-                    if !deleted_item_ids.is_empty()
-                        && contains_bytes(&raw, b"event_msg")
-                        && contains_bytes(&raw, b"item_completed")
-                    {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                            let mid = j::s(&v["payload"]["item"], "id");
-                            if j::s(&v, "type") == "event_msg"
-                                && j::s(&v["payload"], "type") == "item_completed"
-                                && !mid.is_empty()
-                                && deleted_item_ids.contains(mid)
-                            {
-                                continue;
-                            }
+                    if plan.clear_task_complete_offsets.contains(&line_off) {
+                        let mut v: Value = serde_json::from_slice(&raw)?;
+                        if let Some(pl) = v.get_mut("payload").and_then(Value::as_object_mut) {
+                            pl.insert("last_agent_message".into(), Value::Null);
                         }
+                        if let Some(ord) = next_ordinal {
+                            v["ordinal"] = json!(ord);
+                            next_ordinal = Some(ord + 1);
+                        }
+                        let ending = j::ending(&raw).to_vec();
+                        let ser = serde_json::to_vec(&v)?;
+                        writer.write_all(&ser)?;
+                        writer.write_all(&ending)?;
+                        continue;
                     }
                     if let Some(ord) = next_ordinal {
                         let mut v: Value = serde_json::from_slice(&raw)?;
@@ -2503,6 +2476,15 @@ impl CodexProvider {
                         any_dropped = true;
                         continue;
                     }
+                    if remove_thinking
+                        && j::s(&obj, "type") == "event_msg"
+                        && j::s(&obj["payload"], "type") == "item_completed"
+                        && j::s(&obj["payload"]["item"], "type") == "Reasoning"
+                        && !local_reasoning(&obj["payload"])
+                    {
+                        any_dropped = true;
+                        continue;
+                    }
                     if j::s(&obj, "type") == "response_item" {
                         let pt = j::s(&obj["payload"], "type").to_owned();
                         if remove_thinking && pt == "reasoning" {
@@ -2696,6 +2678,451 @@ fn codex_emit_entry(
         text: j::s(&it, "text"),
     })
 }
+const MAX_MIRROR_LINE_WINDOW: usize = 24;
+
+struct DeleteFilePlan {
+    drop_offsets: BTreeSet<u64>,
+    clear_task_complete_offsets: BTreeSet<u64>,
+}
+
+impl DeleteFilePlan {
+    fn min_off(&self) -> Option<u64> {
+        let a = self.drop_offsets.iter().next().copied();
+        let b = self.clear_task_complete_offsets.iter().next().copied();
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        }
+    }
+}
+
+fn response_turn_id(v: &Value) -> Option<String> {
+    v.pointer("/payload/internal_chat_message_metadata_passthrough/turn_id")
+        .or_else(|| v.pointer("/metadata/retained_source/id/turn_id"))
+        .or_else(|| v.pointer("/payload/turn_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn mirror_item_text(item: &Value) -> String {
+    if item.get("content").and_then(Value::as_array).is_some() {
+        let joined = join_text(&item["content"]);
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
+    if let Some(s) = item.get("content").and_then(Value::as_str) {
+        if !s.is_empty() {
+            return s.to_owned();
+        }
+    }
+    j::s(item, "text").to_owned()
+}
+
+fn first_text_block(content: &Value) -> String {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["text"].as_str())
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn turn_id_compatible(a: Option<&str>, b: &str) -> bool {
+    match a {
+        Some(tid) if !tid.is_empty() && !b.is_empty() => tid == b,
+        _ => true,
+    }
+}
+
+fn is_tool_mirror_item_type(it: &str) -> bool {
+    matches!(
+        it,
+        "CommandExecution" | "FileChange" | "Extension" | "McpToolCall" | "ImageView" | "WebSearch"
+    )
+}
+
+fn resolve_delete_plan_for_file(
+    path: &Path,
+    target_offsets: &BTreeSet<u64>,
+) -> Result<DeleteFilePlan> {
+    let mut drop_offsets = target_offsets.clone();
+    let mut clear_task_complete_offsets = BTreeSet::new();
+    let mut claimed_mirrors: HashSet<u64> = HashSet::new();
+
+    for &off in target_offsets {
+        let line = j::read_at(path, off)?;
+        let end_off = off + line.raw.len() as u64;
+        let Ok(v) = line.obj() else {
+            continue;
+        };
+        if j::s(&v, "type") != "response_item" {
+            continue;
+        }
+        let pl = &v["payload"];
+        let pt = j::s(pl, "type");
+        let role = j::s(pl, "role");
+        let id = j::s(pl, "id");
+        let call_id = j::s(pl, "call_id");
+        let turn_id = response_turn_id(&v);
+
+        if pt == "message" && role == "assistant" {
+            let text = join_text(&pl["content"]);
+            let mut seen = 0usize;
+            j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
+                if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
+                    return Ok(false);
+                }
+                seen += 1;
+                let Ok(rv) = serde_json::from_slice::<Value>(raw) else {
+                    return Ok(true);
+                };
+                let rtype = j::s(&rv, "type");
+                let rpl = &rv["payload"];
+                let rpt = j::s(rpl, "type");
+                if rtype == "turn_context"
+                    || (rtype == "event_msg" && rpt == "task_started")
+                    || (rtype == "response_item"
+                        && rpt == "message"
+                        && matches!(j::s(rpl, "role"), "assistant" | "user"))
+                {
+                    return Ok(false);
+                }
+                if rtype == "event_msg" && !claimed_mirrors.contains(&pos) {
+                    if rpt == "item_completed" && j::s(&rpl["item"], "type") == "AgentMessage" {
+                        let item = &rpl["item"];
+                        let id_hit = !id.is_empty() && j::s(item, "id") == id;
+                        let text_hit = turn_id_compatible(turn_id.as_deref(), j::s(rpl, "turn_id"))
+                            && !text.is_empty()
+                            && mirror_item_text(item) == text;
+                        if id_hit || text_hit {
+                            drop_offsets.insert(pos);
+                            claimed_mirrors.insert(pos);
+                            return Ok(false);
+                        }
+                    } else if rpt == "agent_message"
+                        && !text.is_empty()
+                        && j::s(rpl, "message") == text
+                    {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                    }
+                }
+                Ok(true)
+            })?;
+
+            let mut src = File::open(path)?;
+            src.seek(SeekFrom::Start(end_off))?;
+            let mut reader = BufReader::new(src);
+            let mut raw = Vec::new();
+            let mut cur = end_off;
+            for _ in 0..MAX_MIRROR_LINE_WINDOW {
+                raw.clear();
+                let n = reader.read_until(b'\n', &mut raw)?;
+                if n == 0 {
+                    break;
+                }
+                let pos = cur;
+                cur += n as u64;
+                let Ok(fv) = serde_json::from_slice::<Value>(&raw) else {
+                    continue;
+                };
+                let ftype = j::s(&fv, "type");
+                let fpl = &fv["payload"];
+                let fpt = j::s(fpl, "type");
+                if ftype == "turn_context"
+                    || (ftype == "event_msg" && fpt == "task_started")
+                    || (ftype == "response_item"
+                        && fpt == "message"
+                        && matches!(j::s(fpl, "role"), "assistant" | "user"))
+                {
+                    break;
+                }
+                if ftype == "event_msg" {
+                    if fpt == "item_completed"
+                        && j::s(&fpl["item"], "type") == "AgentMessage"
+                        && !claimed_mirrors.contains(&pos)
+                    {
+                        let item = &fpl["item"];
+                        let id_hit = !id.is_empty() && j::s(item, "id") == id;
+                        let text_hit = turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
+                            && !text.is_empty()
+                            && mirror_item_text(item) == text;
+                        if id_hit || text_hit {
+                            drop_offsets.insert(pos);
+                            claimed_mirrors.insert(pos);
+                        }
+                    } else if fpt == "agent_message"
+                        && !claimed_mirrors.contains(&pos)
+                        && !text.is_empty()
+                        && j::s(fpl, "message") == text
+                    {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                    } else if fpt == "task_complete"
+                        && turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
+                        && !text.is_empty()
+                        && j::s(fpl, "last_agent_message") == text
+                    {
+                        clear_task_complete_offsets.insert(pos);
+                    }
+                }
+            }
+        } else if pt == "message" && role == "user" {
+            let text = join_text(&pl["content"]);
+            let first_txt = first_text_block(&pl["content"]);
+            let match_user = |mpl: &Value| -> (bool, bool) {
+                let item = &mpl["item"];
+                if !id.is_empty() && j::s(item, "id") == id {
+                    return (true, false);
+                }
+                let mpl_turn = j::s(mpl, "turn_id");
+                if !turn_id_compatible(turn_id.as_deref(), mpl_turn) {
+                    return (false, false);
+                }
+                let mt = mirror_item_text(item);
+                let text_hit = !mt.is_empty()
+                    && (mt == text
+                        || (!first_txt.is_empty() && mt == first_txt)
+                        || text.starts_with(&mt));
+                if text_hit {
+                    return (true, false);
+                }
+                let turn_fallback = turn_id.is_some() && !mpl_turn.is_empty();
+                (false, turn_fallback)
+            };
+
+            let mut matched_user_mirror = false;
+            let mut turn_fallback_pos: Option<u64> = None;
+            let mut src = File::open(path)?;
+            src.seek(SeekFrom::Start(end_off))?;
+            let mut reader = BufReader::new(src);
+            let mut raw = Vec::new();
+            let mut cur = end_off;
+            for _ in 0..MAX_MIRROR_LINE_WINDOW {
+                raw.clear();
+                let n = reader.read_until(b'\n', &mut raw)?;
+                if n == 0 {
+                    break;
+                }
+                let pos = cur;
+                cur += n as u64;
+                let Ok(fv) = serde_json::from_slice::<Value>(&raw) else {
+                    continue;
+                };
+                let ftype = j::s(&fv, "type");
+                let fpl = &fv["payload"];
+                let fpt = j::s(fpl, "type");
+                if (ftype == "event_msg" && fpt == "task_started")
+                    || (ftype == "response_item" && fpt == "message" && j::s(fpl, "role") == "user")
+                {
+                    break;
+                }
+                if ftype == "event_msg" && !claimed_mirrors.contains(&pos) {
+                    if fpt == "item_completed" && j::s(&fpl["item"], "type") == "UserMessage" {
+                        if !matched_user_mirror {
+                            let (exact, fallback) = match_user(fpl);
+                            if exact {
+                                drop_offsets.insert(pos);
+                                claimed_mirrors.insert(pos);
+                                matched_user_mirror = true;
+                            } else if fallback && turn_fallback_pos.is_none() {
+                                turn_fallback_pos = Some(pos);
+                            }
+                        }
+                    } else if fpt == "user_message"
+                        && !text.is_empty()
+                        && j::s(fpl, "message") == text
+                    {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                    }
+                }
+            }
+            if !matched_user_mirror {
+                if let Some(pos) = turn_fallback_pos {
+                    drop_offsets.insert(pos);
+                    claimed_mirrors.insert(pos);
+                    matched_user_mirror = true;
+                }
+            }
+            if !matched_user_mirror {
+                let mut back_fallback_pos: Option<u64> = None;
+                let mut seen = 0usize;
+                j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
+                    if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
+                        return Ok(false);
+                    }
+                    seen += 1;
+                    let Ok(rv) = serde_json::from_slice::<Value>(raw) else {
+                        return Ok(true);
+                    };
+                    let rtype = j::s(&rv, "type");
+                    let rpl = &rv["payload"];
+                    let rpt = j::s(rpl, "type");
+                    if (rtype == "event_msg" && rpt == "task_started")
+                        || (rtype == "response_item"
+                            && rpt == "message"
+                            && matches!(j::s(rpl, "role"), "user" | "assistant"))
+                    {
+                        return Ok(false);
+                    }
+                    if rtype == "event_msg" && !claimed_mirrors.contains(&pos) {
+                        if rpt == "item_completed" && j::s(&rpl["item"], "type") == "UserMessage" {
+                            let (exact, fallback) = match_user(rpl);
+                            if exact {
+                                drop_offsets.insert(pos);
+                                claimed_mirrors.insert(pos);
+                                matched_user_mirror = true;
+                                return Ok(false);
+                            } else if fallback && back_fallback_pos.is_none() {
+                                back_fallback_pos = Some(pos);
+                            }
+                        } else if rpt == "user_message"
+                            && !text.is_empty()
+                            && j::s(rpl, "message") == text
+                        {
+                            drop_offsets.insert(pos);
+                            claimed_mirrors.insert(pos);
+                        }
+                    }
+                    Ok(true)
+                })?;
+                if !matched_user_mirror {
+                    if let Some(pos) = back_fallback_pos {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                    }
+                }
+            }
+        } else if pt == "reasoning" {
+            if !id.is_empty() {
+                let mut matched = false;
+                let mut seen = 0usize;
+                j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
+                    if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
+                        return Ok(false);
+                    }
+                    seen += 1;
+                    let Ok(rv) = serde_json::from_slice::<Value>(raw) else {
+                        return Ok(true);
+                    };
+                    let rtype = j::s(&rv, "type");
+                    let rpl = &rv["payload"];
+                    let rpt = j::s(rpl, "type");
+                    if rtype == "turn_context"
+                        || (rtype == "event_msg" && rpt == "task_started")
+                        || (rtype == "response_item" && matches!(rpt, "reasoning" | "message"))
+                    {
+                        return Ok(false);
+                    }
+                    if rtype == "event_msg"
+                        && rpt == "item_completed"
+                        && j::s(&rpl["item"], "type") == "Reasoning"
+                        && j::s(&rpl["item"], "id") == id
+                        && !claimed_mirrors.contains(&pos)
+                    {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                        matched = true;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                if !matched {
+                    let mut src = File::open(path)?;
+                    src.seek(SeekFrom::Start(end_off))?;
+                    let mut reader = BufReader::new(src);
+                    let mut raw = Vec::new();
+                    let mut cur = end_off;
+                    for _ in 0..MAX_MIRROR_LINE_WINDOW {
+                        raw.clear();
+                        let n = reader.read_until(b'\n', &mut raw)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let pos = cur;
+                        cur += n as u64;
+                        let Ok(fv) = serde_json::from_slice::<Value>(&raw) else {
+                            continue;
+                        };
+                        let ftype = j::s(&fv, "type");
+                        let fpl = &fv["payload"];
+                        let fpt = j::s(fpl, "type");
+                        if ftype == "turn_context"
+                            || (ftype == "event_msg" && fpt == "task_started")
+                            || (ftype == "response_item" && matches!(fpt, "reasoning" | "message"))
+                        {
+                            break;
+                        }
+                        if ftype == "event_msg"
+                            && fpt == "item_completed"
+                            && j::s(&fpl["item"], "type") == "Reasoning"
+                            && j::s(&fpl["item"], "id") == id
+                            && !claimed_mirrors.contains(&pos)
+                        {
+                            drop_offsets.insert(pos);
+                            claimed_mirrors.insert(pos);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if matches!(pt, "custom_tool_call" | "function_call") {
+            let mut src = File::open(path)?;
+            src.seek(SeekFrom::Start(end_off))?;
+            let mut reader = BufReader::new(src);
+            let mut raw = Vec::new();
+            let mut cur = end_off;
+            for _ in 0..16 {
+                raw.clear();
+                let n = reader.read_until(b'\n', &mut raw)?;
+                if n == 0 {
+                    break;
+                }
+                let pos = cur;
+                cur += n as u64;
+                let Ok(fv) = serde_json::from_slice::<Value>(&raw) else {
+                    continue;
+                };
+                let ftype = j::s(&fv, "type");
+                let fpl = &fv["payload"];
+                let fpt = j::s(fpl, "type");
+                if (ftype == "event_msg" && fpt == "task_started")
+                    || (ftype == "response_item"
+                        && matches!(fpt, "custom_tool_call" | "function_call" | "message"))
+                {
+                    break;
+                }
+                if ftype == "event_msg"
+                    && fpt == "item_completed"
+                    && is_tool_mirror_item_type(j::s(&fpl["item"], "type"))
+                    && turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
+                    && !claimed_mirrors.contains(&pos)
+                {
+                    drop_offsets.insert(pos);
+                    claimed_mirrors.insert(pos);
+                } else if ftype == "response_item"
+                    && matches!(fpt, "custom_tool_call_output" | "function_call_output")
+                    && (call_id.is_empty() || j::s(fpl, "call_id") == call_id)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    drop_offsets.remove(&0);
+    clear_task_complete_offsets.remove(&0);
+    Ok(DeleteFilePlan {
+        drop_offsets,
+        clear_task_complete_offsets,
+    })
+}
+
 impl Provider for CodexProvider {
     fn paths(&self) -> &ProviderPaths {
         &self.paths
@@ -4681,7 +5108,7 @@ fn edit_tail_candidate(
             json!({"old":old,"new":text,"lines_changed":[offset]}),
         ));
     }
-    let scan_start = align_line_start(path, offset.saturating_sub(64 * 1024), offset)?;
+    let scan_start = align_line_start(path, offset.saturating_sub(512 * 1024), offset)?;
     let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(scan_start))?;
     let mut window = Vec::new();
@@ -5644,6 +6071,321 @@ mod tests {
         p.call(
             "restore",
             &json!({"backup_dir":bdir}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn delete_single_and_batch_drop_preceding_and_mismatched_id_mirrors() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/27/rollout-2026-12-27-thread-dec.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-dec","cwd":"/tmp/app"}}),
+            json!({
+                "ordinal":1,
+                "type":"response_item",
+                "payload":{
+                    "type":"message",
+                    "id":"msg_u1",
+                    "role":"user",
+                    "content":[
+                        {"type":"input_text","text":"Первое сообщение"},
+                        {"type":"input_text","text":"<image name=[Image #1]>"},
+                        {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+                        {"type":"input_text","text":"</image>"}
+                    ],
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}
+                }
+            }),
+            json!({
+                "ordinal":2,
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed",
+                    "turn_id":"turn-1",
+                    "item":{
+                        "type":"UserMessage",
+                        "id":"01a2b48f-different-uuid",
+                        "content":[
+                            {"type":"text","text":"Первое сообщение"},
+                            {"type":"local_image","path":"img.png"}
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "ordinal":3,
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed",
+                    "turn_id":"turn-1",
+                    "item":{"type":"Reasoning","id":"rs_1","summary_text":[],"raw_content":[]}
+                }
+            }),
+            json!({
+                "ordinal":4,
+                "type":"response_item",
+                "payload":{
+                    "type":"reasoning",
+                    "id":"rs_1",
+                    "summary":[],
+                    "encrypted_content":"enc",
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}
+                }
+            }),
+            json!({
+                "ordinal":5,
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed",
+                    "turn_id":"turn-1",
+                    "item":{
+                        "type":"AgentMessage",
+                        "id":"msg_a1",
+                        "content":[{"type":"Text","text":"Ответ 1"}]
+                    }
+                }
+            }),
+            json!({
+                "ordinal":6,
+                "type":"response_item",
+                "payload":{
+                    "type":"message",
+                    "id":"msg_a1",
+                    "role":"assistant",
+                    "content":[{"type":"output_text","text":"Ответ 1"}],
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}
+                }
+            }),
+            json!({
+                "ordinal":7,
+                "type":"response_item",
+                "payload":{
+                    "type":"custom_tool_call",
+                    "id":"ctc_1",
+                    "call_id":"call_1",
+                    "name":"exec",
+                    "input":"echo hi",
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}
+                }
+            }),
+            json!({
+                "ordinal":8,
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed",
+                    "turn_id":"turn-1",
+                    "item":{"type":"CommandExecution","id":"exec-1","command":"echo hi"}
+                }
+            }),
+            json!({
+                "ordinal":9,
+                "type":"response_item",
+                "payload":{
+                    "type":"custom_tool_call_output",
+                    "id":"ctco_1",
+                    "call_id":"call_1",
+                    "output":[{"type":"input_text","text":"hi"}],
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}
+                }
+            }),
+            json!({
+                "ordinal":10,
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed",
+                    "turn_id":"turn-1",
+                    "item":{
+                        "type":"AgentMessage",
+                        "id":"msg_a2",
+                        "content":[{"type":"Text","text":"Финальный ответ"}]
+                    }
+                }
+            }),
+            json!({
+                "ordinal":11,
+                "type":"response_item",
+                "payload":{
+                    "type":"message",
+                    "id":"msg_a2",
+                    "role":"assistant",
+                    "content":[{"type":"output_text","text":"Финальный ответ"}],
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}
+                }
+            }),
+            json!({
+                "ordinal":12,
+                "type":"event_msg",
+                "payload":{
+                    "type":"task_complete",
+                    "turn_id":"turn-1",
+                    "last_agent_message":"Финальный ответ"
+                }
+            }),
+            json!({
+                "ordinal":13,
+                "type":"response_item",
+                "payload":{
+                    "type":"message",
+                    "id":"msg_u2",
+                    "role":"user",
+                    "content":[{"type":"input_text","text":"Первое сообщение"}],
+                    "internal_chat_message_metadata_passthrough":{"turn_id":"turn-2"}
+                }
+            }),
+            json!({
+                "ordinal":14,
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed",
+                    "turn_id":"turn-2",
+                    "item":{
+                        "type":"UserMessage",
+                        "id":"01a2b48f-second-uuid",
+                        "content":[{"type":"text","text":"Первое сообщение"}]
+                    }
+                }
+            }),
+        ];
+        let raw = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&path, &raw).unwrap();
+        let c = Connection::open(root.join("thread_history_1.sqlite")).unwrap();
+        c.execute_batch("CREATE TABLE thread_items(thread_id TEXT, data TEXT);CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,error_json TEXT,rollout_ordinal INTEGER,rollout_end_byte_offset INTEGER);CREATE TABLE thread_realtime_items(thread_id TEXT,data TEXT);CREATE TABLE thread_history_projection_state(thread_id TEXT,next_rollout_byte_offset INTEGER);INSERT INTO thread_items VALUES('thread-dec','item1');").unwrap();
+        drop(c);
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let rev = p.revision("thread-dec").unwrap();
+        let rep1 = p
+            .call(
+                "delete_single",
+                &json!({"cid":"thread-dec","key":format!("0:b{}", lines[11].offset),"revision":rev}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(rep1["deleted_count"], 1);
+        validate_ordinals(&path).unwrap();
+        let after1: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after1.len(), 13);
+        assert!(!after1.iter().any(|v| v["payload"]["id"] == "msg_a2"));
+        assert!(!after1
+            .iter()
+            .any(|v| v["payload"]["item"]["id"] == "msg_a2"));
+        let tc = after1
+            .iter()
+            .find(|v| v["payload"]["type"] == "task_complete")
+            .unwrap();
+        assert!(tc["payload"]["last_agent_message"].is_null());
+        let proj = Connection::open(p.projection()).unwrap();
+        let proj_cnt: i64 = proj
+            .query_row(
+                "SELECT count(*) FROM thread_items WHERE thread_id='thread-dec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(proj_cnt, 0);
+        drop(proj);
+        p.call(
+            "restore",
+            &json!({"backup_dir":rep1["backup"].as_str().unwrap()}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let rev2 = p.revision("thread-dec").unwrap();
+        let rep2 = p
+            .call(
+                "delete_single",
+                &json!({"cid":"thread-dec","key":format!("0:b{}", lines[1].offset),"revision":rev2}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(rep2["deleted_count"], 1);
+        validate_ordinals(&path).unwrap();
+        let after2: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after2.len(), 13);
+        assert!(!after2.iter().any(|v| v["payload"]["id"] == "msg_u1"));
+        assert!(!after2
+            .iter()
+            .any(|v| v["payload"]["item"]["id"] == "01a2b48f-different-uuid"));
+        assert!(after2.iter().any(|v| v["payload"]["id"] == "msg_u2"));
+        assert!(after2
+            .iter()
+            .any(|v| v["payload"]["item"]["id"] == "01a2b48f-second-uuid"));
+        p.call(
+            "restore",
+            &json!({"backup_dir":rep2["backup"].as_str().unwrap()}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let rev3 = p.revision("thread-dec").unwrap();
+        let rep3 = p
+            .call(
+                "delete_batch",
+                &json!({
+                    "cid":"thread-dec",
+                    "keys":[
+                        format!("0:b{}", lines[4].offset),
+                        format!("0:b{}", lines[6].offset),
+                        format!("0:b{}", lines[7].offset),
+                        format!("0:b{}", lines[9].offset)
+                    ],
+                    "revision":rev3
+                }),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(rep3["deleted_count"], 4);
+        validate_ordinals(&path).unwrap();
+        let after3: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after3.len(), 8);
+        for (idx, v) in after3.iter().enumerate() {
+            assert_eq!(v["ordinal"].as_u64(), Some(idx as u64));
+        }
+        assert!(!after3.iter().any(|v| v["payload"]["item"]["id"] == "rs_1"));
+        assert!(!after3.iter().any(|v| v["payload"]["id"] == "rs_1"));
+        assert!(!after3
+            .iter()
+            .any(|v| v["payload"]["item"]["id"] == "msg_a1"));
+        assert!(!after3.iter().any(|v| v["payload"]["id"] == "msg_a1"));
+        assert!(!after3.iter().any(|v| v["payload"]["id"] == "ctc_1"));
+        assert!(!after3
+            .iter()
+            .any(|v| v["payload"]["item"]["id"] == "exec-1"));
+        assert!(!after3.iter().any(|v| v["payload"]["id"] == "ctco_1"));
+        p.call(
+            "restore",
+            &json!({"backup_dir":rep3["backup"].as_str().unwrap()}),
             &OpContext::default(),
         )
         .unwrap();
