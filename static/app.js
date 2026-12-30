@@ -111,6 +111,30 @@ const I18N = {
     notices_deleted: "Удалено уведомлений: {n}",
     notices_loading: "Читаем уведомления…",
     notices_enter_text: "Введите текст уведомления",
+    tasks_btn: "Задачи",
+    tasks_title: "Список задач",
+    tasks_empty: "Задач пока нет. Добавьте пункт ниже или вставьте список строк.",
+    tasks_add_ph: "Новая задача или вставьте список строк...",
+    tasks_add_btn: "Добавить",
+    tasks_mode_lbl: "Режим сохранения",
+    tasks_mode_append: "Новая запись",
+    tasks_mode_update: "Обновить последнюю",
+    tasks_save: "Сохранить",
+    tasks_saving: "Сохранение",
+    tasks_saved: "Список задач сохранен",
+    tasks_status_pending: "Ожидает",
+    tasks_status_in_progress: "В работе",
+    tasks_status_completed: "Выполнено",
+    tasks_hint_new: "Будет добавлен новый план задач в конец диалога.",
+    tasks_hint_existing: "Можно обновить последнюю запись задач или добавить новую.",
+    tasks_progress: "{done} из {total} выполнено",
+    tasks_need_one: "Добавьте хотя бы одну задачу с текстом.",
+    tasks_move_up: "Переместить вверх",
+    tasks_move_down: "Переместить вниз",
+    tasks_remove: "Удалить задачу",
+    tasks_loading: "Загружаем список задач...",
+    tasks_source_update_plan: "UpdatePlan",
+    tasks_source_todo_write: "TodoWrite",
     window_minimize: "Свернуть",
     window_maximize: "Развернуть",
     window_restore: "Восстановить",
@@ -629,6 +653,30 @@ const I18N = {
     notices_deleted: "Видалено сповіщень: {n}",
     notices_loading: "Читаємо сповіщення…",
     notices_enter_text: "Введіть текст сповіщення",
+    tasks_btn: "Задачі",
+    tasks_title: "Список задач",
+    tasks_empty: "Задач поки немає. Додайте пункт нижче або вставте список рядків.",
+    tasks_add_ph: "Нова задача або вставте список рядків...",
+    tasks_add_btn: "Додати",
+    tasks_mode_lbl: "Режим збереження",
+    tasks_mode_append: "Новий запис",
+    tasks_mode_update: "Оновити останній",
+    tasks_save: "Зберегти",
+    tasks_saving: "Збереження",
+    tasks_saved: "Список задач збережено",
+    tasks_status_pending: "Очікує",
+    tasks_status_in_progress: "У роботі",
+    tasks_status_completed: "Виконано",
+    tasks_hint_new: "Буде додано новий план задач у кінець діалогу.",
+    tasks_hint_existing: "Можна оновити останній запис задач або додати новий.",
+    tasks_progress: "{done} з {total} виконано",
+    tasks_need_one: "Додайте хоча б одну задачу з текстом.",
+    tasks_move_up: "Перемістити вгору",
+    tasks_move_down: "Перемістити вниз",
+    tasks_remove: "Видалити задачу",
+    tasks_loading: "Завантажуємо список задач...",
+    tasks_source_update_plan: "UpdatePlan",
+    tasks_source_todo_write: "TodoWrite",
     window_minimize: "Згорнути",
     window_maximize: "Розгорнути",
     window_restore: "Відновити",
@@ -1147,6 +1195,30 @@ const I18N = {
     notices_deleted: "Notices removed: {n}",
     notices_loading: "Reading notices…",
     notices_enter_text: "Enter the notice text",
+    tasks_btn: "Tasks",
+    tasks_title: "Task list",
+    tasks_empty: "No tasks yet. Add an item below or paste multiple lines.",
+    tasks_add_ph: "New task or paste multiple lines...",
+    tasks_add_btn: "Add",
+    tasks_mode_lbl: "Save mode",
+    tasks_mode_append: "Append new",
+    tasks_mode_update: "Update latest",
+    tasks_save: "Save",
+    tasks_saving: "Saving",
+    tasks_saved: "Task list saved",
+    tasks_status_pending: "Pending",
+    tasks_status_in_progress: "In progress",
+    tasks_status_completed: "Completed",
+    tasks_hint_new: "A new task plan will be appended to the end of the conversation.",
+    tasks_hint_existing: "You can update the latest task entry or append a new one.",
+    tasks_progress: "{done} of {total} completed",
+    tasks_need_one: "Add at least one task with text.",
+    tasks_move_up: "Move up",
+    tasks_move_down: "Move down",
+    tasks_remove: "Remove task",
+    tasks_loading: "Loading task list...",
+    tasks_source_update_plan: "UpdatePlan",
+    tasks_source_todo_write: "TodoWrite",
     window_minimize: "Minimize",
     window_maximize: "Maximize",
     window_restore: "Restore",
@@ -1608,8 +1680,8 @@ function localizeBadge(badge) {
   if (!badge) return "";
   if (CUR_LANG === "ru") return badge;
   return String(badge)
-    .replace(/\s*ш\.$/, " " + t("u_steps"))
-    .replace(/\s*ф\.$/, " " + t("u_files"));
+    .replace(/\s*ш\.(?=\s|$)/, " " + t("u_steps"))
+    .replace(/\s*ф\.(?=\s|$)/, " " + t("u_files"));
 }
 
 function localizeKind(kind) {
@@ -2322,7 +2394,7 @@ function applyWinterUI() {
   }
 }
 
-function applyI18n() {
+function applyI18n(opts) {
   document.documentElement.lang = CUR_LANG;
   $$("[data-i18n]").forEach((el) => {
     el.textContent = t(el.dataset.i18n);
@@ -2356,7 +2428,7 @@ function applyI18n() {
   } else {
     if (!STATE.active.readonlyBackup) {
       updateThreadLockBtn();
-      const activeConv = STATE.allConvs.find((c) => c.provider === STATE.active.provider && c.id === STATE.active.id);
+      const activeConv = findConvByKey(STATE.active.provider, STATE.active.id);
       renderSubagentBanner(activeConv || null);
     }
     if (STATE.active.blockedInfo && STATE.active.blockedInfo.is_blocked && !$("#unlockerCard")?.classList.contains("hidden")) {
@@ -2370,8 +2442,9 @@ function applyI18n() {
     }
   }
   if (noticeCtx) renderNoticeState();
+  if ($("#tasksModal")?.classList.contains("open")) renderTasksList();
   syncWelcomeControls();
-  renderSidebar();
+  if (!opts?.skipSidebar) renderSidebar();
   if (!STATE.active) renderOverview();
   refreshStatusBadge();
 }
@@ -2584,13 +2657,31 @@ function openModal(id) {
   disarmAll();
   document.getElementById(id)?.classList.add("open");
 }
-function closeModal(id) {
+function isModalPending(id) {
+  if (id === "tasksModal") return !!tasksCtx?.pending;
+  if (id === "noticeModal") return !!noticeCtx?.pending;
+  if (id === "cutModal") return !!cutCtx?.pending;
+  if (id === "editModal") return !!editCtx?.pending;
+  if (id === "lockModal") return !!lockCtx?.pending;
+  if (id === "slimModal") return !!slimCtx?.pending;
+  if (id === "importModal") return !!importCtx?.pending;
+  if (id === "generateModal") return !!genCtx?.busy;
+  if (id === "convertModal") return !!convertCtx?.pending;
+  if (id === "exportModal") return !!exportCtx?.pending;
+  if (id === "bkModal") return !!bkModalCtx?.pending;
+  if (id === "deleteAllBkModal") return deleteAllBkPending;
+  return false;
+}
+function closeModal(id, opts = {}) {
+  if (!opts.force && isModalPending(id)) return false;
+  if (id === "tasksModal" && tasksCtx) tasksCtx.escArmed = false;
   disarmAll();
   document.getElementById(id)?.classList.remove("open");
   if (id === "welcomeModal") {
     stopWelcomeCycle();
     try { localStorage.setItem("k1tty_welcome_v2_seen", "1"); } catch {}
   }
+  return true;
 }
 
 function fmtSize(bytes) {
@@ -2719,13 +2810,74 @@ function trimTrailingLinkPunct(url) {
 }
 
 const MATH_CACHE = new Map();
+let katexLoadPromise = null;
+function hydrateRawMath(root = document) {
+  if (typeof window === "undefined" || !window.katex?.renderToString || typeof root?.querySelectorAll !== "function") return;
+  const nodes = root.querySelectorAll(".md-math.is-raw");
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    const tex = el.dataset?.tex || "";
+    if (!tex) continue;
+    const display = el.dataset?.display === "1";
+    const cacheKey = (display ? "D:" : "I:") + tex;
+    let inner = MATH_CACHE.get(cacheKey);
+    if (!inner) {
+      try {
+        inner = window.katex.renderToString(tex, {
+          displayMode: display,
+          throwOnError: false,
+          strict: "ignore",
+          trust: false,
+          output: "html",
+          maxSize: 40,
+          maxExpand: 2000,
+        });
+      } catch {
+        continue;
+      }
+      if (!inner) continue;
+      while (MATH_CACHE.size >= 1500) {
+        MATH_CACHE.delete(MATH_CACHE.keys().next().value);
+      }
+      MATH_CACHE.set(cacheKey, inner);
+    }
+    el.innerHTML = inner;
+    el.classList.remove("is-raw");
+  }
+}
+function ensureKatexLoaded() {
+  if (window.katex?.renderToString) return;
+  if (katexLoadPromise) return;
+  if (typeof document === "undefined" || !document.head || typeof document.createElement !== "function") return;
+  katexLoadPromise = new Promise((resolve) => {
+    if (!document.querySelector?.('link[href="/static/vendor/katex/katex.min.css"]')) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = "/static/vendor/katex/katex.min.css";
+      document.head.appendChild(link);
+    }
+    const script = document.createElement("script");
+    script.src = "/static/vendor/katex/katex.min.js";
+    script.async = true;
+    script.onload = () => {
+      MD_CACHE.clear();
+      mdCacheChars = 0;
+      hydrateRawMath();
+      resolve(true);
+    };
+    script.onerror = () => {
+      katexLoadPromise = null;
+      resolve(false);
+    };
+    document.head.appendChild(script);
+  });
+}
 function renderMathHTML(rawTex, display) {
   const tex = String(rawTex || "").trim();
   if (!tex) return "";
   const cacheKey = (display ? "D:" : "I:") + tex;
   let inner = MATH_CACHE.get(cacheKey);
   if (inner === undefined) {
-    inner = null;
     if (window.katex?.renderToString) {
       try {
         inner = window.katex.renderToString(tex, {
@@ -2740,11 +2892,16 @@ function renderMathHTML(rawTex, display) {
       } catch {
         inner = null;
       }
+      if (inner != null) {
+        while (MATH_CACHE.size >= 1500) {
+          MATH_CACHE.delete(MATH_CACHE.keys().next().value);
+        }
+        MATH_CACHE.set(cacheKey, inner);
+      }
+    } else {
+      inner = null;
+      ensureKatexLoaded();
     }
-    while (MATH_CACHE.size >= 1500) {
-      MATH_CACHE.delete(MATH_CACHE.keys().next().value);
-    }
-    MATH_CACHE.set(cacheKey, inner);
   }
   const cls = display ? "md-math is-display" : "md-math";
   if (inner == null) {
@@ -2761,7 +2918,7 @@ function looksLikeInlineMath(body) {
   return true;
 }
 
-const RE_INLINE_SPECIAL = /[`$\\*_~:\]]/;
+const RE_INLINE_SPECIAL = /[`$\\*_~\]]|:\/\/|:\\|~\//;
 const RE_INLINE_CODE = /``([^`\n]+?)``|`([^`\n]+?)`/g;
 const RE_ESC_DOLLAR = /\\\$/g;
 const RE_MATH_DD = /\$\$([^\n]+?)\$\$/g;
@@ -2826,7 +2983,7 @@ function fmtInline(rawLine) {
     }
   }
 
-  if (s.includes("](")) {
+  if (s.includes("](") && s.includes(")")) {
     s = s.replace(RE_MD_LINK, (full, label, angleTarget, pathTarget, stdTarget) => {
       const target = (angleTarget || pathTarget || stdTarget || "").trim();
       if (!target) return full;
@@ -2969,8 +3126,7 @@ const MD_CACHE = new Map();
 const MD_CACHE_MAX = 400;
 const MD_CACHE_MAX_CHARS = 2400000;
 let mdCacheChars = 0;
-const MD_SIMPLE_CHECK = /[#>*_~`$|\[\]\\:-]/;
-const RE_MD_OLIST_ANY = /(?:^|\n)[ \t]*\d+[.)]\s/;
+const MD_SIMPLE_CHECK = /[#>*_~`$|\[\]\\]|(?:^|\n)[ \t]*(?:[-+]\s|---|===|\d+[.)]\s)|:\/\/|:\\|~\//;
 const RE_FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})\s*([a-zA-Z0-9_+#.-]*)\s*$/;
 const RE_FENCE_INLINE = /```([a-zA-Z0-9_+-]*)\s*([^`\n]+)```/g;
 const RE_BLK_TOK = /^\x00BLK\d+\x00$/;
@@ -2986,20 +3142,34 @@ const RE_MATH_ONE_DD = /^\$\$((?:(?!\$\$)[\s\S])+)\$\$$/;
 const RE_MATH_ONE_BRK = /^\\\[((?:(?!\\\])[\s\S])+)\\\]$/;
 const RE_MATH_LANG = /^(?:math|katex)$/i;
 
-function mdCacheSet(key, val) {
+function hashCacheStr(s) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const len = s.length;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + ((i & 255) << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function mdCacheSet(key, raw, html) {
   const prev = MD_CACHE.get(key);
   if (prev !== undefined) {
-    mdCacheChars -= prev.length;
+    mdCacheChars -= prev.html.length;
     MD_CACHE.delete(key);
   }
-  const addLen = val.length;
+  const addLen = html.length;
   while (MD_CACHE.size >= MD_CACHE_MAX || (mdCacheChars + addLen > MD_CACHE_MAX_CHARS && MD_CACHE.size > 0)) {
     const oldestKey = MD_CACHE.keys().next().value;
     const oldestVal = MD_CACHE.get(oldestKey);
-    if (oldestVal !== undefined) mdCacheChars -= oldestVal.length;
+    if (oldestVal !== undefined) mdCacheChars -= oldestVal.html.length;
     MD_CACHE.delete(oldestKey);
   }
-  MD_CACHE.set(key, val);
+  MD_CACHE.set(key, { raw, html });
   mdCacheChars += addLen;
 }
 
@@ -3034,21 +3204,21 @@ function fmtMarkdown(raw) {
   if (!raw) return `<span class="empty">${esc(t("empty"))}</span>`;
   const rawStr = String(raw);
   const canCache = rawStr.length <= 18000;
-  const cacheKey = canCache ? `${CUR_LANG}\x1f${rawStr}` : "";
+  const cacheKey = canCache ? `${CUR_LANG}:${hashCacheStr(rawStr)}:${rawStr.length}` : "";
   if (canCache) {
     const cached = MD_CACHE.get(cacheKey);
-    if (cached !== undefined) {
+    if (cached !== undefined && cached.raw === rawStr) {
       MD_CACHE.delete(cacheKey);
       MD_CACHE.set(cacheKey, cached);
-      return cached;
+      return cached.html;
     }
   }
   const normalized = rawStr.includes("\x00") || rawStr.includes("\r")
     ? rawStr.replace(/\x00/g, "").replace(/\r\n?/g, "\n")
     : rawStr;
-  if (!MD_SIMPLE_CHECK.test(normalized) && !normalized.includes("+") && !RE_MD_OLIST_ANY.test(normalized)) {
+  if (!MD_SIMPLE_CHECK.test(normalized)) {
     const fast = esc(normalized);
-    if (canCache) mdCacheSet(cacheKey, fast);
+    if (canCache) mdCacheSet(cacheKey, rawStr, fast);
     return fast;
   }
 
@@ -3269,7 +3439,7 @@ function fmtMarkdown(raw) {
     joined = joined.replace(RE_BLK_STRIP, "$1");
     joined = joined.replace(RE_BLK_RESTORE, (tok, idx) => blocks[Number(idx)] ?? tok);
   }
-  if (canCache) mdCacheSet(cacheKey, joined);
+  if (canCache && ((typeof window !== "undefined" && window.katex?.renderToString) || !joined.includes("md-math is-raw"))) mdCacheSet(cacheKey, rawStr, joined);
   return joined;
 }
 
@@ -3281,20 +3451,20 @@ const RE_TOOL_QUOTED_PATH = /"([A-Za-z]:(?:\\\\|\\|\/)[^"\r\n]+)"/g;
 const RE_TOOL_BARE_PATH = /(^|[\s([{'=:])([A-Za-z]:\\[^\s<>()\[\]"'`,;*?|]+|~[\\/][^\s<>()\[\]"'`,;*?|]+)/g;
 const RE_TP_TOK = /\x00TP(\d+)\x00/g;
 
-function toolTxtCacheSet(key, val) {
+function toolTxtCacheSet(key, raw, html) {
   const prev = TOOL_TXT_CACHE.get(key);
   if (prev !== undefined) {
-    toolTxtCacheChars -= prev.length;
+    toolTxtCacheChars -= prev.html.length;
     TOOL_TXT_CACHE.delete(key);
   }
-  const addLen = val.length;
+  const addLen = html.length;
   while (TOOL_TXT_CACHE.size >= TOOL_TXT_CACHE_MAX || (toolTxtCacheChars + addLen > TOOL_TXT_CACHE_MAX_CHARS && TOOL_TXT_CACHE.size > 0)) {
     const oldestKey = TOOL_TXT_CACHE.keys().next().value;
     const oldestVal = TOOL_TXT_CACHE.get(oldestKey);
-    if (oldestVal !== undefined) toolTxtCacheChars -= oldestVal.length;
+    if (oldestVal !== undefined) toolTxtCacheChars -= oldestVal.html.length;
     TOOL_TXT_CACHE.delete(oldestKey);
   }
-  TOOL_TXT_CACHE.set(key, val);
+  TOOL_TXT_CACHE.set(key, { raw, html });
   toolTxtCacheChars += addLen;
 }
 
@@ -3302,19 +3472,20 @@ function fmtToolText(raw) {
   if (!raw) return `<span class="empty">${esc(t("empty"))}</span>`;
   const rawStr = String(raw);
   let s = rawStr.includes("\x00") ? rawStr.replace(/\x00/g, "") : rawStr;
-  if (s.length > 40000) return esc(s);
-  const hasFile = s.includes("://") && RE_FILE_URL_TEST.test(s);
-  const hasQuotedPath = s.includes('"') && (s.includes(":\\") || s.includes(":/"));
-  const hasPath = s.includes(":\\") || s.includes("~/") || s.includes("~\\");
-  if (!hasFile && !hasQuotedPath && !hasPath) return esc(s);
-  const canCache = s.length <= 18000;
-  const cacheKey = canCache ? `${CUR_LANG}\x1f${s}` : "";
+  const origS = s;
+  if (origS.length > 40000) return esc(origS);
+  const hasFile = origS.includes("://") && RE_FILE_URL_TEST.test(origS);
+  const hasQuotedPath = origS.includes('"') && (origS.includes(":\\") || origS.includes(":/"));
+  const hasPath = origS.includes(":\\") || origS.includes("~/") || origS.includes("~\\");
+  if (!hasFile && !hasQuotedPath && !hasPath) return esc(origS);
+  const canCache = origS.length <= 18000;
+  const cacheKey = canCache ? `${CUR_LANG}:${hashCacheStr(origS)}:${origS.length}` : "";
   if (canCache) {
     const cached = TOOL_TXT_CACHE.get(cacheKey);
-    if (cached !== undefined) {
+    if (cached !== undefined && cached.raw === origS) {
       TOOL_TXT_CACHE.delete(cacheKey);
       TOOL_TXT_CACHE.set(cacheKey, cached);
-      return cached;
+      return cached.html;
     }
   }
   const tokens = [];
@@ -3355,7 +3526,7 @@ function fmtToolText(raw) {
 
   s = esc(s);
   const result = tokens.length ? s.replace(RE_TP_TOK, (tok, idx) => tokens[Number(idx)] ?? tok) : s;
-  if (canCache) toolTxtCacheSet(cacheKey, result);
+  if (canCache) toolTxtCacheSet(cacheKey, origS, result);
   return result;
 }
 
@@ -3829,9 +4000,13 @@ let sidebarRowKeys = [];
 const sidebarRowElMap = new Map();
 const convByKeyMap = new Map();
 const convChildrenByKeyMap = new Map();
+let cachedTreeRootsAll = [];
+const cachedTreeRootsByProv = new Map();
+const cachedTreeChildrenMap = new Map();
 let cachedConvsRef = null;
 let cachedConvsLen = -1;
 let cachedConvsHash = 0;
+let cachedProvCounts = null;
 
 function ensureConvIndex() {
   const convs = STATE.allConvs;
@@ -3840,6 +4015,11 @@ function ensureConvIndex() {
   cachedConvsLen = convs.length;
   convByKeyMap.clear();
   convChildrenByKeyMap.clear();
+  cachedTreeRootsAll = [];
+  cachedTreeRootsByProv.clear();
+  cachedTreeChildrenMap.clear();
+  const provCounts = { all: convs.length };
+  for (const pid of PROV_ORDER) provCounts[pid] = 0;
   let h = 0x811c9dc5;
   const mixStr = (str) => {
     if (!str) return;
@@ -3852,6 +4032,7 @@ function ensureConvIndex() {
   };
   for (let i = 0; i < convs.length; i++) {
     const c = convs[i];
+    provCounts[c.provider] = (provCounts[c.provider] || 0) + 1;
     const key = c.__k1ttyKey || `${c.provider}:${c.id}`;
     c.__k1ttyKey = key;
     c.__k1ttyMtimeTs = Number(c.mtime_ts) || 0;
@@ -3876,7 +4057,56 @@ function ensureConvIndex() {
     h ^= (Number(c.size) || 0) ^ c.__k1ttyMtimeTs ^ (c.is_subagent ? 1 : 0);
     h = Math.imul(h, 0x01000193);
   }
+  const parentOf = new Map();
+  for (let i = 0; i < convs.length; i++) {
+    const c = convs[i];
+    const key = c.__k1ttyKey;
+    const pkey = c.parent_id ? `${c.provider}:${c.parent_id}` : "";
+    if (pkey && pkey !== key && convByKeyMap.has(pkey)) {
+      parentOf.set(key, pkey);
+    }
+  }
+  for (let i = 0; i < convs.length; i++) {
+    const c = convs[i];
+    const key = c.__k1ttyKey;
+    let pkey = parentOf.get(key);
+    if (pkey) {
+      let cur = pkey;
+      const seen = new Set([key]);
+      let cyclic = false;
+      while (cur) {
+        if (seen.has(cur)) {
+          cyclic = true;
+          break;
+        }
+        seen.add(cur);
+        cur = parentOf.get(cur);
+      }
+      if (cyclic) pkey = "";
+    }
+    if (pkey) {
+      let arr = cachedTreeChildrenMap.get(pkey);
+      if (!arr) {
+        arr = [];
+        cachedTreeChildrenMap.set(pkey, arr);
+      }
+      arr.push(c);
+    } else {
+      cachedTreeRootsAll.push(c);
+      let provRoots = cachedTreeRootsByProv.get(c.provider);
+      if (!provRoots) {
+        provRoots = [];
+        cachedTreeRootsByProv.set(c.provider, provRoots);
+      }
+      provRoots.push(c);
+    }
+  }
+  const byMtimeDesc = (a, b) => b.__k1ttyMtimeTs - a.__k1ttyMtimeTs;
+  cachedTreeRootsAll.sort(byMtimeDesc);
+  for (const arr of cachedTreeRootsByProv.values()) arr.sort(byMtimeDesc);
+  for (const arr of cachedTreeChildrenMap.values()) arr.sort(byMtimeDesc);
   cachedConvsHash = h >>> 0;
+  cachedProvCounts = provCounts;
 }
 
 function findConvByKey(provider, cid) {
@@ -3973,7 +4203,7 @@ function convRowHTML(entry, ctx) {
   const key = c.__k1ttyKey || `${c.provider}:${c.id}`;
   const isAct = key === ctx.activeKey;
   const isSel = multiSelectMode && selectedConvKeys.has(key);
-  const pinIco = ctx.pinnedKeys.has(c) ? ico("pin", "conv-pin-ico") : "";
+  const pinIco = pinnedSet.has(key) ? ico("pin", "conv-pin-ico") : "";
   const isSub = !!c.is_subagent;
   const subTag = isSub ? `<span class="conv-agent-tag">${esc(t("subagent_tag"))}</span>` : "";
   const parentName = c.parent_title || c.parent_id || "";
@@ -4073,19 +4303,22 @@ function computeSidebarFingerprint(rawQ) {
 let sidebarActiveRowEl = null;
 
 function renderSidebar() {
-  const counts = { all: STATE.allConvs.length };
-  for (const pid of PROV_ORDER) counts[pid] = 0;
-  for (const c of STATE.allConvs) counts[c.provider] = (counts[c.provider] || 0) + 1;
+  ensureConvIndex();
+  const counts = cachedProvCounts || { all: STATE.allConvs.length };
   for (const [k, v] of Object.entries(counts)) {
     const el = $("#cnt-" + k);
-    if (el) el.textContent = v;
+    if (el) {
+      const next = String(v);
+      if (el.textContent !== next) el.textContent = next;
+    }
   }
 
   const box = $("#convList");
   const rawQ = STATE.searchQuery.trim();
   const q = rawQ.toLowerCase();
   const queryKey = `${fullTextMode ? 1 : 0}\x1f${STATE.filterProv}\x1f${rawQ}`;
-  if (box.__k1ttyQuery !== queryKey) {
+  const queryChanged = box.__k1ttyQuery !== queryKey;
+  if (queryChanged) {
     box.__k1ttyQuery = queryKey;
     sidebarRendered = 0;
   }
@@ -4120,115 +4353,87 @@ function renderSidebar() {
     renderSidebarRows(box, hits, convHitRowHTML, { activeKey, actTip, rawQ }, (r) => `${r.provider}:${r.cid}`);
     syncSidebarSelection();
     syncBatchBar();
-    convListScrollbar?.update();
+    if (queryChanged && typeof convListScrollbar?.reset === "function") convListScrollbar.reset();
+    else convListScrollbar?.update();
     maybeAppendSidebarRows();
-    return;
-  }
-
-  ensureConvIndex();
-  const subTagLower = t("subagent_tag").toLowerCase();
-  const subTagMatchesQ = !!q && (subTagLower.includes(q) || "subagent".includes(q));
-  const list = [];
-  for (let i = 0; i < STATE.allConvs.length; i++) {
-    const c = STATE.allConvs[i];
-    if (STATE.filterProv !== "all" && c.provider !== STATE.filterProv) continue;
-    if (q) {
-      const hay = c.__k1ttySearch !== undefined
-        ? c.__k1ttySearch
-        : (c.__k1ttySearch = `${c.title || ""}\x1f${c.subtitle || ""}\x1f${c.id || ""}\x1f${c.parent_title || ""}\x1f${c.parent_id || ""}\x1f${c.agent_type || ""}`.toLowerCase());
-      if (!hay.includes(q) && !(c.is_subagent && subTagMatchesQ)) continue;
-    }
-    list.push(c);
-  }
-
-  const pinnedKeys = new Set();
-  for (let i = 0; i < list.length; i++) {
-    const c = list[i];
-    if (pinnedSet.has(c.__k1ttyKey || `${c.provider}:${c.id}`)) pinnedKeys.add(c);
-  }
-  const sortConvs = (a, b) => {
-    const pa = pinnedKeys.has(a) ? 1 : 0;
-    const pb = pinnedKeys.has(b) ? 1 : 0;
-    if (pa !== pb) return pb - pa;
-    return (b.__k1ttyMtimeTs ?? (Number(b.mtime_ts) || 0)) - (a.__k1ttyMtimeTs ?? (Number(a.mtime_ts) || 0));
-  };
-
-  if (!list.length) {
-    setConvListEmpty(box, t("no_dialogs"));
-    syncBatchBar();
     return;
   }
 
   let rows;
   if (q) {
+    const subTagLower = t("subagent_tag").toLowerCase();
+    const subTagMatchesQ = subTagLower.includes(q) || "subagent".includes(q);
+    const list = [];
+    for (let i = 0; i < STATE.allConvs.length; i++) {
+      const c = STATE.allConvs[i];
+      if (STATE.filterProv !== "all" && c.provider !== STATE.filterProv) continue;
+      const hay = c.__k1ttySearch !== undefined
+        ? c.__k1ttySearch
+        : (c.__k1ttySearch = `${c.title || ""}\x1f${c.subtitle || ""}\x1f${c.id || ""}\x1f${c.parent_title || ""}\x1f${c.parent_id || ""}\x1f${c.agent_type || ""}`.toLowerCase());
+      if (!hay.includes(q) && !(c.is_subagent && subTagMatchesQ)) continue;
+      list.push(c);
+    }
+    if (!list.length) {
+      setConvListEmpty(box, t("no_dialogs"));
+      syncBatchBar();
+      return;
+    }
+    const sortConvs = (a, b) => {
+      const pa = pinnedSet.has(a.__k1ttyKey || `${a.provider}:${a.id}`) ? 1 : 0;
+      const pb = pinnedSet.has(b.__k1ttyKey || `${b.provider}:${b.id}`) ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      return (b.__k1ttyMtimeTs ?? (Number(b.mtime_ts) || 0)) - (a.__k1ttyMtimeTs ?? (Number(a.mtime_ts) || 0));
+    };
     list.sort(sortConvs);
     rows = list.map((conv) => ({ conv, depth: 0, childCount: 0, expanded: false, flatSearch: true }));
   } else {
-    const byKey = new Map();
-    for (let i = 0; i < list.length; i++) {
-      const c = list[i];
-      byKey.set(c.__k1ttyKey || `${c.provider}:${c.id}`, c);
+    const baseRoots = STATE.filterProv === "all"
+      ? cachedTreeRootsAll
+      : (cachedTreeRootsByProv.get(STATE.filterProv) || []);
+    if (!baseRoots.length) {
+      setConvListEmpty(box, t("no_dialogs"));
+      syncBatchBar();
+      return;
     }
-    const parentOf = new Map();
-    for (let i = 0; i < list.length; i++) {
-      const c = list[i];
-      const key = c.__k1ttyKey || `${c.provider}:${c.id}`;
-      const pkey = c.parent_id ? `${c.provider}:${c.parent_id}` : "";
-      if (pkey && pkey !== key && byKey.has(pkey)) {
-        parentOf.set(key, pkey);
-      }
-    }
-    const childrenMap = new Map();
-    const roots = [];
-    for (let i = 0; i < list.length; i++) {
-      const c = list[i];
-      const key = c.__k1ttyKey || `${c.provider}:${c.id}`;
-      let pkey = parentOf.get(key);
-      if (pkey) {
-        let cur = pkey;
-        const seen = new Set([key]);
-        let cyclic = false;
-        while (cur) {
-          if (seen.has(cur)) {
-            cyclic = true;
-            break;
+    const orderWithPins = (arr) => {
+      if (!pinnedSet.size || arr.length <= 1) return arr;
+      let pinned = null;
+      let rest = null;
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (pinnedSet.has(item.__k1ttyKey)) {
+          if (!pinned) {
+            pinned = [];
+            rest = arr.slice(0, i);
           }
-          seen.add(cur);
-          cur = parentOf.get(cur);
+          pinned.push(item);
+        } else if (rest) {
+          rest.push(item);
         }
-        if (cyclic) pkey = "";
       }
-      if (pkey) {
-        let arr = childrenMap.get(pkey);
-        if (!arr) {
-          arr = [];
-          childrenMap.set(pkey, arr);
-        }
-        arr.push(c);
-      } else {
-        roots.push(c);
-      }
-    }
-    roots.sort(sortConvs);
-    for (const arr of childrenMap.values()) arr.sort(sortConvs);
+      return pinned ? pinned.concat(rest) : arr;
+    };
+    const roots = orderWithPins(baseRoots);
     rows = [];
     const emit = (conv, depth) => {
       const key = conv.__k1ttyKey || `${conv.provider}:${conv.id}`;
-      const kids = childrenMap.get(key);
-      const childCount = kids ? kids.length : 0;
+      const rawKids = cachedTreeChildrenMap.get(key);
+      const childCount = rawKids ? rawKids.length : 0;
       const expanded = childCount > 0 && expandedConvTrees.has(key);
       rows.push({ conv, depth, childCount, expanded, flatSearch: false });
       if (expanded) {
+        const kids = orderWithPins(rawKids);
         for (let k = 0; k < childCount; k++) emit(kids[k], depth + 1);
       }
     };
     for (let r = 0; r < roots.length; r++) emit(roots[r], 0);
   }
 
-  renderSidebarRows(box, rows, convRowHTML, { activeKey, actTip, pinnedKeys }, (entry) => entry.conv.__k1ttyKey || `${entry.conv.provider}:${entry.conv.id}`);
+  renderSidebarRows(box, rows, convRowHTML, { activeKey, actTip }, (entry) => entry.conv.__k1ttyKey || `${entry.conv.provider}:${entry.conv.id}`);
   syncSidebarSelection();
   syncBatchBar();
-  convListScrollbar?.update();
+  if (queryChanged && typeof convListScrollbar?.reset === "function") convListScrollbar.reset();
+  else convListScrollbar?.update();
   maybeAppendSidebarRows();
 }
 
@@ -4612,6 +4817,7 @@ function showOverview() {
   $("#threadFindBtn")?.classList.add("hidden");
   closeThreadSearch();
   $("#threadLockBtn").classList.add("hidden");
+  $("#threadTasksBtn")?.classList.add("hidden");
   $("#threadNoticesBtn").classList.add("hidden");
   $("#threadProvBadge").classList.add("hidden");
   $("#toggleSysBtn").classList.add("hidden");
@@ -4740,7 +4946,10 @@ function updateSidebarProviderCounts() {
   }
   for (const [k, v] of Object.entries(counts)) {
     const el = $("#cnt-" + k);
-    if (el) el.textContent = v;
+    if (el) {
+      const next = String(v);
+      if (el.textContent !== next) el.textContent = next;
+    }
   }
 }
 
@@ -4763,6 +4972,7 @@ async function executeDeleteConv(provider, cid, rowEl) {
     STATE.allConvs = STATE.allConvs.filter((c) => !(c.provider === provider && c.id === cid));
     pinnedSet.delete(convKey);
     selectedConvKeys.delete(convKey);
+    sidebarRowElMap.delete(convKey);
 
     const reduced = document.documentElement?.dataset.motion === "reduced";
     if (targetRow && targetRow.isConnected && !reduced && typeof window !== "undefined" && typeof requestAnimationFrame === "function") {
@@ -4798,6 +5008,12 @@ async function executeDeleteConv(provider, cid, rowEl) {
     } else if (!STATE.active) {
       renderOverview();
     }
+    rpc("backups_summary", "all", {}).then((bk) => {
+      if (bk) {
+        STATE.backupsSummary = bk;
+        if (!STATE.active) renderOverview();
+      }
+    }).catch(() => {});
 
     toast(
       t("toast_conv_deleted"),
@@ -4809,8 +5025,9 @@ async function executeDeleteConv(provider, cid, rowEl) {
             const rr = await rpc("restore", provider, { backup_dir: bdir, confirm: true });
             await waitJob(rr.job_id);
             toast(t("toast_conv_restored"), "ok");
-            await refreshAll(true);
-            openThread(provider, cid, { preserveSys: false });
+            const pRefresh = refreshAll(true);
+            await openThread(provider, cid, { preserveSys: false });
+            pRefresh.catch(() => {});
           } catch (e) {
             toast(e.message, "err");
           }
@@ -4915,6 +5132,7 @@ function hydrateToolBlock(el, { highlight = true } = {}) {
   const isThinking = isThinkingItem(it) || body.classList.contains("is-markdown");
   const rawText = el.__k1ttyFullText ?? it.text ?? "";
   const truncated = el.__k1ttyFullText == null && (it.text_truncated === true || rawText.length > DISPLAY_TRUNC_LIMIT);
+  if (typeof removeBlockFindHighlights === "function") removeBlockFindHighlights(el);
   if (truncated) {
     const preview = isThinking
       ? sliceMarkdownPreview(rawText, TOOL_PREVIEW_CHARS)
@@ -4935,7 +5153,7 @@ function hydrateToolBlock(el, { highlight = true } = {}) {
   if (highlight && typeof applyThreadSearchHighlights === "function") {
     const findBar = $("#threadSearchBar");
     if (findBar && !findBar.classList.contains("hidden")) {
-      applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl);
+      applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl, block);
     }
   }
 }
@@ -4984,6 +5202,7 @@ async function expandFullBlock(btn) {
     if (!block.isConnected || STATE.active !== activeCtx) return;
   }
   const isMarkdown = !isTool || body.classList.contains("is-markdown") || isThinkingItem(it);
+  if (typeof removeBlockFindHighlights === "function") removeBlockFindHighlights(block);
   if (fullText.length > LARGE_PLAIN_LIMIT) {
     body.innerHTML = `<pre class="md-large-plain">${esc(fullText)}</pre>`;
   } else {
@@ -4995,7 +5214,7 @@ async function expandFullBlock(btn) {
   if (typeof applyThreadSearchHighlights === "function") {
     const findBar = $("#threadSearchBar");
     if (findBar && !findBar.classList.contains("hidden")) {
-      applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl);
+      applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl, block);
     }
   }
   feedScrollbar?.update();
@@ -5003,22 +5222,29 @@ async function expandFullBlock(btn) {
 
 function hydrateClampedBody(block, { expand = false } = {}) {
   if (!block) return false;
-  const body = block.querySelector(".msg-body[data-clamped-preview]");
-  if (!body) return false;
-  body.removeAttribute("data-clamped-preview");
-  const it = block.__k1ttyItem;
-  const fullText = block.__k1ttyFullText ?? it?.text ?? "";
-  if (fullText) {
-    body.innerHTML = fullText.length > LARGE_PLAIN_LIMIT
-      ? `<pre class="md-large-plain">${esc(fullText)}</pre>`
-      : fmtMarkdown(fullText);
+  let hydrated = false;
+  const previewBody = block.querySelector(".msg-body[data-clamped-preview]");
+  if (previewBody) {
+    previewBody.removeAttribute("data-clamped-preview");
+    const it = block.__k1ttyItem;
+    const fullText = block.__k1ttyFullText ?? it?.text ?? "";
+    if (fullText) {
+      if (typeof removeBlockFindHighlights === "function") removeBlockFindHighlights(block);
+      previewBody.innerHTML = fullText.length > LARGE_PLAIN_LIMIT
+        ? `<pre class="md-large-plain">${esc(fullText)}</pre>`
+        : fmtMarkdown(fullText);
+    }
+    hydrated = true;
   }
   if (expand) {
-    body.classList.remove("clamped");
-    const clampBtn = block.querySelector('[data-act="clamp"]');
-    if (clampBtn) clampBtn.innerHTML = `${ico("chev-up")}<span>${esc(t("collapse"))}</span>`;
+    const clampedBody = previewBody || block.querySelector(".msg-body.clamped");
+    if (clampedBody) {
+      clampedBody.classList.remove("clamped");
+      const clampBtn = block.querySelector('[data-act="clamp"]');
+      if (clampBtn) clampBtn.innerHTML = `${ico("chev-up")}<span>${esc(t("collapse"))}</span>`;
+    }
   }
-  return true;
+  return hydrated;
 }
 
 function renderItemHTML(it, provId) {
@@ -5193,7 +5419,7 @@ function syncInspectorSections() {
   const ctxShow = (!!tokPill && !tokPill.classList.contains("hidden")) || (!!slimBtn && !slimBtn.classList.contains("hidden"));
   if (ctxSec) ctxSec.classList.toggle("hidden", !ctxShow);
 
-  const actIds = ["#threadNoticesBtn", "#threadLockBtn", "#threadConvertBtn", "#threadExportBtn", "#threadBackupsBtn"];
+  const actIds = ["#threadTasksBtn", "#threadNoticesBtn", "#threadLockBtn", "#threadConvertBtn", "#threadExportBtn", "#threadBackupsBtn"];
   const actSec = $("#inspActionsSec");
   if (actSec) {
     const anyAct = actIds.some((sel) => {
@@ -5658,7 +5884,7 @@ $("#subagentBanner")?.addEventListener("click", (ev) => {
   if (ev.target.closest("[data-toggle-sublist]")) {
     subagentDrawerOpen = !subagentDrawerOpen;
     const activeConv = STATE.active
-      ? STATE.allConvs.find((c) => c.provider === STATE.active.provider && c.id === STATE.active.id)
+      ? findConvByKey(STATE.active.provider, STATE.active.id)
       : null;
     renderSubagentBanner(activeConv || null);
     return;
@@ -6001,9 +6227,9 @@ function animateTranscriptEntry() {
   transcriptEntryAnimation?.cancel();
   transcriptEntryAnimation = null;
   if (document.documentElement?.dataset.motion === "reduced") return;
-  const scroll = $("#feedScroll");
-  if (typeof scroll?.animate !== "function") return;
-  const animation = scroll.animate([
+  const target = $(".feed-inner") || $("#feedScroll");
+  if (typeof target?.animate !== "function") return;
+  const animation = target.animate([
     { opacity: 0.01, transform: "translateY(7px)" },
     { opacity: 1, transform: "translateY(0)" },
   ], { duration: 210, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
@@ -6149,7 +6375,7 @@ function restoreTranscriptAnchor(anchor, { settle = false, token = null, context
   }
 }
 
-async function commitThreadTranscript(token, turns, hasMore, { preserve = false, scrollMode } = {}) {
+async function commitThreadTranscript(token, turns, hasMore, { preserve = false, scrollMode, skipFindHighlights = false } = {}) {
   if (token !== STATE.loadingThreadToken) return false;
   const context = STATE.active;
   const language = CUR_LANG;
@@ -6250,7 +6476,7 @@ async function commitThreadTranscript(token, turns, hasMore, { preserve = false,
   flushPendingBatch();
   if (!current()) return false;
    
-  if (CUR_LANG !== language) return commitThreadTranscript(token, turns, hasMore, { preserve });
+  if (CUR_LANG !== language) return commitThreadTranscript(token, turns, hasMore, { preserve, scrollMode, skipFindHighlights });
   if (!items.length) {
     template.innerHTML = (typeof turns === "string" && turns) || `<div class="list-empty">${esc(t("no_messages"))}</div>`;
     nextRows.push(...template.content.children);
@@ -6260,7 +6486,7 @@ async function commitThreadTranscript(token, turns, hasMore, { preserve = false,
   for (const { old, next } of stateTransfers) {
     if (old.querySelector("details[open]")) {
       next.querySelector("details")?.setAttribute("open", "");
-      if (typeof hydrateToolBlock === "function") hydrateToolBlock(next);
+      if (typeof hydrateToolBlock === "function") hydrateToolBlock(next, { highlight: false });
     }
     if (old.querySelector(".clamp-bar") && !old.querySelector(".msg-body.clamped")) {
       if (typeof hydrateClampedBody === "function") hydrateClampedBody(next);
@@ -6294,7 +6520,17 @@ async function commitThreadTranscript(token, turns, hasMore, { preserve = false,
   for (const next of nextRows) {
     if (next.dataset?.key) feedRowMap.set(next.dataset.key, next);
   }
-  if (typeof applyThreadSearchHighlights === "function") {
+  if (typeof activeFindEl !== "undefined" && activeFindEl) {
+    const remapped = activeFindEl.dataset?.key ? (feedRowMap.get(activeFindEl.dataset.key) || null) : null;
+    if (remapped) {
+      activeFindEl = remapped;
+      activeFindEl.classList.add("find-active");
+    } else {
+      activeFindEl = null;
+    }
+  }
+  if (typeof window !== "undefined" && window.katex?.renderToString && feed.querySelector?.(".md-math.is-raw")) hydrateRawMath(feed);
+  if (!skipFindHighlights && typeof applyThreadSearchHighlights === "function") {
     const findBar = $("#threadSearchBar");
     if (findBar && !findBar.classList.contains("hidden")) {
       applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl);
@@ -6308,8 +6544,11 @@ async function commitThreadTranscript(token, turns, hasMore, { preserve = false,
   } else if (resolvedScroll === "bottom") {
     scrollFeedToBottom(token, context);
   }
+  if (typeof feedScrollbar !== "undefined") {
+    if (typeof feedScrollbar?.reset === "function") feedScrollbar.reset();
+    else feedScrollbar?.update();
+  }
   updateScrollBtn();
-  if (typeof feedScrollbar !== "undefined") feedScrollbar?.update();
   if (STATE.active) STATE.active.hasRendered = true;
   if (typeof syncMsgSelectDom === "function") syncMsgSelectDom();
   if (typeof updateThreadSelectBtn === "function") updateThreadSelectBtn();
@@ -6362,11 +6601,11 @@ function rememberTranscript(context, showSys, response) {
   }
 }
 
-async function applyTranscriptResponse(response, { preserve = false, showSys = STATE.showSys, scrollMode, windowKey } = {}) {
+async function applyTranscriptResponse(response, { preserve = false, showSys = STATE.showSys, scrollMode, windowKey, skipFindHighlights = false } = {}) {
   const active = STATE.active;
   const token = STATE.loadingThreadToken;
   if (!active) return false;
-  if (!await commitThreadTranscript(token, response.turns || [], !!response.has_more, { preserve, scrollMode })) return false;
+  if (!await commitThreadTranscript(token, response.turns || [], !!response.has_more, { preserve, scrollMode, skipFindHighlights })) return false;
   if (active !== STATE.active || token !== STATE.loadingThreadToken) return false;
   STATE.cursor = response.cursor;
   STATE.loadedMsgs = response.page_msgs || 0;
@@ -6403,7 +6642,7 @@ async function refreshCurrentTranscript({ filterOnly = false, force = false } = 
   const wasAtBottom = !!(context.hasRendered && !context.hasNewer && sc && (sc.scrollHeight - sc.scrollTop - sc.clientHeight) <= 140);
   const showSys = STATE.showSys;
   const previouslyShown = context.renderedShowSys ?? showSys;
-  const targetMessages = Math.max(80, STATE.loadedMsgs || 0);
+  const targetMessages = Math.max(45, STATE.loadedMsgs || 0);
   const token = ++STATE.loadingThreadToken;
   const cached = filterOnly ? context.transcriptCache?.get(showSys) : null;
   if (!filterOnly) context.transcriptCache?.clear();
@@ -6472,6 +6711,7 @@ async function openThread(provider, cid, { preserveSys = true } = {}) {
   $("#overviewPane").classList.add("hidden");
   $("#chatWrap").classList.remove("hidden");
   document.body.classList.add("view-chat");
+  overviewScrollbar?.update();
   $("#backupBanner").classList.add("hidden");
   subagentDrawerOpen = false;
   if (expandConvAncestors(provider, cid)) renderSidebar();
@@ -6525,11 +6765,12 @@ async function openThread(provider, cid, { preserveSys = true } = {}) {
   };
 
   if (cachedResp) {
+    const freshPromise = rpc("entries", provider, { cid, limit: 45, include_tools: showSysAtOpen });
+    freshPromise.catch(() => {});
     const applied = await applyTranscriptResponse(cachedResp, { preserve: false, showSys: showSysAtOpen, scrollMode: "bottom" });
     if (!applied || token !== STATE.loadingThreadToken || STATE.active?.provider !== provider || STATE.active?.id !== cid) return;
     triggerStats();
-    try {
-      const fresh = await rpc("entries", provider, { cid, limit: 45, include_tools: showSysAtOpen });
+    freshPromise.then(async (fresh) => {
       if (token !== STATE.loadingThreadToken || STATE.active?.provider !== provider || STATE.active?.id !== cid) return;
       if (STATE.showSys !== showSysAtOpen || transcriptMutationPending({ provider, cid })) return;
       setThreadCache(provider, cid, showSysAtOpen, fresh);
@@ -6542,7 +6783,7 @@ async function openThread(provider, cid, { preserveSys = true } = {}) {
           scrollMode: atBot && !fresh.has_newer ? "bottom" : undefined,
         });
       }
-    } catch {}
+    }).catch(() => {});
     return;
   }
 
@@ -6591,6 +6832,7 @@ async function openBackupResearch(provider, backupDir, backupName, title, { pres
   $("#overviewPane").classList.add("hidden");
   $("#chatWrap").classList.remove("hidden");
   document.body.classList.add("view-chat");
+  overviewScrollbar?.update();
   $("#backupBanner").classList.remove("hidden");
   $("#subagentBanner")?.classList.add("hidden");
   $("#backupBannerName").textContent = backupName || "";
@@ -6610,6 +6852,7 @@ async function openBackupResearch(provider, backupDir, backupName, title, { pres
   $("#threadFindBtn")?.classList.add("hidden");
   closeThreadSearch();
   $("#threadLockBtn").classList.add("hidden");
+  $("#threadTasksBtn")?.classList.add("hidden");
   $("#threadNoticesBtn").classList.add("hidden");
   $("#threadSelectBtn")?.classList.add("hidden");
   exitMsgSelectMode();
@@ -6758,9 +7001,7 @@ async function loadMore() {
         sliceStart = transcriptClock();
         sliceCount = 0;
       }
-      const existingRow = feedRowMap.get(String(item.key));
-      if (existingRow) {
-        newRows.push(existingRow);
+      if (feedRowMap.has(String(item.key))) {
         continue;
       }
       sliceCount++;
@@ -6773,7 +7014,6 @@ async function loadMore() {
     const prevHeight = scroll ? scroll.scrollHeight : 0;
     const prevTop = scroll ? scroll.scrollTop : 0;
     if (scroll?.style) scroll.style.overflowAnchor = "none";
-    const firstChild = feed.firstElementChild;
     if (resolvedNewRows.length) {
       if (typeof document.createDocumentFragment === "function") {
         const frag = document.createDocumentFragment();
@@ -6782,22 +7022,25 @@ async function loadMore() {
           frag.appendChild(next);
           if (next.dataset?.key) feedRowMap.set(next.dataset.key, next);
         }
-        feed.insertBefore(frag, firstChild);
+        feed.insertBefore(frag, feed.firstElementChild);
       } else {
-        for (let i = 0; i < resolvedNewRows.length; i++) {
+        let anchor = feed.firstElementChild;
+        for (let i = resolvedNewRows.length - 1; i >= 0; i--) {
           const next = resolvedNewRows[i];
-          feed.insertBefore(next, firstChild);
+          feed.insertBefore(next, anchor);
+          anchor = next;
           if (next.dataset?.key) feedRowMap.set(next.dataset.key, next);
         }
       }
-      if (typeof syncMsgSelectDom === "function") syncMsgSelectDom();
+      if (typeof window !== "undefined" && window.katex?.renderToString && feed.querySelector?.(".md-math.is-raw")) hydrateRawMath(feed);
     }
     renderMoreBar(!!r.has_more);
     const addedHeight = scroll ? scroll.scrollHeight - prevHeight : 0;
     let turns = [...newTurns, ...(context.lastTurns || [])];
     let loadedCount = STATE.loadedMsgs + (r.page_msgs || 0);
-    if (typeof document.createDocumentFragment === "function" && feed.children.length > 220) {
-      while (feed.children.length > 180) {
+    const trimCap = Math.max(180, resolvedNewRows.length + 40);
+    if (typeof document.createDocumentFragment === "function" && feed.children.length > trimCap + 40) {
+      while (feed.children.length > trimCap) {
         const last = feed.lastElementChild;
         if (!last) break;
         const k = last.dataset?.key;
@@ -6828,8 +7071,14 @@ async function loadMore() {
       context.hasNewer = true;
       if (typeof renderNewerBar === "function") renderNewerBar(true);
     }
+    if (typeof syncMsgSelectDom === "function") syncMsgSelectDom();
+    if (typeof activeFindEl !== "undefined" && activeFindEl && !activeFindEl.isConnected) {
+      activeFindEl = null;
+    }
     if (scroll) {
-      scroll.scrollTop = prevTop + addedHeight;
+      const nextTop = prevTop + addedHeight;
+      const maxTop = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      scroll.scrollTop = Math.max(0, Math.min(maxTop, nextTop));
       const restoreAnchor = () => {
         if (scroll.style && STATE.active === context && !context.loading) scroll.style.overflowAnchor = "";
       };
@@ -6849,7 +7098,10 @@ async function loadMore() {
     context.totalLabel = /^загружено:/.test(r.total_label || "") ? `загружено: ${STATE.loadedMsgs}` : (r.total_label || context.totalLabel || "");
     context.transcriptCache?.clear();
     rememberTranscript(context, showSys, { ...r, has_newer: !!context.hasNewer, total_label: context.totalLabel, page_msgs: STATE.loadedMsgs, turns: context.lastTurns });
-    if (typeof feedScrollbar !== "undefined") feedScrollbar?.update();
+    if (typeof feedScrollbar !== "undefined") {
+      if (typeof feedScrollbar?.reset === "function") feedScrollbar.reset();
+      else feedScrollbar?.update();
+    }
     updateScrollBtn();
   } catch (e) {
     if (token !== STATE.loadingThreadToken || STATE.active !== context) return;
@@ -6889,10 +7141,21 @@ const drawerTgTrackEl = $(".drawer-tg-track");
 for (const evName of ["wheel", "pointerdown", "touchstart", "keydown"]) {
   feedScrollEl?.addEventListener(evName, cancelBottomSettle, { passive: true });
 }
+function setThemeCatPaused(paused) {
+  const dock = document.getElementById("themeCatDock");
+  if (dock && (paused ? !dock.hidden : dock.classList.contains("is-paused"))) {
+    dock.classList.toggle("is-paused", paused);
+  }
+  const backdrop = document.getElementById("themeCatBackdrop");
+  if (backdrop && (paused ? !backdrop.hidden : backdrop.classList.contains("is-paused"))) {
+    backdrop.classList.toggle("is-paused", paused);
+  }
+}
 feedScrollEl?.addEventListener("scroll", () => {
   if (!feedIsScrolling) {
     feedIsScrolling = true;
     chatFeedEl?.classList.add("is-scrolling");
+    setThemeCatPaused(true);
     drawerTgTrackEl?.classList.add("is-paused");
   }
   if (scrollIdleTimer) clearTimeout(scrollIdleTimer);
@@ -6900,6 +7163,7 @@ feedScrollEl?.addEventListener("scroll", () => {
     scrollIdleTimer = 0;
     feedIsScrolling = false;
     chatFeedEl?.classList.remove("is-scrolling");
+    setThemeCatPaused(false);
     drawerTgTrackEl?.classList.remove("is-paused");
     updateScrollBtn();
     feedScrollbar?.update?.();
@@ -6941,7 +7205,17 @@ $("#scrollBottomBtn").onclick = () => {
 
 let editCtx = null;
 const EDIT_DRAFTS = new Map();
+const EDIT_DRAFTS_MAX = 20;
 let editStatsRaf = 0;
+
+function countLines(str) {
+  if (!str) return 0;
+  let count = 1;
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
 
 function editDraftKey(ctx) {
   return ctx ? `${ctx.provider}:${ctx.cid}:${ctx.key}` : "";
@@ -6975,7 +7249,7 @@ function setEditTab(tab) {
   if (isPrev) {
     const val = ta.value;
     prev.innerHTML = val.trim()
-      ? fmtMarkdown(val)
+      ? (val.length > LARGE_PLAIN_LIMIT ? `<pre class="md-large-plain">${esc(val)}</pre>` : fmtMarkdown(val))
       : `<div class="list-empty">${esc(t("edit_preview_empty"))}</div>`;
   } else if (isDiff && diffEl) {
     renderEditDiff(editCtx?.originalText ?? "", ta.value, diffEl);
@@ -6998,7 +7272,7 @@ function renderEditDiff(oldText, newText, container) {
   const ma = a.slice(prefix, a.length - suffix);
   const mb = b.slice(prefix, b.length - suffix);
   const ops = [];
-  for (let i = Math.max(0, prefix - 2); i < prefix; i++) ops.push({ type: "eq", ln: i + 1, text: a[i] });
+  for (let i = Math.max(0, prefix - 3); i < prefix; i++) ops.push({ type: "eq", ln: i + 1, text: a[i] });
   if (ma.length * mb.length <= 220000) {
     const m = ma.length;
     const n = mb.length;
@@ -7035,18 +7309,39 @@ function renderEditDiff(oldText, newText, container) {
     for (let i = 0; i < ma.length; i++) ops.push({ type: "del", ln: prefix + i + 1, text: ma[i] });
     for (let j = 0; j < mb.length; j++) ops.push({ type: "add", ln: prefix + j + 1, text: mb[j] });
   }
-  for (let i = 0; i < Math.min(2, suffix); i++) {
+  for (let i = 0; i < Math.min(3, suffix); i++) {
     const idx = b.length - suffix + i;
     ops.push({ type: "eq", ln: idx + 1, text: b[idx] });
   }
   let added = 0, removed = 0;
-  const rows = ops.map((op) => {
-    if (op.type === "add") added++;
-    if (op.type === "del") removed++;
+  const keep = new Uint8Array(ops.length);
+  for (let i = 0; i < ops.length; i++) {
+    const tpe = ops[i].type;
+    if (tpe === "add") added++;
+    else if (tpe === "del") removed++;
+    else continue;
+    const lo = Math.max(0, i - 3);
+    const hi = Math.min(ops.length - 1, i + 3);
+    for (let k = lo; k <= hi; k++) keep[k] = 1;
+  }
+  const rows = [];
+  let skipping = false;
+  for (let i = 0; i < ops.length; i++) {
+    if (!keep[i]) {
+      if (!skipping) {
+        let skipCount = 0;
+        for (let k = i; k < ops.length && !keep[k]; k++) skipCount++;
+        rows.push(`<div class="edit-diff-row edit-diff-gap"><span class="edit-diff-ln">...</span><span class="edit-diff-sign"></span><span>${skipCount}</span></div>`);
+        skipping = true;
+      }
+      continue;
+    }
+    skipping = false;
+    const op = ops[i];
     const cls = op.type === "add" ? " is-add" : op.type === "del" ? " is-del" : "";
     const sign = op.type === "add" ? "+" : op.type === "del" ? "-" : " ";
-    return `<div class="edit-diff-row${cls}"><span class="edit-diff-ln">${op.ln}</span><span class="edit-diff-sign">${sign}</span><span>${esc(op.text)}</span></div>`;
-  });
+    rows.push(`<div class="edit-diff-row${cls}"><span class="edit-diff-ln">${op.ln}</span><span class="edit-diff-sign">${sign}</span><span>${esc(op.text)}</span></div>`);
+  }
   container.innerHTML = `<div class="edit-diff-head"><span class="edit-diff-add-cnt">+${added}</span><span class="edit-diff-del-cnt">-${removed}</span></div>${rows.join("")}`;
 }
 
@@ -7123,9 +7418,8 @@ function jumpEditFind(dir) {
   const end = start + q.length;
   ta.focus();
   ta.setSelectionRange(start, end);
-  const before = ta.value.slice(0, start);
-  const lineIdx = before.split("\n").length - 1;
-  const totalLines = Math.max(1, ta.value.split("\n").length);
+  const lineIdx = start > 0 ? countLines(ta.value.slice(0, start)) - 1 : 0;
+  const totalLines = Math.max(1, countLines(ta.value));
   ta.scrollTop = Math.max(0, (lineIdx / totalLines) * ta.scrollHeight - ta.clientHeight * 0.35);
   if (countEl) countEl.textContent = `${editFindCursor + 1} / ${editFindMatches.length}`;
 }
@@ -7166,9 +7460,15 @@ function replaceEditMatch(all = false) {
   const start = editFindMatches[editFindCursor];
   if (start == null) return;
   ta.setRangeText(rep, start, start + q.length, "end");
+  const nextMin = start + rep.length;
   syncEditMeta();
   updateEditFindMatches(false);
-  if (editFindMatches.length) jumpEditFind(0);
+  if (editFindMatches.length) {
+    let nextIdx = editFindMatches.findIndex((pos) => pos >= nextMin);
+    if (nextIdx < 0) nextIdx = 0;
+    editFindCursor = nextIdx;
+    jumpEditFind(0);
+  }
 }
 
 function syncEditMeta() {
@@ -7182,7 +7482,7 @@ function syncEditMeta() {
   const dirty = isEditDirty();
   if (stats) {
     const chars = val.length;
-    const lines = chars ? val.split("\n").length : 0;
+    const lines = countLines(val);
     const tok = Math.max(0, Math.round(chars / 4));
     stats.textContent = t("edit_stats", { chars: chars.toLocaleString(t("date_locale")), lines, tok });
   }
@@ -7195,8 +7495,15 @@ function syncEditMeta() {
   }
   if (editCtx?.ready && editCtx.writable) {
     const dk = editDraftKey(editCtx);
-    if (dirty) EDIT_DRAFTS.set(dk, val);
-    else EDIT_DRAFTS.delete(dk);
+    if (dirty) {
+      EDIT_DRAFTS.delete(dk);
+      EDIT_DRAFTS.set(dk, val);
+      while (EDIT_DRAFTS.size > EDIT_DRAFTS_MAX) {
+        EDIT_DRAFTS.delete(EDIT_DRAFTS.keys().next().value);
+      }
+    } else {
+      EDIT_DRAFTS.delete(dk);
+    }
   }
   if (!dirty) $("#editDiscardBar")?.classList.add("hidden");
 }
@@ -7282,7 +7589,7 @@ async function openEdit(key) {
     $("#editText").focus();
   } catch (e) {
     if (editCtx === context && $("#editModal").classList.contains("open")) {
-      closeModal("editModal");
+      closeModal("editModal", { force: true });
       toast(e.message, "err");
     }
   } finally {
@@ -7311,7 +7618,9 @@ async function applyEdit() {
     });
     const job = await waitJob(r.job_id);
     EDIT_DRAFTS.delete(editDraftKey(context));
-    if (editCtx === context) closeModal("editModal");
+    context.ready = false;
+    context.pending = false;
+    if (editCtx === context) closeModal("editModal", { force: true });
     if (STATE.active?.provider === context.provider && STATE.active.id === context.cid && STATE.active.hasNewer) {
       STATE.active.windowKey = context.key;
     }
@@ -7333,10 +7642,11 @@ async function applyEdit() {
               const rr = await rpc("restore", context.provider, { backup_dir: bdir, confirm: true });
               await waitJob(rr.job_id);
               toast(t("toast_restored"), "ok");
-              await refreshAll(true);
+              const pRefresh = refreshAll(true);
               if (STATE.active?.provider === context.provider && STATE.active.id === context.cid) {
-                openThread(context.provider, context.cid, { preserveSys: true });
+                await openThread(context.provider, context.cid, { preserveSys: true });
               }
+              pRefresh.catch(() => {});
             } catch (err) {
               toast(err.message, "err");
             }
@@ -7396,7 +7706,8 @@ $("#editRevertBtn")?.addEventListener("click", () => {
   $("#editText").value = editCtx.originalText ?? "";
   EDIT_DRAFTS.delete(editDraftKey(editCtx));
   syncEditMeta();
-  if (!$("#editPreview")?.classList.contains("hidden")) setEditTab("preview");
+  if (!$("#editDiff")?.classList.contains("hidden")) setEditTab("write");
+  else if (!$("#editPreview")?.classList.contains("hidden")) setEditTab("preview");
 });
 $("#editCopyBtn")?.addEventListener("click", () => {
   const btn = $("#editCopyBtn");
@@ -7625,7 +7936,8 @@ $("#lockApplyBtn").onclick = async () => {
   try {
     const r = await rpc("lock_chat", context.provider, { cid: context.cid, message, code });
     await waitJob(r.job_id);
-    if (lockCtx === context) closeModal("lockModal");
+    context.pending = false;
+    if (lockCtx === context) closeModal("lockModal", { force: true });
     toast(t("toast_locked"), "ok");
     await finishTranscriptMutation(context, true);
   } catch (e) {
@@ -7641,13 +7953,21 @@ $("#lockApplyBtn").onclick = async () => {
 };
 
 let noticeCtx = null;
+let tasksCtx = null;
+const TASKS_STATUS_ORDER = ["pending", "in_progress", "completed"];
 
 function updateThreadNoticesBtn() {
   const context = STATE.active;
   const visible = context?.provider === "claude" && !context.readonlyBackup && context.writable !== false;
+  const disabled = !visible || !canMutateTranscript(context) || isConvLocked(context.provider, context.id);
   const btn = $("#threadNoticesBtn");
   btn.classList.toggle("hidden", !visible);
-  btn.disabled = !visible || !canMutateTranscript(context) || isConvLocked(context.provider, context.id);
+  btn.disabled = disabled;
+  const tasksBtn = $("#threadTasksBtn");
+  if (tasksBtn) {
+    tasksBtn.classList.toggle("hidden", !visible);
+    tasksBtn.disabled = disabled;
+  }
   updateThreadSelectBtn();
 }
 
@@ -7998,7 +8318,7 @@ async function executeDeleteBatch() {
   if (!beginTranscriptMutation(context)) return;
 
   const reduced = document.documentElement?.dataset.motion === "reduced";
-  const conv = STATE.allConvs.find((c) => c.provider === provider && c.id === id);
+  const conv = findConvByKey(provider, id);
   const rawTitle = conv?.title || $("#threadTitle")?.textContent || id;
   const displayTitle = PRIVACY_ON ? "•••" : rawTitle;
   const total = keys.length;
@@ -8127,10 +8447,11 @@ async function executeDeleteBatch() {
                   const rr = await rpc("restore", provider, { backup_dir: backupDir, confirm: true });
                   await waitJob(rr.job_id);
                   toast(t("toast_restored"), "ok");
-                  await refreshAll(true);
+                  const pRefresh = refreshAll(true);
                   if (STATE.active?.provider === provider && STATE.active.id === id) {
-                    openThread(provider, id, { preserveSys: true });
+                    await openThread(provider, id, { preserveSys: true });
                   }
+                  pRefresh.catch(() => {});
                 } catch (e) {
                   toast(e.message, "err");
                 }
@@ -8237,9 +8558,6 @@ function updateMarqueeVisualAndSelection(scrollRect) {
   const top = Math.round(scrollRect.top - wrapRect.top + vy1);
   const width = Math.max(0, Math.round(vx2 - vx1));
   const height = Math.max(0, Math.round(vy2 - vy1));
-  box.style.transform = `translate3d(${left}px, ${top}px, 0)`;
-  box.style.width = `${width}px`;
-  box.style.height = `${height}px`;
 
   const nextInBox = new Set();
   const totalSelectable = selectableKeyList.length;
@@ -8285,6 +8603,10 @@ function updateMarqueeVisualAndSelection(scrollRect) {
       }
     }
   }
+
+  box.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+  box.style.width = `${width}px`;
+  box.style.height = `${height}px`;
 
   const prevKeys = marqueePrevKeys || new Set();
   const baseSet = marqueeBaseSet || new Set();
@@ -8341,11 +8663,15 @@ function marqueeTick() {
     marqueeDirty = false;
     updateMarqueeVisualAndSelection(scrollRect);
   }
-  marqueeRaf = requestAnimationFrame(marqueeTick);
+  if (scrolled) {
+    marqueeRaf = requestAnimationFrame(marqueeTick);
+  }
 }
 
 function onMarqueeScroll() {
-  if (marqueeActive) marqueeDirty = true;
+  if (!marqueeActive) return;
+  marqueeDirty = true;
+  if (!marqueeRaf) marqueeRaf = requestAnimationFrame(marqueeTick);
 }
 
 function onMarqueePointerMove(ev) {
@@ -8375,6 +8701,7 @@ function onMarqueePointerMove(ev) {
     if (!marqueeRaf) marqueeRaf = requestAnimationFrame(marqueeTick);
   } else {
     marqueeDirty = true;
+    if (!marqueeRaf) marqueeRaf = requestAnimationFrame(marqueeTick);
   }
 }
 
@@ -8508,35 +8835,53 @@ function syncNoticeControls() {
   const apply = $("#noticeApplyBtn");
   apply.disabled = !ready || !chosen || !hasText;
   apply.setAttribute("aria-busy", String(context.pending));
-  apply.innerHTML = context.pending && context.action === "add_system_notice"
-    ? `${ico("loader", "spin")}<span>${esc(t("notices_adding"))}</span>`
-    : `${ico("plus")}<span>${esc(t("notices_add"))}</span>`;
+  const btnStateKey = `${context.pending ? 1 : 0}|${context.action || ""}|${CUR_LANG}`;
+  if (apply.dataset.btnState !== btnStateKey) {
+    apply.dataset.btnState = btnStateKey;
+    apply.innerHTML = context.pending && context.action === "add_system_notice"
+      ? `${ico("loader", "spin")}<span>${esc(t("notices_adding"))}</span>`
+      : `${ico("plus")}<span>${esc(t("notices_add"))}</span>`;
+  }
   const remove = $("#noticeDeleteBtn");
   remove.disabled = !ready || !context.count;
   if (!ARMED.has(remove)) {
-    remove.innerHTML = context.pending && context.action === "delete_system_notices"
-      ? `${ico("loader", "spin")}<span>${esc(t("deleting"))}</span>`
-      : `${ico("trash")}<span class="arm-label">${esc(t("notices_delete_all"))}</span><span class="arm-bar"></span>`;
+    if (remove.dataset.btnState !== btnStateKey) {
+      remove.dataset.btnState = btnStateKey;
+      remove.innerHTML = context.pending && context.action === "delete_system_notices"
+        ? `${ico("loader", "spin")}<span>${esc(t("deleting"))}</span>`
+        : `${ico("trash")}<span class="arm-label">${esc(t("notices_delete_all"))}</span><span class="arm-bar"></span>`;
+    }
+  } else {
+    delete remove.dataset.btnState;
   }
   $("#noticeTextInput").disabled = context.pending;
   $("#noticeReloadBtn").disabled = context.pending || context.reading;
-  $("#noticeLoadState").textContent = context.reading ? t("notices_loading") : "";
-  $("#noticeSummary").textContent = context.ready ? context.count ? t("notices_count", { n: context.count }) : t("notices_none") : "";
+  const loadTxt = context.reading ? t("notices_loading") : "";
+  if ($("#noticeLoadState").textContent !== loadTxt) $("#noticeLoadState").textContent = loadTxt;
+  const sumTxt = context.ready ? context.count ? t("notices_count", { n: context.count }) : t("notices_none") : "";
+  if ($("#noticeSummary").textContent !== sumTxt) $("#noticeSummary").textContent = sumTxt;
   const prefix = chosen?.prefix || "";
-  $("#noticePrefix").textContent = prefix;
+  if ($("#noticePrefix").textContent !== prefix) $("#noticePrefix").textContent = prefix;
   $("#noticePrefix").classList.toggle("hidden", !prefix);
-  $("#noticeTextLabel").textContent = t(prefix ? "notices_extra" : "notices_text");
-  $("#noticeTextInput").placeholder = t(prefix ? "notices_extra_ph" : "notices_text_ph");
-  for (const button of $$("[data-notice-type]", $("#noticeTypeOptions"))) {
-    const selected = button.dataset.noticeType === context.type;
-    button.setAttribute("aria-checked", String(selected));
-    button.tabIndex = selected ? 0 : -1;
-    button.disabled = !ready;
+  const lblTxt = t(prefix ? "notices_extra" : "notices_text");
+  if ($("#noticeTextLabel").textContent !== lblTxt) $("#noticeTextLabel").textContent = lblTxt;
+  const phTxt = t(prefix ? "notices_extra_ph" : "notices_text_ph");
+  if ($("#noticeTextInput").placeholder !== phTxt) $("#noticeTextInput").placeholder = phTxt;
+  const radioKey = `${ready ? 1 : 0}|${context.type || ""}|${context.types.length}`;
+  if (context._radioKey !== radioKey) {
+    context._radioKey = radioKey;
+    for (const button of $$("[data-notice-type]", $("#noticeTypeOptions"))) {
+      const selected = button.dataset.noticeType === context.type;
+      button.setAttribute("aria-checked", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      button.disabled = !ready;
+    }
   }
 }
 
 function renderNoticeState() {
   if (!noticeCtx) return;
+  noticeCtx._radioKey = "";
   $("#noticeTypeOptions").innerHTML = noticeCtx.types.map((type) => {
     const key = "notices_" + type.id;
     const label = I18N[CUR_LANG][key] ? t(key) : type.label || type.id;
@@ -8577,7 +8922,7 @@ async function openNoticeModal(provider, cid) {
   if (provider !== "claude" || transcriptMutationPending({ provider, cid })) return;
   if (STATE.active?.provider === provider && STATE.active.id === cid
       && (STATE.active.readonlyBackup || STATE.active.writable === false || !canMutateTranscript())) return;
-  const conv = STATE.allConvs.find((item) => item.provider === provider && item.id === cid);
+  const conv = findConvByKey(provider, cid);
   if (conv?.writable === false || !guardNotRunning(provider)) return;
   const context = noticeCtx = { provider, cid, ready: false, pending: false, reading: false, request: 0,
     revision: null, types: [], type: "notice", count: 0, writable: false };
@@ -8608,7 +8953,8 @@ async function executeNoticeChange(context, action, data = {}) {
     const job = await waitJob(result.job_id);
     changed = job.result?.changed !== false;
     context.ready = false;
-    if (noticeCtx === context) closeModal("noticeModal");
+    context.pending = false;
+    if (noticeCtx === context) closeModal("noticeModal", { force: true });
     await finishTranscriptMutation(context, changed);
     toast(action === "add_system_notice" ? t("notices_added") : t("notices_deleted", { n: job.result?.deleted_count || 0 }), "ok");
     scheduleBackgroundRefresh();
@@ -8674,6 +9020,578 @@ $("#noticeTypeOptions").addEventListener("keydown", (event) => {
   event.preventDefault();
   const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
     : (current + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1) + buttons.length) % buttons.length;
+  buttons[next].click();
+  buttons[next].focus();
+});
+
+function normalizeTaskStatus(status) {
+  return TASKS_STATUS_ORDER.includes(status) ? status : "pending";
+}
+
+function nextTaskStatus(status) {
+  const idx = TASKS_STATUS_ORDER.indexOf(normalizeTaskStatus(status));
+  return TASKS_STATUS_ORDER[(idx + 1) % TASKS_STATUS_ORDER.length];
+}
+
+function taskStatusLabel(status) {
+  const st = normalizeTaskStatus(status);
+  if (st === "completed") return t("tasks_status_completed");
+  if (st === "in_progress") return t("tasks_status_in_progress");
+  return t("tasks_status_pending");
+}
+
+function parsePastedTaskLines(text) {
+  const rawLines = String(text || "").split(/\r?\n/);
+  const parsed = [];
+  for (const raw of rawLines) {
+    let line = raw.trim();
+    if (!line) continue;
+    let status = "pending";
+    const cbMatch = line.match(/^[-*+]\s*\[([ xX\-~])\]\s*(.*)$/);
+    if (cbMatch) {
+      const mark = cbMatch[1];
+      if (mark === "x" || mark === "X") status = "completed";
+      else if (mark === "-" || mark === "~") status = "in_progress";
+      line = cbMatch[2].trim();
+    } else {
+      const bareCbMatch = line.match(/^\[([ xX\-~])\]\s*(.*)$/);
+      if (bareCbMatch) {
+        const mark = bareCbMatch[1];
+        if (mark === "x" || mark === "X") status = "completed";
+        else if (mark === "-" || mark === "~") status = "in_progress";
+        line = bareCbMatch[2].trim();
+      } else {
+        line = line.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim();
+      }
+    }
+    if (!line) continue;
+    parsed.push({ content: line, status });
+  }
+  return parsed;
+}
+
+function showTasksError(error) {
+  const errEl = $("#tasksError");
+  const reloadBtn = $("#tasksReloadBtn");
+  const raw = error ? String(error.message || error) : "";
+  const message = localizeBackendText(raw);
+  if (errEl) {
+    errEl.textContent = message;
+    errEl.classList.toggle("hidden", !message);
+  }
+  if (reloadBtn) reloadBtn.classList.toggle("hidden", !message);
+}
+
+function syncTasksProgress() {
+  const ctx = tasksCtx;
+  const items = ctx ? ctx.items : [];
+  const total = items.length;
+  let done = 0;
+  let active = 0;
+  for (const item of items) {
+    if (item.status === "completed") done++;
+    else if (item.status === "in_progress") active++;
+  }
+  const badge = $("#tasksCountBadge");
+  if (badge) {
+    badge.textContent = `${done}/${total}`;
+    badge.classList.toggle("hidden", total === 0);
+    badge.classList.toggle("is-done", total > 0 && done === total);
+  }
+  const progText = $("#tasksProgressText");
+  if (progText) {
+    progText.textContent = total > 0 ? t("tasks_progress", { done, total }) : "";
+  }
+  const fill = $("#tasksProgressFill");
+  const activeBar = $("#tasksProgressActive");
+  if (fill) fill.style.transform = `scaleX(${total > 0 ? done / total : 0})`;
+  if (activeBar) activeBar.style.transform = `scaleX(${total > 0 ? (done + active) / total : 0})`;
+}
+
+function isTasksModalDirty() {
+  return !!(tasksCtx?.dirty || $("#tasksQuickInput")?.value?.trim());
+}
+
+function markTasksDirty() {
+  if (!tasksCtx) return;
+  tasksCtx.dirty = true;
+  tasksCtx.escArmed = false;
+}
+
+function syncTasksControls() {
+  const ctx = tasksCtx;
+  if (!ctx) return;
+  const ready = ctx.ready && ctx.writable && !ctx.pending;
+  let hasValidItem = false;
+  for (let i = 0; i < ctx.items.length; i++) {
+    if (String(ctx.items[i].content || "").trim().length > 0) {
+      hasValidItem = true;
+      break;
+    }
+  }
+  const saveBtn = $("#tasksSaveBtn");
+  if (saveBtn) {
+    saveBtn.disabled = !ready || !hasValidItem;
+    saveBtn.setAttribute("aria-busy", String(ctx.pending));
+    const saveStateKey = `${ctx.pending ? 1 : 0}|${CUR_LANG}`;
+    if (saveBtn.dataset.btnState !== saveStateKey) {
+      saveBtn.dataset.btnState = saveStateKey;
+      saveBtn.innerHTML = ctx.pending
+        ? `${ico("loader", "spin")}<span>${esc(t("tasks_saving"))}</span>`
+        : `${ico("check")}<span>${esc(t("tasks_save"))}</span>`;
+    }
+  }
+  const quickInput = $("#tasksQuickInput");
+  if (quickInput) quickInput.disabled = !ready;
+  const addBtn = $("#tasksAddBtn");
+  if (addBtn) addBtn.disabled = !ready || !quickInput?.value?.trim();
+  const reloadBtn = $("#tasksReloadBtn");
+  if (reloadBtn) reloadBtn.disabled = ctx.pending || ctx.reading;
+  const loadState = $("#tasksLoadState");
+  const loadTxt = ctx.reading ? t("tasks_loading") : "";
+  if (loadState && loadState.textContent !== loadTxt) loadState.textContent = loadTxt;
+  const sourceTag = $("#tasksSourceTag");
+  if (sourceTag) {
+    const srcKey = ctx.source === "update_plan"
+      ? "tasks_source_update_plan"
+      : ctx.source === "todo_write"
+        ? "tasks_source_todo_write"
+        : "";
+    const srcTxt = srcKey ? t(srcKey) : "";
+    if (sourceTag.textContent !== srcTxt) sourceTag.textContent = srcTxt;
+    sourceTag.classList.toggle("hidden", !srcKey);
+  }
+  const modeRow = $("#tasksModeRow");
+  if (modeRow) modeRow.classList.toggle("hidden", !ctx.canUpdateLatest);
+  const modeKey = `${ready ? 1 : 0}|${ctx.mode || ""}`;
+  if (ctx._modeKey !== modeKey) {
+    ctx._modeKey = modeKey;
+    for (const btn of $$("[data-task-mode]", $("#tasksModeSeg"))) {
+      const selected = btn.dataset.taskMode === ctx.mode;
+      btn.setAttribute("aria-checked", String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+      btn.disabled = !ready;
+    }
+  }
+  const hint = $("#tasksHint");
+  if (hint) {
+    const hintTxt = ctx.ready
+      ? t(ctx.canUpdateLatest ? "tasks_hint_existing" : "tasks_hint_new")
+      : "";
+    if (hint.textContent !== hintTxt) hint.textContent = hintTxt;
+  }
+  const rowsKey = `${ready ? 1 : 0}|${ctx.pending ? 1 : 0}|${ctx.items.length}`;
+  if (ctx._rowsKey !== rowsKey) {
+    ctx._rowsKey = rowsKey;
+    for (const row of $$(".task-row", $("#tasksList"))) {
+      const idx = Number(row.dataset.idx);
+      const statusBtn = row.querySelector(".task-status-btn");
+      const input = row.querySelector(".task-input");
+      const upBtn = row.querySelector('[data-task-act="up"]');
+      const downBtn = row.querySelector('[data-task-act="down"]');
+      const rmBtn = row.querySelector('[data-task-act="remove"]');
+      if (statusBtn) statusBtn.disabled = !ready;
+      if (input) input.disabled = !ready;
+      if (upBtn) upBtn.disabled = !ready || idx <= 0;
+      if (downBtn) downBtn.disabled = !ready || idx >= ctx.items.length - 1;
+      if (rmBtn) rmBtn.disabled = !ready;
+    }
+  }
+  syncTasksProgress();
+}
+
+function renderTasksList(focusIndex = null, caretEnd = true) {
+  const ctx = tasksCtx;
+  const list = $("#tasksList");
+  if (!ctx || !list) return;
+  ctx._rowsKey = "";
+  if (!ctx.items.length) {
+    list.innerHTML = `<div class="tasks-empty">${ico("list-checks")}<span>${esc(t("tasks_empty"))}</span></div>`;
+    syncTasksControls();
+    return;
+  }
+  list.innerHTML = ctx.items.map((item, idx) => {
+    const st = normalizeTaskStatus(item.status);
+    const stCls = `is-${st.replace("_", "-")}`;
+    const stLabel = taskStatusLabel(st);
+    return `<div class="task-row ${stCls}" data-idx="${idx}">`
+      + `<button type="button" class="task-status-btn ${stCls}" data-task-act="status" title="${escAttr(stLabel)}" aria-label="${escAttr(stLabel)}">${ico("check")}</button>`
+      + `<input type="text" class="task-input" data-task-input="${idx}" value="${escAttr(item.content)}" placeholder="${escAttr(t("tasks_add_ph"))}" autocomplete="off" spellcheck="false">`
+      + `<div class="task-row-acts">`
+      + `<button type="button" class="task-act-btn" data-task-act="up" title="${escAttr(t("tasks_move_up"))}" aria-label="${escAttr(t("tasks_move_up"))}">${ico("arrow-up")}</button>`
+      + `<button type="button" class="task-act-btn" data-task-act="down" title="${escAttr(t("tasks_move_down"))}" aria-label="${escAttr(t("tasks_move_down"))}">${ico("arrow-down")}</button>`
+      + `<button type="button" class="task-act-btn is-danger" data-task-act="remove" title="${escAttr(t("tasks_remove"))}" aria-label="${escAttr(t("tasks_remove"))}">${ico("trash")}</button>`
+      + `</div></div>`;
+  }).join("");
+  syncTasksControls();
+  if (focusIndex !== null && focusIndex >= 0 && focusIndex < ctx.items.length) {
+    const inp = list.querySelector(`.task-input[data-task-input="${focusIndex}"]`);
+    if (inp) {
+      inp.focus({ preventScroll: true });
+      if (caretEnd) {
+        const len = inp.value.length;
+        try { inp.setSelectionRange(len, len); } catch {}
+      }
+    }
+  }
+}
+
+function addTaskItem(text, status = "pending", insertIndex = null) {
+  const ctx = tasksCtx;
+  if (!ctx || !ctx.ready || !ctx.writable || ctx.pending) return -1;
+  const content = String(text ?? "");
+  const st = normalizeTaskStatus(status);
+  const entry = { content, status: st };
+  let idx;
+  if (insertIndex !== null && insertIndex >= 0 && insertIndex <= ctx.items.length) {
+    ctx.items.splice(insertIndex, 0, entry);
+    idx = insertIndex;
+  } else {
+    ctx.items.push(entry);
+    idx = ctx.items.length - 1;
+  }
+  markTasksDirty();
+  showTasksError(null);
+  return idx;
+}
+
+async function loadClaudeTasks(context, { preserveItems = false } = {}) {
+  if (tasksCtx !== context || context.reading || context.pending) return;
+  const request = ++context.request;
+  context.reading = true;
+  if (!preserveItems) context.ready = false;
+  syncTasksControls();
+  try {
+    const info = await rpc("claude_tasks_info", context.provider, { cid: context.cid });
+    if (tasksCtx !== context || context.request !== request || !$("#tasksModal")?.classList.contains("open")) return;
+    context.revision = info.revision || null;
+    context.writable = info.writable !== false;
+    context.canUpdateLatest = !!info.can_update_latest;
+    context.source = typeof info.source === "string" ? info.source : "";
+    context.ready = !!context.revision;
+    if (!preserveItems) {
+      context.items = Array.isArray(info.items)
+        ? info.items.map((it) => ({
+            content: String(it?.content || ""),
+            status: normalizeTaskStatus(it?.status),
+          }))
+        : [];
+      context.mode = context.canUpdateLatest ? "update_latest" : "append";
+      context.dirty = false;
+      context.escArmed = false;
+      if (!context.writable) showTasksError(info.lock_reason || t("status_ro"));
+      renderTasksList();
+    } else {
+      if (!context.canUpdateLatest && context.mode === "update_latest") context.mode = "append";
+      if (!context.writable) showTasksError(info.lock_reason || t("status_ro"));
+      syncTasksControls();
+    }
+  } catch (error) {
+    if (!preserveItems && tasksCtx === context && context.request === request) showTasksError(error);
+  } finally {
+    context.reading = false;
+    if (tasksCtx === context && context.request === request) syncTasksControls();
+  }
+}
+
+async function openTasksModal(provider, cid) {
+  if (provider !== "claude" || transcriptMutationPending({ provider, cid })) return;
+  if (STATE.active?.provider === provider && STATE.active.id === cid
+      && (STATE.active.readonlyBackup || STATE.active.writable === false || !canMutateTranscript())) return;
+  const conv = findConvByKey(provider, cid);
+  if (conv?.writable === false || !guardNotRunning(provider)) return;
+  const context = tasksCtx = {
+    provider,
+    cid,
+    ready: false,
+    pending: false,
+    reading: false,
+    dirty: false,
+    escArmed: false,
+    request: 0,
+    revision: null,
+    items: [],
+    canUpdateLatest: false,
+    source: "",
+    mode: "append",
+    writable: false,
+    _modeKey: "",
+    _rowsKey: "",
+  };
+  const titleEl = $("#tasksChatTitle");
+  if (titleEl) titleEl.textContent = conv?.title || cid;
+  const quickInput = $("#tasksQuickInput");
+  if (quickInput) quickInput.value = "";
+  showTasksError(null);
+  renderTasksList();
+  openModal("tasksModal");
+  await loadClaudeTasks(context);
+  if (tasksCtx === context && context.ready && $("#tasksModal")?.classList.contains("open")) {
+    $("#tasksQuickInput")?.focus({ preventScroll: true });
+  }
+}
+
+async function saveClaudeTasks() {
+  const context = tasksCtx;
+  if (!context?.ready || !context.writable || context.pending) return;
+  const items = context.items
+    .map((it) => ({ content: String(it.content || "").trim(), status: normalizeTaskStatus(it.status) }))
+    .filter((it) => it.content.length > 0);
+  if (!items.length) {
+    showTasksError(t("tasks_need_one"));
+    $("#tasksQuickInput")?.focus();
+    return;
+  }
+  if (!guardNotRunning(context.provider) || !beginTranscriptMutation(context)) return;
+  context.pending = true;
+  showTasksError(null);
+  syncTasksControls();
+  updateThreadNoticesBtn();
+  let changed = false;
+  try {
+    const mode = context.canUpdateLatest && context.mode === "update_latest" ? "update_latest" : "append";
+    const result = await rpc("save_claude_tasks", context.provider, {
+      cid: context.cid,
+      revision: context.revision,
+      items,
+      mode,
+      confirm: true,
+    });
+    const job = await waitJob(result.job_id);
+    const rep = job.result || {};
+    changed = rep.changed !== false;
+    context.ready = false;
+    context.dirty = false;
+    context.escArmed = false;
+    context.pending = false;
+    if (tasksCtx === context) closeModal("tasksModal", { force: true });
+    invalidateThreadCache(context.provider, context.cid);
+    await finishTranscriptMutation(context, changed);
+    const bdir = rep.backup || null;
+    toast(
+      t("tasks_saved"),
+      "ok",
+      bdir ? {
+        label: t("toast_undo"),
+        onClick: async () => {
+          try {
+            const rr = await rpc("restore", context.provider, { backup_dir: bdir, confirm: true });
+            await waitJob(rr.job_id);
+            toast(t("toast_restored"), "ok");
+            invalidateThreadCache(context.provider, context.cid);
+            const pRefresh = refreshAll(true);
+            if (STATE.active?.provider === context.provider && STATE.active.id === context.cid) {
+              await openThread(context.provider, context.cid, { preserveSys: true });
+            }
+            pRefresh.catch(() => {});
+          } catch (err) {
+            toast(err.message || String(err), "err");
+          }
+        },
+      } : null
+    );
+    scheduleBackgroundRefresh();
+  } catch (error) {
+    context.pending = false;
+    await finishTranscriptMutation(context, changed);
+    if (tasksCtx === context) {
+      showTasksError(error);
+      await loadClaudeTasks(context, { preserveItems: true });
+    } else {
+      toast(error.message || String(error), "err");
+    }
+  } finally {
+    context.pending = false;
+    if (tasksCtx === context) syncTasksControls();
+    updateThreadNoticesBtn();
+  }
+}
+
+$("#threadTasksBtn")?.addEventListener("click", () => {
+  if (STATE.active) openTasksModal(STATE.active.provider, STATE.active.id);
+});
+$("#tasksSaveBtn")?.addEventListener("click", saveClaudeTasks);
+$("#tasksReloadBtn")?.addEventListener("click", () => {
+  if (!tasksCtx || tasksCtx.pending || tasksCtx.reading) return;
+  showTasksError(null);
+  loadClaudeTasks(tasksCtx);
+});
+$("#tasksAddBtn")?.addEventListener("click", () => {
+  const input = $("#tasksQuickInput");
+  if (!input || !tasksCtx?.ready || tasksCtx.pending) return;
+  const val = input.value.trim();
+  if (!val) return;
+  const idx = addTaskItem(val, "pending");
+  input.value = "";
+  if (idx >= 0) renderTasksList();
+  input.focus({ preventScroll: true });
+  const list = $("#tasksList");
+  if (list) list.scrollTop = list.scrollHeight;
+});
+$("#tasksQuickInput")?.addEventListener("input", () => {
+  if (tasksCtx) tasksCtx.escArmed = false;
+  syncTasksControls();
+});
+$("#tasksQuickInput")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  if (event.ctrlKey || event.metaKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    saveClaudeTasks();
+    return;
+  }
+  if (event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const input = $("#tasksQuickInput");
+  if (!input || !tasksCtx?.ready || tasksCtx.pending) return;
+  const val = input.value.trim();
+  if (!val) return;
+  addTaskItem(val, "pending");
+  input.value = "";
+  renderTasksList();
+  input.focus({ preventScroll: true });
+  const list = $("#tasksList");
+  if (list) list.scrollTop = list.scrollHeight;
+});
+$("#tasksQuickInput")?.addEventListener("paste", (event) => {
+  const text = event.clipboardData?.getData("text/plain") || "";
+  if (!/\r?\n/.test(text) || !tasksCtx?.ready || tasksCtx.pending) return;
+  const parsed = parsePastedTaskLines(text);
+  if (!parsed.length) return;
+  event.preventDefault();
+  for (const item of parsed) addTaskItem(item.content, item.status);
+  const input = $("#tasksQuickInput");
+  if (input) input.value = "";
+  renderTasksList();
+  const list = $("#tasksList");
+  if (list) list.scrollTop = list.scrollHeight;
+});
+$("#tasksList")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-task-act]");
+  if (!btn || btn.disabled || !tasksCtx?.ready || tasksCtx.pending) return;
+  const row = btn.closest(".task-row");
+  if (!row) return;
+  const idx = Number(row.dataset.idx);
+  if (idx < 0 || idx >= tasksCtx.items.length) return;
+  const act = btn.dataset.taskAct;
+  if (act === "status") {
+    tasksCtx.items[idx].status = nextTaskStatus(tasksCtx.items[idx].status);
+    markTasksDirty();
+    const st = tasksCtx.items[idx].status;
+    const stCls = `is-${st.replace("_", "-")}`;
+    const stLabel = taskStatusLabel(st);
+    row.classList.remove("is-pending", "is-in-progress", "is-completed");
+    row.classList.add(stCls);
+    btn.classList.remove("is-pending", "is-in-progress", "is-completed");
+    btn.classList.add(stCls);
+    btn.title = stLabel;
+    btn.setAttribute("aria-label", stLabel);
+    syncTasksControls();
+  } else if (act === "up" && idx > 0) {
+    const tmp = tasksCtx.items[idx - 1];
+    tasksCtx.items[idx - 1] = tasksCtx.items[idx];
+    tasksCtx.items[idx] = tmp;
+    markTasksDirty();
+    renderTasksList(idx - 1, true);
+  } else if (act === "down" && idx < tasksCtx.items.length - 1) {
+    const tmp = tasksCtx.items[idx + 1];
+    tasksCtx.items[idx + 1] = tasksCtx.items[idx];
+    tasksCtx.items[idx] = tmp;
+    markTasksDirty();
+    renderTasksList(idx + 1, true);
+  } else if (act === "remove") {
+    tasksCtx.items.splice(idx, 1);
+    markTasksDirty();
+    const nextIdx = tasksCtx.items.length ? Math.min(idx, tasksCtx.items.length - 1) : null;
+    renderTasksList(nextIdx, true);
+    if (nextIdx === null) $("#tasksQuickInput")?.focus({ preventScroll: true });
+  }
+});
+$("#tasksList")?.addEventListener("input", (event) => {
+  const inp = event.target.closest(".task-input");
+  if (!inp || !tasksCtx?.ready || tasksCtx.pending) return;
+  const idx = Number(inp.dataset.taskInput);
+  if (idx < 0 || idx >= tasksCtx.items.length) return;
+  tasksCtx.items[idx].content = inp.value;
+  markTasksDirty();
+  showTasksError(null);
+  syncTasksControls();
+});
+$("#tasksList")?.addEventListener("keydown", (event) => {
+  const inp = event.target.closest(".task-input");
+  if (!inp || !tasksCtx?.ready || tasksCtx.pending) return;
+  const idx = Number(inp.dataset.taskInput);
+  if (idx < 0 || idx >= tasksCtx.items.length) return;
+  if (event.key === "Enter" && !event.isComposing) {
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      saveClaudeTasks();
+      return;
+    }
+    if (!event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      const newIdx = addTaskItem("", "pending", idx + 1);
+      renderTasksList(newIdx, true);
+    }
+  } else if (event.key === "Backspace" && inp.value === "") {
+    event.preventDefault();
+    tasksCtx.items.splice(idx, 1);
+    markTasksDirty();
+    const prevIdx = idx > 0 ? idx - 1 : (tasksCtx.items.length ? 0 : null);
+    renderTasksList(prevIdx, true);
+    if (prevIdx === null) $("#tasksQuickInput")?.focus({ preventScroll: true });
+  } else if (event.altKey && event.key === "ArrowUp" && idx > 0) {
+    event.preventDefault();
+    const tmp = tasksCtx.items[idx - 1];
+    tasksCtx.items[idx - 1] = tasksCtx.items[idx];
+    tasksCtx.items[idx] = tmp;
+    markTasksDirty();
+    renderTasksList(idx - 1, true);
+  } else if (event.altKey && event.key === "ArrowDown" && idx < tasksCtx.items.length - 1) {
+    event.preventDefault();
+    const tmp = tasksCtx.items[idx + 1];
+    tasksCtx.items[idx + 1] = tasksCtx.items[idx];
+    tasksCtx.items[idx] = tmp;
+    markTasksDirty();
+    renderTasksList(idx + 1, true);
+  }
+});
+$("#tasksList")?.addEventListener("paste", (event) => {
+  const inp = event.target.closest(".task-input");
+  if (!inp || !tasksCtx?.ready || tasksCtx.pending) return;
+  const text = event.clipboardData?.getData("text/plain") || "";
+  if (!/\r?\n/.test(text)) return;
+  const parsed = parsePastedTaskLines(text);
+  if (!parsed.length) return;
+  event.preventDefault();
+  const idx = Number(inp.dataset.taskInput);
+  if (idx < 0 || idx >= tasksCtx.items.length) return;
+  const replaceCurrent = !inp.value.trim();
+  if (replaceCurrent) {
+    tasksCtx.items.splice(idx, 1, ...parsed);
+    markTasksDirty();
+    renderTasksList(idx + parsed.length - 1, true);
+  } else {
+    tasksCtx.items.splice(idx + 1, 0, ...parsed);
+    markTasksDirty();
+    renderTasksList(idx + parsed.length, true);
+  }
+});
+$("#tasksModeSeg")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-task-mode]");
+  if (!btn || btn.disabled || !tasksCtx || tasksCtx.pending) return;
+  tasksCtx.mode = btn.dataset.taskMode === "update_latest" ? "update_latest" : "append";
+  tasksCtx.escArmed = false;
+  syncTasksControls();
+});
+$("#tasksModeSeg")?.addEventListener("keydown", (event) => {
+  const buttons = $$("[data-task-mode]:not(:disabled)", $("#tasksModeSeg"));
+  const current = buttons.indexOf(event.target.closest("[data-task-mode]"));
+  if (current < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+    : (current + (event.key === "ArrowLeft" ? -1 : 1) + buttons.length) % buttons.length;
   buttons[next].click();
   buttons[next].focus();
 });
@@ -8751,7 +9669,9 @@ function syncWelcomeControls() {
     const active = btn.dataset.welcomeLang === CUR_LANG;
     btn.setAttribute("aria-checked", active ? "true" : "false");
   });
-  renderWelcomeThemes();
+  if ($("#welcomeModal")?.classList.contains("open")) {
+    renderWelcomeThemes();
+  }
 }
 
 function setWelcomeStep(step) {
@@ -8780,10 +9700,11 @@ function openWelcome() {
   const modal = $("#welcomeModal");
   if (!modal) return;
   syncWelcomeControls();
-  setWelcomeStep(1);
+  renderWelcomeThemes();
   modal.classList.remove("open");
   void modal.offsetWidth;
   modal.classList.add("open");
+  setWelcomeStep(1);
   startWelcomeCycle();
 }
 
@@ -8860,7 +9781,7 @@ async function openCut(key, mode) {
     applyBtn.disabled = !r.writable;
   } catch (e) {
     if (cutCtx === context && $("#cutModal").classList.contains("open")) {
-      closeModal("cutModal");
+      closeModal("cutModal", { force: true });
       toast(e.message, "err");
     }
   } finally {
@@ -8886,7 +9807,9 @@ $("#cutApplyBtn").onclick = () => {
         confirm: true,
       });
       const job = await waitJob(r.job_id);
-      if (cutCtx === context) closeModal("cutModal");
+      context.ready = false;
+      context.pending = false;
+      if (cutCtx === context) closeModal("cutModal", { force: true });
       await finishTranscriptMutation(context, true);
       showReport(t("done"), job.result);
     } catch (e) {
@@ -9037,7 +9960,8 @@ $("#repCloseBtn").onclick = async () => {
   scheduleBackgroundRefresh();
 };
 
-let bkModalCtx = { provider: "all", cid: null, totalCount: 0, totalBytes: 0 };
+let bkModalCtx = { provider: "all", cid: null, totalCount: 0, totalBytes: 0, pending: false };
+let bkModalReqId = 0;
 
 function updateBkModalHeader() {
   const badge = $("#bkTotalBadge");
@@ -9130,10 +10054,12 @@ $("#bkSearchClearBtn")?.addEventListener("click", () => {
 });
 
 async function openBackups(provider = "all", cid = null) {
-  bkModalCtx = { provider, cid, totalCount: 0, totalBytes: 0 };
+  const reqId = ++bkModalReqId;
+  bkModalCtx = { provider, cid, totalCount: 0, totalBytes: 0, pending: false };
   $("#bkTitle").textContent = cid ? t("dialog_backups") : t("backups");
   $("#bkTotalBadge").classList.add("hidden");
   $("#bkDeleteAllBtn").classList.add("hidden");
+  $("#bkSearchWrap")?.classList.add("hidden");
   if ($("#bkSearchInput")) $("#bkSearchInput").value = "";
   $("#bkSearchClearBtn")?.classList.add("hidden");
   $("#bkList").innerHTML = `<div class="skel-item"><div class="skel-bar skel-w75"></div><div class="skel-bar skel-w50"></div></div>`;
@@ -9142,6 +10068,7 @@ async function openBackups(provider = "all", cid = null) {
   startLoad();
   try {
     const r = await rpc("backups", provider, { cid });
+    if (reqId !== bkModalReqId) return;
     const groups = r.groups || [];
     bkModalCtx.totalCount = Number(r.total_count) || 0;
     bkModalCtx.totalBytes = Number(r.total_bytes) || 0;
@@ -9206,7 +10133,9 @@ async function openBackups(provider = "all", cid = null) {
           ${rows}
         </div>`;
     }).join("");
+    filterBackupsDom();
   } catch (e) {
+    if (reqId !== bkModalReqId) return;
     $("#bkList").innerHTML = `<div class="note err">${ico("alert")}<span>${esc(localizeBackendText(e.message))}</span></div>`;
   } finally {
     stopLoad();
@@ -9214,25 +10143,40 @@ async function openBackups(provider = "all", cid = null) {
 }
 
 async function executeRestore(btn, provider, dir) {
+  const ctx = bkModalCtx;
+  if (!ctx || ctx.pending) return;
+  ctx.pending = true;
   btn.disabled = true;
   btn.innerHTML = `${ico("loader", "spin")}<span>${esc(t("restoring"))}</span>`;
   try {
     const r = await rpc("restore", provider, { backup_dir: dir, confirm: true });
-    await waitJob(r.job_id);
-    closeModal("bkModal");
+    const job = await waitJob(r.job_id);
+    const restoredCid = job?.result?.cid || (STATE.active && !STATE.active.readonlyBackup && STATE.active.provider === provider ? STATE.active.id : null);
+    invalidateThreadCache(provider, restoredCid);
+    ctx.pending = false;
+    if (bkModalCtx === ctx) closeModal("bkModal", { force: true });
     toast(t("toast_restored"), "ok");
-    await refreshAll(true);
+    const pRefresh = refreshAll(false, { silent: true });
     if (STATE.active && !STATE.active.readonlyBackup) {
       await openThread(STATE.active.provider, STATE.active.id, { preserveSys: true });
     }
+    pRefresh.catch(() => {});
   } catch (e) {
+    ctx.pending = false;
     toast(e.message, "err");
-    btn.disabled = false;
-    btn.innerHTML = `${ico("restore")}<span class="arm-label">${esc(t("restore"))}</span><span class="arm-bar"></span>`;
+    if (bkModalCtx === ctx && btn.isConnected) {
+      btn.disabled = false;
+      btn.innerHTML = `${ico("restore")}<span class="arm-label">${esc(t("restore"))}</span><span class="arm-bar"></span>`;
+    }
+  } finally {
+    ctx.pending = false;
   }
 }
 
 async function executeDeleteBackup(btn, provider, dir) {
+  const ctx = bkModalCtx;
+  if (!ctx || ctx.pending) return;
+  ctx.pending = true;
   const row = btn.closest(".bk-row");
   const grp = btn.closest(".bk-group");
   btn.disabled = true;
@@ -9244,13 +10188,17 @@ async function executeDeleteBackup(btn, provider, dir) {
     if (STATE.active && STATE.active.readonlyBackup && STATE.active.backupDir === dir) {
       showOverview();
     }
-    row?.remove();
-    if (grp && !grp.querySelector(".bk-row")) grp.remove();
-    bkModalCtx.totalCount = Math.max(0, bkModalCtx.totalCount - 1);
-    bkModalCtx.totalBytes = Math.max(0, bkModalCtx.totalBytes - freed);
-    updateBkModalHeader();
-    if (!$("#bkList .bk-row")) {
-      $("#bkList").innerHTML = renderBkEmptyState();
+    if (bkModalCtx === ctx) {
+      row?.remove();
+      if (grp && !grp.querySelector(".bk-row")) grp.remove();
+      ctx.totalCount = Math.max(0, ctx.totalCount - 1);
+      ctx.totalBytes = Math.max(0, ctx.totalBytes - freed);
+      updateBkModalHeader();
+      if (!$("#bkList .bk-row")) {
+        $("#bkList").innerHTML = renderBkEmptyState();
+      } else {
+        filterBackupsDom();
+      }
     }
     toast(t("toast_bk_deleted", { size: fmtSize(freed) }), "ok");
     rpc("backups_summary", "all", {}).then((bs) => {
@@ -9259,12 +10207,21 @@ async function executeDeleteBackup(btn, provider, dir) {
     }).catch(() => {});
   } catch (e) {
     toast(e.message, "err");
-    btn.disabled = false;
-    btn.innerHTML = `${ico("trash")}<span class="arm-label">${esc(t("delete"))}</span><span class="arm-bar"></span>`;
+    if (bkModalCtx === ctx && btn.isConnected) {
+      btn.disabled = false;
+      btn.innerHTML = `${ico("trash")}<span class="arm-label">${esc(t("delete"))}</span><span class="arm-bar"></span>`;
+    }
+  } finally {
+    ctx.pending = false;
   }
 }
 
+let deleteAllBkPending = false;
+let deleteAllBkReqId = 0;
+
 async function openDeleteAllBackups() {
+  if (deleteAllBkPending || bkModalCtx?.pending) return;
+  const reqId = ++deleteAllBkReqId;
   const listEl = $("#deleteAllBkList");
   const totalEl = $("#deleteAllBkTotal");
   const confirmBtn = $("#deleteAllBkConfirmBtn");
@@ -9276,6 +10233,7 @@ async function openDeleteAllBackups() {
   startLoad();
   try {
     const r = await rpc("backups_summary", "all", {});
+    if (reqId !== deleteAllBkReqId || !$("#deleteAllBkModal")?.classList.contains("open")) return;
     const rows = (r.providers || []).filter((p) => p.count > 0);
     if (!rows.length) {
       listEl.innerHTML = `<div class="list-empty">${esc(t("no_backups"))}</div>`;
@@ -9295,6 +10253,7 @@ async function openDeleteAllBackups() {
       <span>${esc(t("bk_count_lbl", { n: r.total_count }))} · ${fmtSize(r.total_bytes)}</span>`;
     confirmBtn.disabled = false;
   } catch (e) {
+    if (reqId !== deleteAllBkReqId || !$("#deleteAllBkModal")?.classList.contains("open")) return;
     listEl.innerHTML = `<div class="note err">${ico("alert")}<span>${esc(localizeBackendText(e.message))}</span></div>`;
   } finally {
     stopLoad();
@@ -9302,6 +10261,9 @@ async function openDeleteAllBackups() {
 }
 
 async function executeDeleteAllBackups() {
+  if (deleteAllBkPending) return;
+  deleteAllBkReqId++;
+  deleteAllBkPending = true;
   const btn = $("#deleteAllBkConfirmBtn");
   btn.disabled = true;
   btn.innerHTML = `${ico("loader", "spin")}<span>${esc(t("deleting_all"))}</span>`;
@@ -9313,8 +10275,9 @@ async function executeDeleteAllBackups() {
     const freed = Number(res.freed_bytes) || 0;
     const breakdown = res.breakdown || [];
 
-    closeModal("deleteAllBkModal");
-    closeModal("bkModal");
+    deleteAllBkPending = false;
+    closeModal("deleteAllBkModal", { force: true });
+    closeModal("bkModal", { force: true });
     if (STATE.active && STATE.active.readonlyBackup) {
       showOverview();
     }
@@ -9342,6 +10305,7 @@ async function executeDeleteAllBackups() {
   } catch (e) {
     toast(e.message, "err");
   } finally {
+    deleteAllBkPending = false;
     btn.disabled = false;
     btn.innerHTML = `${ico("trash")}<span>${esc(t("delete_all_confirm"))}</span>`;
   }
@@ -9377,7 +10341,7 @@ function renderProviderPickGrid(container, selectedId) {
 let exportCtx = null;
 
 function openExportModal(provider, cid, title) {
-  exportCtx = { provider, cid, title: title || cid, preset: "balanced", lastUrl: null };
+  exportCtx = { provider, cid, title: title || cid, preset: "balanced", lastUrl: null, pending: false };
   $("#exportChatPill").innerHTML = `${aiImg(provider)}<span class="chat-pill-title">${esc(exportCtx.title)}</span><span class="chat-pill-prov">${esc(PROV[provider]?.name || provider)}</span>`;
   $$(".preset-card", $("#exportPresetGrid")).forEach((b) => {
     b.classList.toggle("active", b.dataset.packPreset === "balanced");
@@ -9393,7 +10357,7 @@ function openExportModal(provider, cid, title) {
 
 $("#exportPresetGrid").addEventListener("click", (ev) => {
   const card = ev.target.closest(".preset-card");
-  if (!card || !exportCtx) return;
+  if (!card || !exportCtx || exportCtx.pending) return;
   exportCtx.preset = card.dataset.packPreset;
   $$(".preset-card", $("#exportPresetGrid")).forEach((b) => {
     b.classList.toggle("active", b === card);
@@ -9406,21 +10370,24 @@ async function triggerDownload(url, filename) {
 }
 
 $("#exportApplyBtn").onclick = async () => {
-  if (!exportCtx) return;
+  const ctx = exportCtx;
+  if (!ctx || ctx.pending) return;
+  ctx.pending = true;
   const btn = $("#exportApplyBtn");
   btn.disabled = true;
   btn.innerHTML = `${ico("loader", "spin")}<span>${esc(t("exporting"))}</span>`;
   startLoad();
   try {
     const data = await window.K1ttyDesktop.exportPack({
-      provider: exportCtx.provider,
-      cid: exportCtx.cid,
-      preset: exportCtx.preset,
+      provider: ctx.provider,
+      cid: ctx.cid,
+      preset: ctx.preset,
       include_tools: $("#exportIncludeTools").checked,
     });
+    if (exportCtx !== ctx) return;
     const st = data.stats || {};
     const dlUrl = `k1tty-export:${data.token}`;
-    exportCtx.lastUrl = dlUrl;
+    ctx.lastUrl = dlUrl;
     const resEl = $("#exportResult");
     resEl.innerHTML = `
       <div class="pack-result-head">
@@ -9440,9 +10407,12 @@ $("#exportApplyBtn").onclick = async () => {
   } catch (e) {
     toast(e.message, "err");
   } finally {
+    ctx.pending = false;
     stopLoad();
-    btn.disabled = false;
-    btn.innerHTML = `${ico("download")}<span>${esc(t("export_btn"))}</span>`;
+    if (exportCtx === ctx) {
+      btn.disabled = false;
+      btn.innerHTML = `${ico("download")}<span>${esc(t("export_btn"))}</span>`;
+    }
   }
 };
 
@@ -9452,7 +10422,7 @@ function openConvertModal(provider, cid, title) {
   const defaultDst = PROV_ORDER.find((p) => p !== provider && STATE.providers[p]?.available)
     || PROV_ORDER.find((p) => p !== provider)
     || provider;
-  convertCtx = { provider, cid, title: title || cid, dst: defaultDst };
+  convertCtx = { provider, cid, title: title || cid, dst: defaultDst, pending: false };
   $("#convertChatPill").innerHTML = `${aiImg(provider)}<span class="chat-pill-title">${esc(convertCtx.title)}</span><span class="chat-pill-prov">${esc(PROV[provider]?.name || provider)}</span>`;
   renderProviderPickGrid($("#convertTargetGrid"), defaultDst);
   $("#convertTitleInput").value = convertCtx.title;
@@ -9473,31 +10443,41 @@ $("#convertTargetGrid").addEventListener("click", (ev) => {
 });
 
 $("#convertApplyBtn").onclick = async () => {
-  if (!convertCtx) return;
-  if (!guardNotRunning(convertCtx.dst)) return;
+  if (!convertCtx || convertCtx.pending) return;
+  const context = convertCtx;
+  if (!guardNotRunning(context.dst)) return;
+  context.pending = true;
   const btn = $("#convertApplyBtn");
   btn.disabled = true;
   btn.innerHTML = `${ico("loader", "spin")}<span>${esc(t("converting"))}</span>`;
   try {
-    const r = await rpc("convert_chat", convertCtx.provider, {
-      cid: convertCtx.cid,
-      dst_provider: convertCtx.dst,
+    const r = await rpc("convert_chat", context.provider, {
+      cid: context.cid,
+      dst_provider: context.dst,
       title: $("#convertTitleInput").value.trim(),
       include_tools: $("#convertIncludeTools").checked,
     });
     const job = await waitJob(r.job_id);
     const res = job.result || {};
-    closeModal("convertModal");
-    toast(t("toast_converted", { prov: PROV[res.provider]?.name || convertCtx.dst }), "ok");
-    await refreshAll(true);
+    context.pending = false;
+    if (convertCtx === context) closeModal("convertModal", { force: true });
+    toast(t("toast_converted", { prov: PROV[res.provider]?.name || context.dst }), "ok");
     if (res.provider && res.cid) {
+      invalidateThreadCache(res.provider, res.cid);
+      const pRefresh = refreshAll(false, { silent: true });
       await openThread(res.provider, res.cid, { preserveSys: false });
+      pRefresh.catch(() => {});
+    } else {
+      refreshAll(false, { silent: true }).catch(() => {});
     }
   } catch (e) {
     toast(e.message, "err");
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = `${ico("repeat")}<span>${esc(t("convert_btn"))}</span>`;
+    context.pending = false;
+    if (convertCtx === context) {
+      btn.disabled = false;
+      btn.innerHTML = `${ico("repeat")}<span>${esc(t("convert_btn"))}</span>`;
+    }
   }
 };
 
@@ -9531,6 +10511,7 @@ function openImportModal() {
   importCtx = { file: null, bytes: null, info: null, dst: defaultDst, request: 0, pending: false };
   $("#importFileInput").value = "";
   $("#importDropTitle").textContent = t("drop_k1tty_hint");
+  $("#importDropTitle").title = "";
   $("#importDropMeta").textContent = "";
   $("#importInspectCard").classList.add("hidden");
   $("#importInspectCard").innerHTML = "";
@@ -9553,6 +10534,7 @@ async function handleImportFile(file) {
   showImportError(null);
   $("#importInspectCard").classList.add("hidden");
   $("#importDropTitle").textContent = file.name;
+  $("#importDropTitle").title = file.name;
   $("#importDropMeta").textContent = `${fmtSize(file.size)} · ${t("inspecting")}`;
   $("#importApplyBtn").disabled = true;
   startLoad();
@@ -9653,13 +10635,17 @@ $("#importApplyBtn").onclick = async () => {
     setImportPending(context, false);
   }
   if (!res) return;
-  if (importCtx === context) closeModal("importModal");
+  if (importCtx === context) closeModal("importModal", { force: true });
   toast(t("toast_imported", { prov: PROV[res.provider]?.name || context.dst }), "ok");
   try {
-    await refreshAll(true);
+    if (res.provider && res.cid) {
+      invalidateThreadCache(res.provider, res.cid);
+    }
+    const pRefresh = refreshAll(false, { silent: true });
     if (importCtx === context && res.provider && res.cid) {
       await openThread(res.provider, res.cid, { preserveSys: false });
     }
+    pRefresh.catch(() => {});
   } catch (e) {
     toast(e.message || String(e), "err");
   }
@@ -10335,6 +11321,7 @@ async function openGenerateModal() {
 async function genRefreshModels(overrideKey = "", opts = {}) {
   if (!genCtx || genCtx.busy) return;
   const silent = !!opts.silent;
+  const prevModel = genCtx.model;
   if (!silent) genSetError("genError", "genErrorDetails", null);
   const saveBtn = $("#genSaveKeyBtn");
   const refBtn = $("#genRefreshModelsBtn");
@@ -10357,12 +11344,22 @@ async function genRefreshModels(overrideKey = "", opts = {}) {
       $("#genApiKeyInput").value = "";
     }
     if ((res.provider || genCtx.provider) === genCtx.provider) {
-      genApplyProfileToState(genCtx.provider, res.config || genCtx.config);
-      if (Array.isArray(res.model_catalog) && res.model_catalog.length) {
-        genCtx.catalog = genNormalizeCatalog(res.model_catalog, res.models, genCtx.provider);
+      const inputVal = $("#genModelInput")?.value?.trim() || "";
+      const preserveModel = !!genCtx.busy || (silent && (genCtx.modelSearchDirty || inputVal !== genCtx.model || genCtx.model !== prevModel));
+      if (preserveModel) {
+        const prof = (res.config || genCtx.config)?.providers?.[genCtx.provider];
+        genCtx.catalog = Array.isArray(res.model_catalog) && res.model_catalog.length
+          ? genNormalizeCatalog(res.model_catalog, res.models, genCtx.provider)
+          : genNormalizeCatalog(prof?.model_catalog, prof?.models, genCtx.provider);
+        if (genCtx.dropdownOpen) genRenderModelsDropdown();
+      } else {
+        genApplyProfileToState(genCtx.provider, res.config || genCtx.config);
+        if (Array.isArray(res.model_catalog) && res.model_catalog.length) {
+          genCtx.catalog = genNormalizeCatalog(res.model_catalog, res.models, genCtx.provider);
+        }
+        genSyncApiUI();
+        if (genCtx.dropdownOpen) genRenderModelsDropdown();
       }
-      genSyncApiUI();
-      if (genCtx.dropdownOpen) genRenderModelsDropdown();
     }
     if (!silent) {
       toast(t("gen_toast_models_ok", { provider: genProviderName(genCtx.provider), n: (res.models || []).length }), "ok");
@@ -10371,8 +11368,8 @@ async function genRefreshModels(overrideKey = "", opts = {}) {
     if (!silent) genSetError("genError", "genErrorDetails", e);
   } finally {
     if (!silent) stopLoad();
-    if (saveBtn) saveBtn.disabled = false;
-    if (refBtn) refBtn.disabled = false;
+    if (saveBtn) saveBtn.disabled = !!genCtx?.busy;
+    if (refBtn) refBtn.disabled = !!genCtx?.busy;
   }
 }
 
@@ -10526,14 +11523,18 @@ async function saveGeneratedDialogue() {
     genCtx.draftId = null;
     genCtx.stage = "config";
   }
-  closeModal("generateModal");
+  closeModal("generateModal", { force: true });
   genClearTimer();
   toast(t("gen_toast_saved", { prov: PROV[targetProv]?.name || targetProv }), "ok");
   try {
-    await refreshAll(true);
+    if (targetProv && targetCid) {
+      invalidateThreadCache(targetProv, targetCid);
+    }
+    const pRefresh = refreshAll(false, { silent: true });
     if (targetProv && targetCid) {
       await openThread(targetProv, targetCid, { preserveSys: false });
     }
+    pRefresh.catch(() => {});
   } catch (e) {
     toast(e.message || String(e), "err");
   }
@@ -10956,10 +11957,19 @@ $("#convList").addEventListener("click", (ev) => {
   const hitKey = item.dataset.hitKey || "";
   const hitKind = item.dataset.hitKind || "";
   const hitQuery = fullTextMode ? STATE.searchQuery.trim() : "";
-  openThread(prov, cid, { preserveSys: false }).then(() => {
-    if (hitKey) {
-      if (hitQuery) openThreadSearch(hitQuery, { autoJump: false });
-      jumpToMessageKey(hitKey, hitKind);
+  openThread(prov, cid, { preserveSys: false }).then(async () => {
+    if (!hitKey || STATE.active?.provider !== prov || STATE.active?.id !== cid) return;
+    if (hitQuery) {
+      const bar = $("#threadSearchBar");
+      const input = $("#threadSearchInput");
+      if (bar && input) {
+        bar.classList.remove("hidden");
+        input.value = hitQuery;
+      }
+    }
+    const jumped = await jumpToMessageKey(hitKey, hitKind);
+    if (jumped && hitQuery && STATE.active?.provider === prov && STATE.active?.id === cid) {
+      openThreadSearch(hitQuery, { autoJump: false });
     }
   });
 });
@@ -11058,9 +12068,11 @@ document.addEventListener("click", (ev) => {
       nudgeEditModal();
       return;
     }
-    const guardModal = (ev.target.id === "noticeModal" && !!$("#noticeTextInput")?.value?.trim())
+    const guardModal = isModalPending(ev.target.id)
+      || (ev.target.id === "noticeModal" && !!$("#noticeTextInput")?.value?.trim())
+      || (ev.target.id === "tasksModal" && isTasksModalDirty())
       || (ev.target.id === "lockModal" && !!$("#lockReasonInput")?.value?.trim())
-      || (ev.target.id === "generateModal" && (genCtx?.busy || genCtx?.stage === "preview" || !!$("#genScenario")?.value?.trim() || !!$("#genSystemPrompt")?.value?.trim()));
+      || (ev.target.id === "generateModal" && (genCtx?.stage === "preview" || !!$("#genTopicInput")?.value?.trim() || !!$("#genSysPromptInput")?.value?.trim()));
     if (guardModal) {
       const box = ev.target.querySelector(".modal");
       if (box) {
@@ -11070,8 +12082,7 @@ document.addEventListener("click", (ev) => {
       }
       return;
     }
-    ev.target.classList.remove("open");
-    disarmAll();
+    closeModal(ev.target.id);
     return;
   }
 
@@ -11090,27 +12101,29 @@ document.addEventListener("click", (ev) => {
     if (!STATE.active || !guardNotRunning(STATE.active.provider)) return;
     handleArmedClick(actEl, t("confirm"), () => executeDeleteSingle(actEl, actEl.dataset.key));
   } else if (act === "inspect-bk") {
+    if (bkModalCtx?.pending) return;
     openBackupResearch(actEl.dataset.prov, actEl.dataset.dir, actEl.dataset.name, actEl.dataset.title, { preserveSys: false });
   } else if (act === "restore-bk") {
-    if (!guardNotRunning(actEl.dataset.prov)) return;
+    if (bkModalCtx?.pending || !guardNotRunning(actEl.dataset.prov)) return;
     handleArmedClick(actEl, t("confirm"), () => executeRestore(actEl, actEl.dataset.prov, actEl.dataset.dir));
   } else if (act === "delete-bk") {
+    if (bkModalCtx?.pending) return;
     handleArmedClick(actEl, t("confirm"), () => executeDeleteBackup(actEl, actEl.dataset.prov, actEl.dataset.dir));
   } else if (act === "clamp") {
     const block = actEl.closest(".msg-block, .notice-block");
     const body = block?.querySelector(".msg-body");
     if (!body) return;
-    if (body.classList.contains("clamped") && body.hasAttribute("data-clamped-preview")) {
-      hydrateClampedBody(block);
-    }
+    const hydrated = body.classList.contains("clamped") && body.hasAttribute("data-clamped-preview")
+      ? hydrateClampedBody(block)
+      : false;
     const clamped = body.classList.toggle("clamped");
     actEl.innerHTML = clamped
       ? `${ico("chev-down")}<span>${esc(t("show_more"))}</span>`
       : `${ico("chev-up")}<span>${esc(t("collapse"))}</span>`;
-    if (!clamped && typeof applyThreadSearchHighlights === "function") {
+    if (!clamped && hydrated && typeof applyThreadSearchHighlights === "function") {
       const findBar = $("#threadSearchBar");
       if (findBar && !findBar.classList.contains("hidden")) {
-        applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl);
+        applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl, block);
       }
     }
     feedScrollbar?.update();
@@ -11143,38 +12156,76 @@ document.addEventListener("keydown", (ev) => {
       return;
     }
     closeCtxMenu();
-    const editOpen = $("#editModal")?.classList.contains("open");
-    $$(".modal-bg.open").forEach((m) => {
-      if (m.id !== "editModal") m.classList.remove("open");
-    });
-    disarmAll();
-    if (editOpen) {
-      if (!$("#editFindBar")?.classList.contains("hidden")) {
-        toggleEditFindBar(false);
-        return;
-      }
-      requestCloseEditModal(false);
+    const dd = $("#genModelDropdown");
+    if (dd && !dd.classList.contains("hidden")) {
+      genSetDropdownOpen(false);
       return;
     }
+    const openModals = $$(".modal-bg.open");
+    if (openModals.length) {
+      let topModal = openModals[openModals.length - 1];
+      if (typeof getComputedStyle === "function" && openModals.length > 1) {
+        let bestZ = Number(getComputedStyle(topModal).zIndex) || 0;
+        for (let i = openModals.length - 2; i >= 0; i--) {
+          const z = Number(getComputedStyle(openModals[i]).zIndex) || 0;
+          if (z > bestZ) {
+            bestZ = z;
+            topModal = openModals[i];
+          }
+        }
+      }
+      if (topModal.id === "editModal") {
+        if (!$("#editFindBar")?.classList.contains("hidden")) {
+          toggleEditFindBar(false);
+          return;
+        }
+        requestCloseEditModal(false);
+        return;
+      }
+      if (topModal.id === "tasksModal") {
+        if (tasksCtx?.pending) return;
+        if (isTasksModalDirty() && tasksCtx && !tasksCtx.escArmed) {
+          tasksCtx.escArmed = true;
+          const box = topModal.querySelector(".modal");
+          if (box) {
+            box.classList.remove("modal-nudge");
+            void box.offsetWidth;
+            box.classList.add("modal-nudge");
+          }
+          return;
+        }
+      }
+      if (isModalPending(topModal.id)) return;
+      closeModal(topModal.id);
+      disarmAll();
+      return;
+    }
+    disarmAll();
     if (msgSelectMode && !msgSelectBusy) exitMsgSelectMode();
     return;
   }
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "b") {
+  const code = ev.code || (ev.key?.length === 1 ? `Key${ev.key.toUpperCase()}` : ev.key);
+  if ((ev.ctrlKey || ev.metaKey) && code === "KeyB") {
     ev.preventDefault();
     toggleDrawer();
     return;
   }
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && $("#editModal").classList.contains("open")) {
+  if ((ev.ctrlKey || ev.metaKey) && code === "KeyF" && $("#editModal").classList.contains("open")) {
     ev.preventDefault();
     toggleEditFindBar(true);
     return;
   }
-  if ((ev.ctrlKey || ev.metaKey) && (ev.key === "Enter" || ev.key.toLowerCase() === "s") && $("#editModal").classList.contains("open")) {
+  if ((ev.ctrlKey || ev.metaKey) && (ev.key === "Enter" || code === "KeyS") && $("#editModal").classList.contains("open")) {
     ev.preventDefault();
     applyEdit();
     return;
   }
-  if (ev.key === "/" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && $("#tasksModal")?.classList.contains("open")) {
+    ev.preventDefault();
+    saveClaudeTasks();
+    return;
+  }
+  if (ev.key === "/" && !["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName) && !document.querySelector?.('.modal-bg.open, dialog[open]')) {
     ev.preventDefault();
     if (!drawerDesktopOpen) toggleDrawer(true);
     if (isMobile()) toggleDrawer(true);
@@ -11213,15 +12264,21 @@ async function refreshAll(force = false, { silent = false } = {}) {
   }
   const task = (async () => {
     try {
-      const [stRes, cvRes, bkRes] = await Promise.all([
+      let stateLoaded = false;
+      const backupsPromise = rpc("backups_summary", "all", {}).catch(() => null);
+      backupsPromise.then((bkRes) => {
+        if (!bkRes) return;
+        STATE.backupsSummary = bkRes;
+        if (stateLoaded && !STATE.active) renderOverview();
+      });
+      const [stRes, cvRes] = await Promise.all([
         rpc("state", "all", { force }),
         rpc("convs", "all", { refresh: force }),
-        rpc("backups_summary", "all", {}).catch(() => null),
       ]);
       STATE.providers = stRes.providers || {};
       if (stRes.settings) STATE.settings = stRes.settings;
       STATE.allConvs = cvRes.convs || [];
-      if (bkRes) STATE.backupsSummary = bkRes;
+      stateLoaded = true;
       applyAutoBackupUI();
       applyAutoRestartHubUI();
       renderSidebar();
@@ -11365,13 +12422,17 @@ function attachOverlayScrollbar(scroller, host, { top = 8, bottom = 8, right = 4
   };
 
   const scheduleResizeMeasure = () => {
-    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (now - lastScrollTs < 260) return;
+    if (!scroller.classList.contains("hidden")) {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - lastScrollTs < 260) return;
+    }
     if (resizeTimer) return;
     resizeTimer = setTimeout(() => {
       resizeTimer = 0;
-      const tNow = typeof performance !== "undefined" ? performance.now() : Date.now();
-      if (tNow - lastScrollTs < 260) return;
+      if (!scroller.classList.contains("hidden")) {
+        const tNow = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (tNow - lastScrollTs < 260) return;
+      }
       scheduleMeasure();
     }, 80);
   };
@@ -11458,11 +12519,28 @@ function attachOverlayScrollbar(scroller, host, { top = 8, bottom = 8, right = 4
     ro.observe(scroller);
     if (scroller.firstElementChild && scroller.id !== "feedScroll") ro.observe(scroller.firstElementChild);
   }
+  const appearanceLayoutSig = (detail) => {
+    const s = detail || window.K1ttyAppearance?.getSettings?.();
+    if (!s) return "";
+    return `${s.density}|${s.textSize}|${s.lineHeight}|${s.readingWidth}`;
+  };
+  let lastLayoutSig = appearanceLayoutSig();
   window.addEventListener("resize", scheduleResizeMeasure, { passive: true });
-  window.addEventListener("k1tty:appearancechange", scheduleMeasure);
+  window.addEventListener("k1tty:appearancechange", (ev) => {
+    const nextSig = appearanceLayoutSig(ev?.detail);
+    if (nextSig && nextSig === lastLayoutSig) return;
+    lastLayoutSig = nextSig;
+    scheduleMeasure();
+  });
   scheduleMeasure();
   return {
-    update: scheduleMeasure,
+    update: () => {
+      scheduleMeasure();
+    },
+    reset: () => {
+      cachedSh = 0;
+      scheduleMeasure();
+    },
     getMetrics: () => ({ sh: cachedSh, ch: cachedCh, hasScroll }),
     track,
   };
@@ -11626,6 +12704,7 @@ async function runBatchDelete() {
   let deleted = 0;
   let skipped = 0;
   let activeRemoved = false;
+  const deletedKeys = new Set();
   try {
     for (const item of items) {
       const rowEl = rowByKey.get(item.key);
@@ -11638,9 +12717,10 @@ async function runBatchDelete() {
         const r = await rpc("delete_conv", item.provider, { cid: item.cid, confirm: true });
         await waitJob(r.job_id);
         invalidateThreadCache(item.provider, item.cid);
-        STATE.allConvs = STATE.allConvs.filter((c) => !(c.provider === item.provider && c.id === item.cid));
+        deletedKeys.add(item.key);
         selectedConvKeys.delete(item.key);
         pinnedSet.delete(item.key);
+        sidebarRowElMap.delete(item.key);
         if (rowEl?.isConnected) {
           rowEl.remove();
           if (box) {
@@ -11648,7 +12728,6 @@ async function runBatchDelete() {
             box.__k1ttySidebarFp = null;
           }
         }
-        updateSidebarProviderCounts();
         if (STATE.active && STATE.active.provider === item.provider && STATE.active.id === item.cid) {
           activeRemoved = true;
         }
@@ -11657,6 +12736,10 @@ async function runBatchDelete() {
         rowEl?.classList.remove("is-deleting");
         skipped++;
       }
+    }
+    if (deletedKeys.size) {
+      STATE.allConvs = STATE.allConvs.filter((c) => !deletedKeys.has(c.__k1ttyKey || `${c.provider}:${c.id}`));
+      updateSidebarProviderCounts();
     }
     savePins();
     if (activeRemoved) showOverview();
@@ -11770,13 +12853,91 @@ let threadFindWholeWord = false;
 let activeFindEl = null;
 let autoOpenedFindDetails = [];
 let activeFindRange = null;
+let threadFindHighlightSig = "";
+let findBlockRanges = new WeakMap();
 
 function findHighlightApi() {
   return typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function" && typeof document.createRange === "function";
 }
 
+function getBlockElForBody(body) {
+  return body?.closest?.(".msg-block, .tool-block, .notice-block") || body?.parentElement || body;
+}
+
+function removeBlockFindHighlights(block) {
+  if (!block || !findHighlightApi()) return;
+  const prev = findBlockRanges.get(block);
+  if (!prev || !prev.length) return;
+  const all = CSS.highlights.get("k1tty-find");
+  const active = CSS.highlights.get("k1tty-find-active");
+  for (let i = 0; i < prev.length; i++) {
+    const r = prev[i];
+    if (all) all.delete(r);
+    if (active) active.delete(r);
+    if (activeFindRange === r) activeFindRange = null;
+  }
+  findBlockRanges.delete(block);
+  if (all && !all.size) CSS.highlights.delete("k1tty-find");
+  if (active && !active.size) CSS.highlights.delete("k1tty-find-active");
+}
+
+function isExcludedFindTextNode(node, body) {
+  let p = node.parentElement;
+  while (p && p !== body) {
+    const tag = p.tagName;
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "MARK" || tag === "BUTTON") {
+      return true;
+    }
+    if (p.classList && (p.classList.contains("katex") || p.classList.contains("md-expand-bar") || p.classList.contains("clamp-bar"))) {
+      return true;
+    }
+    p = p.parentElement;
+  }
+  return false;
+}
+
+function collectBodyFindRanges(body, rx, out, limit) {
+  const pushFromNode = (textNode) => {
+    const val = textNode.nodeValue;
+    if (!val || !val.length) return false;
+    rx.lastIndex = 0;
+    let m = rx.exec(val);
+    while (m) {
+      if (!m[0].length) {
+        rx.lastIndex++;
+        m = rx.exec(val);
+        continue;
+      }
+      if (limit > 0 && out.length >= limit) return true;
+      const range = document.createRange();
+      range.setStart(textNode, m.index);
+      range.setEnd(textNode, m.index + m[0].length);
+      out.push(range);
+      m = rx.exec(val);
+    }
+    return false;
+  };
+  if (body.childNodes.length === 1 && body.firstChild.nodeType === 3) {
+    pushFromNode(body.firstChild);
+    return;
+  }
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const val = node.nodeValue;
+      if (!val || !val.length) return NodeFilter.FILTER_REJECT;
+      return isExcludedFindTextNode(node, body) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let cur;
+  while ((cur = walker.nextNode())) {
+    if (pushFromNode(cur)) return;
+  }
+}
+
 function clearThreadSearchHighlights() {
   activeFindRange = null;
+  threadFindHighlightSig = "";
+  findBlockRanges = new WeakMap();
   if (findHighlightApi()) {
     CSS.highlights.delete("k1tty-find");
     CSS.highlights.delete("k1tty-find-active");
@@ -11818,28 +12979,54 @@ function buildThreadSearchRegex(query, wholeWord) {
   }
 }
 
-function applyThreadSearchHighlights(query, wholeWord, activeRow) {
-  clearThreadSearchHighlights();
+function applyThreadSearchHighlights(query, wholeWord, activeRow, rootEl = null) {
+  const incremental = !!rootEl;
+  const useApi = findHighlightApi();
+  if (!incremental) {
+    clearThreadSearchHighlights();
+  } else if (typeof rootEl.querySelectorAll === "function") {
+    const oldMarks = rootEl.querySelectorAll("mark.find-hl");
+    if (oldMarks.length) {
+      const parents = new Set();
+      for (const mark of oldMarks) {
+        const parent = mark.parentNode;
+        if (!parent) continue;
+        parents.add(parent);
+        parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+      }
+      for (const parent of parents) {
+        if (typeof parent.normalize === "function") parent.normalize();
+      }
+    }
+  }
   if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return;
   const rx = buildThreadSearchRegex(query, wholeWord);
   if (!rx) return;
-  const feed = $("#chatFeed");
-  if (!feed || typeof feed.querySelectorAll !== "function") return;
-  const bodies = feed.querySelectorAll(".msg-body, .tool-body");
-  const useApi = findHighlightApi();
+  const scope = rootEl || $("#chatFeed");
+  if (!scope || typeof scope.querySelectorAll !== "function") return;
+  const bodies = scope.matches?.(".msg-body, .tool-body")
+    ? [scope]
+    : scope.querySelectorAll(".msg-body, .tool-body");
   const MAX_FIND_RANGES = 2000;
   const MAX_FIND_MARKS = 1500;
   const ranges = [];
   const activeRanges = [];
+  const blockRangeMap = new Map();
+  const clearedBlocks = incremental && useApi ? new Set() : null;
   let markCount = 0;
   for (let bi = 0; bi < bodies.length; bi++) {
     const body = bodies[bi];
+    const blockEl = getBlockElForBody(body);
+    if (clearedBlocks && blockEl && !clearedBlocks.has(blockEl)) {
+      clearedBlocks.add(blockEl);
+      removeBlockFindHighlights(blockEl);
+    }
     if (!body.firstChild || body.hasAttribute("data-lazy-tool")) continue;
     const isActiveRow = !!(activeRow && (activeRow === body.parentElement || activeRow.contains(body)));
     if (!isActiveRow && ((useApi && ranges.length >= MAX_FIND_RANGES) || (!useApi && markCount >= MAX_FIND_MARKS))) {
       continue;
     }
-    if (body.hasAttribute("data-clamped-preview")) {
+    if (isActiveRow && body.hasAttribute("data-clamped-preview")) {
       const blk = body.parentElement;
       const fullTxt = blk?.__k1ttyFullText ?? blk?.__k1ttyItem?.text ?? "";
       rx.lastIndex = 0;
@@ -11850,51 +13037,33 @@ function applyThreadSearchHighlights(query, wholeWord, activeRow) {
     const bodyText = body.textContent || "";
     rx.lastIndex = 0;
     if (!bodyText || !rx.test(bodyText)) continue;
-    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const val = node.nodeValue;
-        if (!val || !val.length) return NodeFilter.FILTER_REJECT;
-        rx.lastIndex = 0;
-        if (!rx.test(val)) return NodeFilter.FILTER_REJECT;
-        let p = node.parentElement;
-        while (p && p !== body) {
-          const tag = p.tagName;
-          if (tag === "SCRIPT" || tag === "STYLE" || tag === "MARK" || tag === "BUTTON") {
-            return NodeFilter.FILTER_REJECT;
-          }
-          if (p.classList && (p.classList.contains("katex") || p.classList.contains("md-expand-bar") || p.classList.contains("clamp-bar"))) {
-            return NodeFilter.FILTER_REJECT;
-          }
-          p = p.parentElement;
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
-    const textNodes = [];
-    let cur;
-    while ((cur = walker.nextNode())) textNodes.push(cur);
     if (useApi) {
-      for (let ti = 0; ti < textNodes.length; ti++) {
-        const textNode = textNodes[ti];
-        const val = textNode.nodeValue;
-        rx.lastIndex = 0;
-        let m = rx.exec(val);
-        while (m) {
-          if (!m[0].length) {
-            rx.lastIndex++;
-            m = rx.exec(val);
-            continue;
-          }
-          if (!isActiveRow && ranges.length >= MAX_FIND_RANGES) break;
-          const range = document.createRange();
-          range.setStart(textNode, m.index);
-          range.setEnd(textNode, m.index + m[0].length);
-          (isActiveRow ? activeRanges : ranges).push(range);
-          m = rx.exec(val);
+      const targetArr = isActiveRow ? activeRanges : ranges;
+      const startIdx = targetArr.length;
+      collectBodyFindRanges(body, rx, targetArr, isActiveRow ? 0 : MAX_FIND_RANGES);
+      if (blockEl && targetArr.length > startIdx) {
+        const prevList = blockRangeMap.get(blockEl);
+        if (prevList) {
+          for (let ri = startIdx; ri < targetArr.length; ri++) prevList.push(targetArr[ri]);
+        } else {
+          blockRangeMap.set(blockEl, targetArr.slice(startIdx));
         }
-        if (!isActiveRow && ranges.length >= MAX_FIND_RANGES) break;
       }
       continue;
+    }
+    const textNodes = [];
+    if (body.childNodes.length === 1 && body.firstChild.nodeType === 3) {
+      textNodes.push(body.firstChild);
+    } else {
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          const val = node.nodeValue;
+          if (!val || !val.length) return NodeFilter.FILTER_REJECT;
+          return isExcludedFindTextNode(node, body) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      let cur;
+      while ((cur = walker.nextNode())) textNodes.push(cur);
     }
     for (let ti = 0; ti < textNodes.length; ti++) {
       if (!isActiveRow && markCount >= MAX_FIND_MARKS) break;
@@ -11930,14 +13099,78 @@ function applyThreadSearchHighlights(query, wholeWord, activeRow) {
     }
   }
   if (useApi) {
-    const all = new Highlight();
-    for (let i = 0; i < ranges.length; i++) all.add(ranges[i]);
-    const active = new Highlight();
-    for (let i = 0; i < activeRanges.length; i++) active.add(activeRanges[i]);
-    if (ranges.length) CSS.highlights.set("k1tty-find", all);
-    if (activeRanges.length) CSS.highlights.set("k1tty-find-active", active);
-    activeFindRange = activeRanges[0] || null;
+    for (const [blk, blkRanges] of blockRangeMap) {
+      findBlockRanges.set(blk, blkRanges);
+    }
+    if (incremental) {
+      if (ranges.length) {
+        const all = CSS.highlights.get("k1tty-find") || new Highlight();
+        for (let i = 0; i < ranges.length; i++) all.add(ranges[i]);
+        CSS.highlights.set("k1tty-find", all);
+      }
+      if (activeRanges.length) {
+        const active = CSS.highlights.get("k1tty-find-active") || new Highlight();
+        active.priority = 1;
+        for (let i = 0; i < activeRanges.length; i++) active.add(activeRanges[i]);
+        CSS.highlights.set("k1tty-find-active", active);
+        activeFindRange = activeRanges[0];
+      }
+    } else {
+      if (ranges.length) {
+        const all = new Highlight();
+        for (let i = 0; i < ranges.length; i++) all.add(ranges[i]);
+        CSS.highlights.set("k1tty-find", all);
+      }
+      if (activeRanges.length) {
+        const active = new Highlight();
+        active.priority = 1;
+        for (let i = 0; i < activeRanges.length; i++) active.add(activeRanges[i]);
+        CSS.highlights.set("k1tty-find-active", active);
+      }
+      activeFindRange = activeRanges[0] || null;
+      threadFindHighlightSig = `${String(query || "").trim()}\x1f${wholeWord ? 1 : 0}\x1f${transcriptRenderSequence}`;
+    }
   }
+}
+
+function updateActiveThreadSearchHighlight(query, wholeWord, activeRow) {
+  if (!findHighlightApi() || typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return;
+  const rx = buildThreadSearchRegex(query, wholeWord);
+  if (!rx || !activeRow || typeof activeRow.querySelectorAll !== "function") {
+    CSS.highlights.delete("k1tty-find-active");
+    activeFindRange = null;
+    return;
+  }
+  const prevActive = CSS.highlights.get("k1tty-find-active");
+  if (prevActive && prevActive.size) {
+    const all = CSS.highlights.get("k1tty-find") || new Highlight();
+    for (const r of prevActive) all.add(r);
+    CSS.highlights.set("k1tty-find", all);
+  }
+  const blockEl = getBlockElForBody(activeRow);
+  removeBlockFindHighlights(blockEl);
+  const bodies = activeRow.matches?.(".msg-body, .tool-body")
+    ? [activeRow]
+    : activeRow.querySelectorAll(".msg-body, .tool-body");
+  const activeRanges = [];
+  for (let bi = 0; bi < bodies.length; bi++) {
+    const body = bodies[bi];
+    if (!body.firstChild || body.hasAttribute("data-lazy-tool")) continue;
+    const bodyText = body.textContent || "";
+    rx.lastIndex = 0;
+    if (!bodyText || !rx.test(bodyText)) continue;
+    collectBodyFindRanges(body, rx, activeRanges, 0);
+  }
+  if (activeRanges.length) {
+    const active = new Highlight();
+    active.priority = 1;
+    for (let i = 0; i < activeRanges.length; i++) active.add(activeRanges[i]);
+    CSS.highlights.set("k1tty-find-active", active);
+    if (blockEl) findBlockRanges.set(blockEl, activeRanges);
+  } else {
+    CSS.highlights.delete("k1tty-find-active");
+  }
+  activeFindRange = activeRanges[0] || null;
 }
 
 function clearThreadFindMarks() {
@@ -11986,7 +13219,7 @@ function scrollBlockIntoView(el) {
 }
 
 async function jumpToMessageKey(key, kind = "") {
-  if (!key || !STATE.active) return;
+  if (!key || !STATE.active) return false;
   const jumpSeq = ++threadJumpSeq;
   const context = STATE.active;
   const stale = () => jumpSeq !== threadJumpSeq || STATE.active !== context;
@@ -11995,7 +13228,23 @@ async function jumpToMessageKey(key, kind = "") {
   const focusFound = (el) => {
     if (!el || stale()) return;
     cancelBottomSettle();
-    clearThreadFindMarks();
+    const q = ($("#threadSearchInput")?.value || "").trim();
+    const sig = q ? `${q}\x1f${threadFindWholeWord ? 1 : 0}\x1f${transcriptRenderSequence}` : "";
+    const reuseHighlights = !!q && findHighlightApi() && threadFindHighlightSig === sig && (CSS.highlights.has("k1tty-find") || CSS.highlights.has("k1tty-find-active"));
+    if (reuseHighlights) {
+      if (activeFindEl) {
+        activeFindEl.classList.remove("find-active");
+        activeFindEl = null;
+      }
+      if (autoOpenedFindDetails.length) {
+        for (const d of autoOpenedFindDetails) {
+          if (d?.isConnected) d.open = false;
+        }
+        autoOpenedFindDetails = [];
+      }
+    } else {
+      clearThreadFindMarks();
+    }
     activeFindEl = el;
     el.classList.add("find-active");
     hydrateToolBlock(el, { highlight: false });
@@ -12008,20 +13257,23 @@ async function jumpToMessageKey(key, kind = "") {
       }
     });
     autoOpenedFindDetails = opened;
-    const q = ($("#threadSearchInput")?.value || "").trim();
-    if (q) applyThreadSearchHighlights(q, threadFindWholeWord, el);
-    const activeMark = activeFindRange || el.querySelector("mark.find-hl-active");
+    if (q) {
+      if (reuseHighlights) updateActiveThreadSearchHighlight(q, threadFindWholeWord, el);
+      else applyThreadSearchHighlights(q, threadFindWholeWord, el);
+    }
+    scrollBlockIntoView(el);
     const scroll = $("#feedScroll");
-    if (activeMark && scroll && (el.offsetHeight > scroll.clientHeight * 0.7 || el.getBoundingClientRect().height > scroll.clientHeight * 0.7)) {
-      if (activeMark === activeFindRange) {
+    if (scroll && el.offsetHeight > scroll.clientHeight * 0.7) {
+      if (activeFindRange) {
         const rect = activeFindRange.getBoundingClientRect();
-        const box = scroll.getBoundingClientRect();
-        scroll.scrollTop += rect.top - box.top - (scroll.clientHeight - rect.height) / 2;
+        if (rect.height > 0) {
+          const box = scroll.getBoundingClientRect();
+          scroll.scrollTop += rect.top - box.top - (scroll.clientHeight - rect.height) / 2;
+        }
       } else {
-        scrollBlockIntoView(activeMark);
+        const activeMark = el.querySelector("mark.find-hl-active");
+        if (activeMark) scrollBlockIntoView(activeMark);
       }
-    } else {
-      scrollBlockIntoView(el);
     }
     updateScrollBtn();
     feedScrollbar?.update();
@@ -12030,7 +13282,7 @@ async function jumpToMessageKey(key, kind = "") {
   let el = findEl();
   if (el) {
     focusFound(el);
-    return;
+    return true;
   }
 
   const targetShowSys = STATE.showSys || (!!kind && kind !== "user" && kind !== "assistant");
@@ -12048,21 +13300,31 @@ async function jumpToMessageKey(key, kind = "") {
       limit: 45,
       include_tools: targetShowSys,
     });
-    if (stale() || token !== STATE.loadingThreadToken) return;
+    if (stale() || token !== STATE.loadingThreadToken) return false;
     context.transcriptCache?.clear();
     const committed = await applyTranscriptResponse(page, {
       preserve: false,
       showSys: targetShowSys,
       scrollMode: "none",
       windowKey: String(key),
+      skipFindHighlights: true,
     });
-    if (!committed || stale()) return;
+    if (!committed || stale()) return false;
     el = findEl();
-    if (el) focusFound(el);
+    if (el) {
+      focusFound(el);
+    } else {
+      const findBar = $("#threadSearchBar");
+      if (findBar && !findBar.classList.contains("hidden")) {
+        applyThreadSearchHighlights($("#threadSearchInput")?.value || "", threadFindWholeWord, activeFindEl);
+      }
+    }
+    return true;
   } catch (e) {
     if (!stale() && token === STATE.loadingThreadToken) {
       toast(e?.message || String(e), "err");
     }
+    return false;
   } finally {
     finishThreadTransition(token);
   }
@@ -12094,9 +13356,9 @@ function stepThreadMatch(delta) {
 
 function scheduleThreadSearch({ autoJump = true } = {}) {
   clearTimeout(threadFindTimer);
-  threadJumpSeq++;
   const q = ($("#threadSearchInput")?.value || "").trim();
   if (!q || !STATE.active || STATE.active.readonlyBackup) {
+    threadJumpSeq++;
     threadFindSeq++;
     threadFindMatches = [];
     threadFindTotal = 0;
@@ -12105,14 +13367,16 @@ function scheduleThreadSearch({ autoJump = true } = {}) {
     syncThreadFindCount();
     return;
   }
+  if (autoJump) threadJumpSeq++;
   const seq = ++threadFindSeq;
   const { provider, id } = STATE.active;
-  const includeTools = !!STATE.showSys;
   const wholeWord = threadFindWholeWord;
   threadFindTimer = setTimeout(async () => {
     try {
+      if (seq !== threadFindSeq || !STATE.active || STATE.active.provider !== provider || STATE.active.id !== id) return;
+      const includeTools = !!STATE.showSys;
       const res = await rpc("search_thread", provider, { cid: id, query: q, include_tools: includeTools, whole_word: wholeWord });
-      if (seq !== threadFindSeq) return;
+      if (seq !== threadFindSeq || !STATE.active || STATE.active.provider !== provider || STATE.active.id !== id) return;
       threadFindMatches = Array.isArray(res?.matches) ? res.matches : [];
       threadFindTotal = Number(res?.total) || threadFindMatches.length;
       if (autoJump) {
@@ -12246,20 +13510,33 @@ async function loadContextStats(provider, cid, token) {
   }
 }
 
+function syncSlimControlsDisabled(disabled) {
+  const rm = $("#slimRemoveThinking");
+  const tr = $("#slimTrimTools");
+  if (rm) rm.disabled = !!disabled;
+  if (tr) tr.disabled = !!disabled;
+  $$("[data-slim-kb]", $("#slimThresholdChips")).forEach((b) => {
+    b.disabled = !!disabled;
+  });
+}
+
 async function refreshSlimPreview() {
-  if (!slimCtx) return;
+  const ctx = slimCtx;
+  if (!ctx || ctx.pending) return;
+  const reqId = ++ctx.request;
   const applyBtn = $("#slimApplyBtn");
   disarmButton(applyBtn);
   const removeThinking = $("#slimRemoveThinking").checked;
   const trimTools = $("#slimTrimTools").checked;
   try {
-    const prev = await rpc("preview_slim", slimCtx.provider, {
-      cid: slimCtx.cid,
+    const prev = await rpc("preview_slim", ctx.provider, {
+      cid: ctx.cid,
       remove_thinking: removeThinking,
       trim_heavy_tools: trimTools,
-      tool_threshold_kb: slimCtx.thresholdKb,
+      tool_threshold_kb: ctx.thresholdKb,
     });
-    slimCtx.preview = prev;
+    if (slimCtx !== ctx || ctx.request !== reqId || ctx.pending || !$("#slimModal")?.classList.contains("open")) return;
+    ctx.preview = prev;
     $("#slimThinkingMeta").textContent = `${prev.thinking_count} · ${fmtSize(prev.thinking_bytes)} (~${fmtTokens(prev.thinking_tokens)} ${t("tok_unit")})`;
     $("#slimToolsMeta").textContent = `${prev.heavy_tool_count} · ${fmtSize(prev.heavy_tool_bytes)} (~${fmtTokens(prev.heavy_tool_tokens)} ${t("tok_unit")})`;
     const sav = $("#slimSavings");
@@ -12282,6 +13559,8 @@ async function refreshSlimPreview() {
       applyBtn.disabled = true;
     }
   } catch (e) {
+    if (slimCtx !== ctx || ctx.request !== reqId || !$("#slimModal")?.classList.contains("open")) return;
+    ctx.preview = null;
     $("#slimSavings").textContent = e.message || String(e);
     applyBtn.disabled = true;
   }
@@ -12290,7 +13569,9 @@ async function refreshSlimPreview() {
 async function openSlimModal() {
   if (!STATE.active || STATE.active.readonlyBackup) return;
   const { provider, id } = STATE.active;
-  slimCtx = { provider, cid: id, thresholdKb: 4, preview: null };
+  const ctx = slimCtx = { provider, cid: id, thresholdKb: 4, preview: null, pending: false, request: 0 };
+  const reqId = ++ctx.request;
+  syncSlimControlsDisabled(false);
   $("#slimRemoveThinking").checked = true;
   $("#slimTrimTools").checked = true;
   $$("[data-slim-kb]", $("#slimThresholdChips")).forEach((b) => {
@@ -12305,6 +13586,7 @@ async function openSlimModal() {
   openModal("slimModal");
   try {
     const st = lastContextStats?.cid === id ? lastContextStats : await rpc("context_stats", provider, { cid: id });
+    if (slimCtx !== ctx || ctx.request !== reqId || !$("#slimModal")?.classList.contains("open")) return;
     lastContextStats = st;
     $("#slimStatsGrid").innerHTML = `
       <div class="slim-stat"><b>~${fmtTokens(st.total_tokens)}</b><span>${esc(t("slim_total_tok"))}</span></div>
@@ -12321,37 +13603,56 @@ async function openSlimModal() {
     }
     await refreshSlimPreview();
   } catch (e) {
-    toast(e.message || String(e), "err");
+    if (slimCtx === ctx && $("#slimModal")?.classList.contains("open")) {
+      toast(e.message || String(e), "err");
+    }
   }
 }
 
 async function executeSlim() {
-  if (!slimCtx) return;
-  if (!guardNotRunning(slimCtx.provider)) return;
+  const ctx = slimCtx;
+  if (!ctx || ctx.pending) return;
+  if (!guardNotRunning(ctx.provider)) return;
+  if (!beginTranscriptMutation(ctx)) return;
+  ctx.pending = true;
+  ctx.request++;
+  syncSlimControlsDisabled(true);
   const applyBtn = $("#slimApplyBtn");
   applyBtn.disabled = true;
   startLoad();
+  let changed = false;
   try {
-    const r = await rpc("apply_slim", slimCtx.provider, {
-      cid: slimCtx.cid,
+    const r = await rpc("apply_slim", ctx.provider, {
+      cid: ctx.cid,
       remove_thinking: $("#slimRemoveThinking").checked,
       trim_heavy_tools: $("#slimTrimTools").checked,
-      tool_threshold_kb: slimCtx.thresholdKb,
+      tool_threshold_kb: ctx.thresholdKb,
       confirm: true,
     });
     const job = await waitJob(r.job_id);
     const res = job.result || {};
-    closeModal("slimModal");
+    changed = res.changed !== false;
+    invalidateThreadCache(ctx.provider, ctx.cid);
+    ctx.pending = false;
+    if (slimCtx === ctx) closeModal("slimModal", { force: true });
+    await finishTranscriptMutation(ctx, changed);
     toast(t("slim_done", { size: fmtSize(res.freed_bytes || 0), tok: fmtTokens(res.freed_tokens || 0) }), "ok");
-    if (STATE.active && STATE.active.id === slimCtx.cid) {
-      await refreshCurrentTranscript();
-      loadContextStats(slimCtx.provider, slimCtx.cid, STATE.loadingThreadToken);
+    if (STATE.active && STATE.active.provider === ctx.provider && STATE.active.id === ctx.cid) {
+      loadContextStats(ctx.provider, ctx.cid, STATE.loadingThreadToken);
     }
+    scheduleBackgroundRefresh();
   } catch (e) {
+    ctx.pending = false;
+    await finishTranscriptMutation(ctx, changed);
     toast(e.message || String(e), "err");
   } finally {
+    ctx.pending = false;
     stopLoad();
-    disarmButton(applyBtn);
+    if (slimCtx === ctx) {
+      syncSlimControlsDisabled(false);
+      disarmButton(applyBtn);
+      applyBtn.disabled = !(ctx.preview?.can_slim && ctx.preview?.total_affected > 0);
+    }
   }
 }
 
@@ -12361,20 +13662,20 @@ $("#slimRemoveThinking")?.addEventListener("change", refreshSlimPreview);
 $("#slimTrimTools")?.addEventListener("change", refreshSlimPreview);
 $("#slimThresholdChips")?.addEventListener("click", (ev) => {
   const chip = ev.target.closest("[data-slim-kb]");
-  if (!chip || !slimCtx) return;
+  if (!chip || !slimCtx || slimCtx.pending) return;
   slimCtx.thresholdKb = Number(chip.dataset.slimKb) || 4;
   $$("[data-slim-kb]", $("#slimThresholdChips")).forEach((b) => b.classList.toggle("active", b === chip));
   refreshSlimPreview();
 });
 $("#slimHeaviestList")?.addEventListener("click", (ev) => {
   const row = ev.target.closest("[data-jump-key]");
-  if (!row || !row.dataset.jumpKey) return;
+  if (!row || !row.dataset.jumpKey || slimCtx?.pending) return;
   closeModal("slimModal");
   jumpToMessageKey(row.dataset.jumpKey, row.dataset.jumpKind || "");
 });
 $("#slimApplyBtn")?.addEventListener("click", (ev) => {
   ev.stopPropagation();
-  if (!slimCtx || $("#slimApplyBtn").disabled) return;
+  if (!slimCtx || slimCtx.pending || $("#slimApplyBtn").disabled) return;
   handleArmedClick($("#slimApplyBtn"), t("confirm"), executeSlim);
 });
 
@@ -12537,6 +13838,10 @@ window.addEventListener("k1tty:palette", () => {
   else openCmdPalette();
 });
 
+window.addEventListener("k1tty:save", () => {
+  if ($("#editModal")?.classList?.contains("open")) applyEdit();
+});
+
 window.addEventListener("k1tty:appearancechange", () => {
   syncOptionalHeaderTools();
   const prefs = window.K1ttyAppearance?.getSettings?.();
@@ -12546,7 +13851,7 @@ window.addEventListener("k1tty:appearancechange", () => {
 });
 
 document.addEventListener("keydown", (ev) => {
-  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyK" && !document.querySelector("dialog[open]")) {
+  if (!window.K1ttyDesktop && (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.code === "KeyK" && !document.querySelector?.('.modal-bg.open:not(#cmdPaletteModal), dialog[open]')) {
     ev.preventDefault();
     const modal = $("#cmdPaletteModal");
     if (modal?.classList.contains("open")) closeCmdPalette();
@@ -12555,14 +13860,14 @@ document.addEventListener("keydown", (ev) => {
 });
 
 initCustomScrollbars();
-applyI18n();
+applyI18n({ skipSidebar: true });
 
 async function boot() {
   const listEl = $("#convList");
   if (listEl && !listEl.querySelector(".skel-item")) listEl.innerHTML = convListSkeleton();
-  renderOverview();
-  await refreshAll(false);
-  openFromHash();
+  const pRefresh = refreshAll(false);
+  if (!openFromHash()) renderOverview();
+  await pRefresh;
 }
 
 wsConnect();

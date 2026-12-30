@@ -79,8 +79,17 @@ html[data-appearance] body.winter-theme {
   --accent: inherit; --accent-soft: inherit;
 }
 html[data-appearance] body.winter-theme .winter-atmosphere { display: none; }
-html[data-appearance] body.winter-theme .topbar { background: var(--bg-canvas); backdrop-filter: none; -webkit-backdrop-filter: none; box-shadow: none; }
-html[data-appearance] body.winter-theme .drawer { background: var(--bg-sidebar); box-shadow: none; }
+html[data-appearance][data-ambient-gradient="off"] body.winter-theme .topbar { background: var(--bg-canvas); }
+html[data-appearance][data-ambient-gradient="on"] body.winter-theme .topbar { background: transparent; }
+html[data-appearance] body.winter-theme .topbar { backdrop-filter: none; -webkit-backdrop-filter: none; box-shadow: none; }
+html[data-appearance][data-ambient-gradient="off"] body.winter-theme .drawer { background: var(--bg-sidebar); }
+html[data-appearance][data-ambient-gradient="on"] body.winter-theme .drawer {
+  background-color: var(--bg-sidebar);
+  background-image: linear-gradient(180deg, transparent 58%, var(--ambient-glow-soft) 100%);
+}
+html[data-appearance] body.winter-theme .drawer { box-shadow: none; }
+html[data-appearance] body.winter-theme ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); }
+html[data-appearance] body.winter-theme ::-webkit-scrollbar-thumb:hover { background: var(--txt-3); }
 html[data-appearance] body.winter-theme :is(.topbar,.drawer-head)::after { display: none; }
 html[data-appearance] body.winter-theme :is(.ov-stat-card,.ov-panel,.ov-bk-card,.modal,.msg-card) { box-shadow: none; }
 html[data-appearance] body.winter-theme :is(.ov-stat-card,.ov-panel,.ov-bk-card):hover { border-color: var(--border-strong); }
@@ -422,7 +431,10 @@ body.view-chat .theme-cat-backdrop { opacity: 0.18; }
 body.view-chat .theme-cat-backdrop .cat-fx-twinkle,
 body.view-chat .theme-cat-backdrop .cat-fx-float,
 body.view-chat .theme-cat-backdrop .cat-fx-steam,
-body.view-chat .theme-cat-backdrop .cat-fx-sway { animation-play-state: paused; }
+body.view-chat .theme-cat-backdrop .cat-fx-sway,
+body.window-inactive .cat-fx,
+.theme-cat-dock.is-paused .cat-fx,
+.theme-cat-backdrop.is-paused .cat-fx { animation-play-state: paused; }
 @media (max-width: 1040px) {
   .theme-cat-backdrop { opacity: 0 !important; }
 }

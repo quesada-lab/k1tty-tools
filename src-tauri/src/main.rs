@@ -105,6 +105,70 @@ async fn save_export(
     .map_err(error)?
 }
 
+fn reserve_key(path: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn reserve_unique_export_path(
+    dir: &Path,
+    raw_name: &str,
+    cid: &str,
+    reserved: &mut std::collections::HashSet<String>,
+) -> PathBuf {
+    let first = dir.join(raw_name);
+    let first_key = reserve_key(&first);
+    if !reserved.contains(&first_key) && !first.exists() {
+        reserved.insert(first_key);
+        return first;
+    }
+    let stem = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("chat")
+        .to_owned();
+    let ext = first
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("k1tty")
+        .to_owned();
+    for n in 2usize..=999 {
+        let cand = dir.join(format!("{stem}_{n}.{ext}"));
+        let key = reserve_key(&cand);
+        if !reserved.contains(&key) && !cand.exists() {
+            reserved.insert(key);
+            return cand;
+        }
+    }
+    let short_cid: String = cid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(12)
+        .collect();
+    let tag = if short_cid.is_empty() {
+        uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
+    } else {
+        short_cid
+    };
+    for n in 1usize.. {
+        let cand = dir.join(format!("{stem}_{tag}_{n}.{ext}"));
+        let key = reserve_key(&cand);
+        if !reserved.contains(&key) && !cand.exists() {
+            reserved.insert(key);
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
 #[tauri::command]
 async fn export_batch(
     app: tauri::AppHandle,
@@ -125,47 +189,93 @@ async fn export_batch(
             return Ok(serde_json::json!({"cancelled":true}));
         };
         let dir = folder.into_path().map_err(error)?;
-        let mut saved = 0usize;
-        let mut failed: Vec<Value> = Vec::new();
-        for item in &items {
-            let provider = item["provider"].as_str().unwrap_or("");
-            let cid = item["cid"].as_str().unwrap_or("");
-            if provider.is_empty() || cid.is_empty() {
-                continue;
-            }
-            let req = serde_json::json!({
-                "provider": provider,
-                "cid": cid,
-                "preset": preset,
-                "include_tools": include_tools
-            });
-            match core.export_pack(&req) {
-                Ok(pack) => {
-                    let token = pack["token"].as_str().unwrap_or("");
-                    let raw_name = pack["filename"].as_str().unwrap_or("chat.k1tty");
-                    let mut dest = dir.join(raw_name);
-                    if dest.exists() {
-                        let stem = dest
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("chat")
-                            .to_owned();
-                        for n in 2..=999 {
-                            let cand = dir.join(format!("{stem}_{n}.k1tty"));
-                            if !cand.exists() {
-                                dest = cand;
-                                break;
+        let _active_job = core.begin_active_job();
+        let valid_items: Vec<(&str, &str)> = items
+            .iter()
+            .filter_map(|item| {
+                let provider = item["provider"].as_str().unwrap_or("");
+                let cid = item["cid"].as_str().unwrap_or("");
+                (!provider.is_empty() && !cid.is_empty()).then_some((provider, cid))
+            })
+            .collect();
+        let total_cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let workers = total_cores.clamp(1, 4).min(valid_items.len().max(1));
+        let per_worker_threads = (total_cores / workers).max(1);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let write_state = std::sync::Mutex::new((
+            0usize,
+            Vec::<Value>::new(),
+            std::collections::HashSet::<String>::new(),
+        ));
+        let dir_ref = dir.as_path();
+        let items_ref = valid_items.as_slice();
+        let preset_ref = preset.as_str();
+        let core_ref = &core;
+        let next_ref = &next_idx;
+        let state_ref = &write_state;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= items_ref.len() {
+                            break;
+                        }
+                        let (provider, cid) = items_ref[idx];
+                        let req = serde_json::json!({
+                            "provider": provider,
+                            "cid": cid,
+                            "preset": preset_ref,
+                            "include_tools": include_tools
+                        });
+                        let res = k1tty_core::pack::with_worker_limit(per_worker_threads, || {
+                            core_ref
+                                .export_pack_direct(&req)
+                                .map_err(|e| format!("{e:#}"))
+                        });
+                        match res {
+                            Ok((bytes, raw_name)) => {
+                                let dest = {
+                                    let mut state =
+                                        state_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    reserve_unique_export_path(
+                                        dir_ref,
+                                        &raw_name,
+                                        cid,
+                                        &mut state.2,
+                                    )
+                                };
+                                let write_res = k1tty_core::storage::atomic_write(&dest, &bytes);
+                                drop(bytes);
+                                let mut state = state_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                match write_res {
+                                    Ok(_) => state.0 += 1,
+                                    Err(e) => state.1.push(serde_json::json!({
+                                        "provider": provider,
+                                        "cid": cid,
+                                        "error": format!("{e:#}")
+                                    })),
+                                }
+                            }
+                            Err(err_msg) => {
+                                let mut state = state_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                state.1.push(serde_json::json!({
+                                    "provider": provider,
+                                    "cid": cid,
+                                    "error": err_msg
+                                }));
                             }
                         }
-                    }
-                    match core.save_export(token, &dest) {
-                        Ok(_) => saved += 1,
-                        Err(e) => failed.push(serde_json::json!({"provider":provider,"cid":cid,"error":format!("{e:#}")})),
-                    }
-                }
-                Err(e) => failed.push(serde_json::json!({"provider":provider,"cid":cid,"error":format!("{e:#}")})),
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             }
-        }
+        });
+        let (saved, failed, _) = write_state.into_inner().unwrap_or_else(|e| e.into_inner());
         Ok(serde_json::json!({"saved":saved,"failed":failed,"folder":dir}))
     })
     .await
@@ -199,8 +309,11 @@ async fn import_pack(
 ) -> Result<Value, String> {
     let core = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        core.import_pack(&token, &target, title.as_deref(), include_tools)
-            .map_err(|e| format!("{e:#}"))
+        let res = core
+            .import_pack(&token, &target, title.as_deref(), include_tools)
+            .map_err(|e| format!("{e:#}"))?;
+        core.evict_upload(&token);
+        Ok(res)
     })
     .await
     .map_err(error)?
@@ -460,14 +573,19 @@ fn main() {
             if let Some(core) = handle.try_state::<Core>() {
                 if core.active_jobs() > 0 {
                     api.prevent_exit();
-                    let core = core.inner().clone();
-                    let handle = handle.clone();
-                    std::thread::spawn(move || {
-                        while core.active_jobs() > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        handle.exit(0);
-                    });
+                    static EXIT_WAITING: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !EXIT_WAITING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let core = core.inner().clone();
+                        let handle = handle.clone();
+                        std::thread::spawn(move || {
+                            while core.active_jobs() > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            EXIT_WAITING.store(false, std::sync::atomic::Ordering::Release);
+                            handle.exit(0);
+                        });
+                    }
                 }
             }
         }
@@ -519,5 +637,30 @@ mod tests {
             let p3 = normalize_reveal_path("file:///tmp/%D0%BF%D0%B0%D0%BF%D0%BA%D0%B0/test.txt");
             assert_eq!(p3, PathBuf::from("/tmp/папка/test.txt"));
         }
+    }
+
+    #[test]
+    fn reserve_unique_export_path_avoids_collisions_past_999() {
+        let tmp = std::env::temp_dir().join(format!(
+            "k1tty-export-reserve-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut reserved = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1005 {
+            let path =
+                reserve_unique_export_path(&tmp, "same.k1tty", "cid-abcdef123456", &mut reserved);
+            assert!(
+                seen.insert(path.clone()),
+                "duplicate reserved path: {}",
+                path.display()
+            );
+        }
+        assert!(seen.contains(&tmp.join("same.k1tty")));
+        assert!(seen.contains(&tmp.join("same_2.k1tty")));
+        assert!(seen.contains(&tmp.join("same_999.k1tty")));
+        assert!(seen.contains(&tmp.join("same_cid-abcdef12_1.k1tty")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

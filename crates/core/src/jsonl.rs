@@ -104,8 +104,9 @@ pub fn content_signature(path: &Path) -> Option<String> {
     Some(format!("{len}:{nanos}"))
 }
 pub fn load_json(path: &Path) -> Result<Value> {
-    serde_json::from_reader(File::open(path)?)
-        .with_context(|| format!("Некорректный JSON: {}", path.display()))
+    let bytes =
+        fs::read(path).with_context(|| format!("Не удалось прочитать JSON: {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("Некорректный JSON: {}", path.display()))
 }
 pub fn save_json(path: &Path, value: &Value) -> Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?)
@@ -301,13 +302,14 @@ pub struct LockedFile {
 }
 impl LockedFile {
     pub fn open(path: &Path, codex: bool) -> Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut writer = None;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let writer = None;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if codex {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let stem = stem.strip_suffix(".jsonl").unwrap_or(stem);
             if stem.len() >= 36 {
                 let tid = stem.get(stem.len() - 36..).unwrap_or("");
                 if uuid::Uuid::parse_str(tid).is_ok() {
@@ -319,14 +321,28 @@ impl LockedFile {
                                 .join("thread-writer-locks")
                                 .join(format!("{tid}.lock"));
                             if p.is_file() {
-                                let f = OpenOptions::new()
-                                    .read(true)
-                                    .write(true)
-                                    .open(&p)
-                                    .or_else(|_| File::open(&p))?;
-                                f.try_lock_exclusive()
-                                    .context("Файл занят Codex. Закройте активный тред.")?;
-                                writer = Some(f);
+                                #[cfg(unix)]
+                                {
+                                    let f = OpenOptions::new()
+                                        .read(true)
+                                        .write(true)
+                                        .open(&p)
+                                        .or_else(|_| File::open(&p))?;
+                                    f.try_lock_exclusive()
+                                        .context("Файл занят Codex. Закройте активный тред.")?;
+                                    writer = Some(f);
+                                }
+                                #[cfg(windows)]
+                                {
+                                    use std::os::windows::fs::OpenOptionsExt;
+                                    let f = OpenOptions::new()
+                                        .read(true)
+                                        .write(true)
+                                        .share_mode(0)
+                                        .open(&p)
+                                        .context("Файл занят Codex. Закройте активный тред.")?;
+                                    writer = Some(f);
+                                }
                             }
                             break;
                         }
@@ -334,7 +350,7 @@ impl LockedFile {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = codex;
         let mut options = OpenOptions::new();
         options.read(true).write(true);
@@ -963,10 +979,14 @@ impl<'a> RawObject<'a> {
         if self.started {
             match *self.raw.get(i)? {
                 b',' => i = raw_ws(self.raw, i + 1),
-                b'}' => return Some(None),
+                b'}' => {
+                    self.pos = i + 1;
+                    return Some(None);
+                }
                 _ => return None,
             }
         } else if *self.raw.get(i)? == b'}' {
+            self.pos = i + 1;
             return Some(None);
         }
         self.started = true;
@@ -988,6 +1008,14 @@ impl<'a> RawObject<'a> {
     pub(crate) fn skip(&mut self, v: usize) -> Option<()> {
         self.pos = raw_skip_value(self.raw, v)?;
         Some(())
+    }
+
+    pub(crate) fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
+    pub(crate) fn end_pos(&self) -> usize {
+        self.pos
     }
 }
 pub fn turns(items: Vec<Value>) -> Vec<Value> {
@@ -1503,5 +1531,37 @@ mod tests {
         assert_eq!(raw_u64(b"12345}", 0), Some((5, 12345)));
         assert_eq!(raw_u64(b"01,", 0), None);
         assert_eq!(raw_u64(b"12.3,", 0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_locked_file_honors_thread_writer_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("sessions");
+        let locks = d.path().join("thread-writer-locks");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        let tid = "12345678-1234-1234-1234-123456789abc";
+        let rollout = sessions.join(format!("rollout-{tid}.jsonl"));
+        fs::write(&rollout, b"{\"type\":\"session_meta\"}\n").unwrap();
+        let lock_file = locks.join(format!("{tid}.lock"));
+        fs::write(&lock_file, b"").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_file)
+            .unwrap();
+        assert!(LockedFile::open(&rollout, true).is_err());
+        drop(held);
+        let guard = LockedFile::open(&rollout, true).unwrap();
+        assert!(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_file)
+            .is_err());
+        drop(guard);
     }
 }

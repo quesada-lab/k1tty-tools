@@ -4055,12 +4055,12 @@
         {
           "items": [
             {
-              "key": "b2546",
-              "uuid": "uuid-10",
-              "kind": "user",
-              "subtype": "prompt",
-              "label": "Вы",
-              "text": "Второй запрос",
+              "key": "b2797",
+              "uuid": "uuid-11",
+              "kind": "assistant",
+              "subtype": "reply",
+              "label": "Claude",
+              "text": "Второй ответ",
               "ts": "2026-01-01T12:00:00Z",
               "tool": null,
               "status": null,
@@ -4068,7 +4068,6 @@
               "actions": [
                 "edit",
                 "del_single",
-                "cut_head",
                 "cut_tail"
               ]
             }
@@ -4077,7 +4076,7 @@
       ],
       "page_msgs": 1,
       "total_label": "загружено: 1",
-      "cursor": "b2546",
+      "cursor": "b2797",
       "has_more": true,
       "writable": true,
       "file_locked": false,
@@ -4145,27 +4144,6 @@
         {
           "items": [
             {
-              "key": "b1750",
-              "uuid": "uuid-7",
-              "kind": "assistant",
-              "subtype": "reply",
-              "label": "Claude",
-              "text": "Первый ответ",
-              "ts": "2026-01-01T12:00:00Z",
-              "tool": null,
-              "status": null,
-              "in_db": true,
-              "actions": [
-                "edit",
-                "del_single",
-                "cut_tail"
-              ]
-            }
-          ]
-        },
-        {
-          "items": [
-            {
               "key": "b2546",
               "uuid": "uuid-10",
               "kind": "user",
@@ -4182,13 +4160,30 @@
                 "cut_head",
                 "cut_tail"
               ]
+            },
+            {
+              "key": "b2797",
+              "uuid": "uuid-11",
+              "kind": "assistant",
+              "subtype": "reply",
+              "label": "Claude",
+              "text": "Второй ответ",
+              "ts": "2026-01-01T12:00:00Z",
+              "tool": null,
+              "status": null,
+              "in_db": true,
+              "actions": [
+                "edit",
+                "del_single",
+                "cut_tail"
+              ]
             }
           ]
         }
       ],
       "page_msgs": 2,
       "total_label": "загружено: 2",
-      "cursor": "b1750",
+      "cursor": "b2546",
       "has_more": true,
       "writable": true,
       "file_locked": false,
@@ -4312,12 +4307,29 @@
                 "cut_head",
                 "cut_tail"
               ]
+            },
+            {
+              "key": "b2797",
+              "uuid": "uuid-11",
+              "kind": "assistant",
+              "subtype": "reply",
+              "label": "Claude",
+              "text": "Второй ответ",
+              "ts": "2026-01-01T12:00:00Z",
+              "tool": null,
+              "status": null,
+              "in_db": true,
+              "actions": [
+                "edit",
+                "del_single",
+                "cut_tail"
+              ]
             }
           ]
         }
       ],
-      "page_msgs": 3,
-      "total_label": "загружено: 3",
+      "page_msgs": 4,
+      "total_label": "загружено: 4",
       "cursor": null,
       "has_more": false,
       "writable": true,

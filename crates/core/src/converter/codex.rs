@@ -3,7 +3,7 @@ use rusqlite::{
     params, params_from_iter,
     types::{Value as SqlValue, ValueRef},
 };
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 
 fn sql_json(v: ValueRef<'_>) -> Value {
     match v {
@@ -36,7 +36,11 @@ fn template(home: &Path) -> Value {
         "cwd":home_dir(),"runtime_workspace_roots":[],"base_instructions":null,"turn_context":null,"rollout_path":null});
     let mut candidates = Vec::new();
     let _ = (|| -> Result<()> {
-        let c = readonly(&home.join("state_5.sqlite"))?;
+        let state_path = crate::codex::discover_versioned_sqlite(home, "state_")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| home.join("state_5.sqlite"));
+        let c = readonly(&state_path)?;
         let mut stmt = c.prepare("PRAGMA table_info(threads)")?;
         let cols: Vec<String> = stmt
             .query_map([], |r| r.get(1))?
@@ -111,11 +115,31 @@ fn template(home: &Path) -> Value {
         Ok(())
     })();
     for path in candidates {
-        let Ok(f) = fs::File::open(path) else {
+        let candidate = PathBuf::from(&path);
+        let actual = if candidate.is_file() {
+            candidate
+        } else if !path.ends_with(".zst") {
+            let zst = PathBuf::from(format!("{path}.zst"));
+            if zst.is_file() {
+                zst
+            } else {
+                continue;
+            }
+        } else {
             continue;
         };
-        for line in BufReader::new(f).split(b'\n').take(35) {
-            let Ok(raw) = line else { break };
+        let Ok(mut reader) = crate::codex::open_rollout_reader(&actual, 64 * 1024) else {
+            continue;
+        };
+        let mut raw = Vec::new();
+        for _ in 0..35 {
+            raw.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
             let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
                 break;
             };
@@ -827,7 +851,10 @@ pub(super) fn import(
     index.push(b'\n');
     atomic_write(&session_index, &index)?;
     guard.index(session_index, "id", &tid, before_index, index);
-    let state = home.join("state_5.sqlite");
+    let state = crate::codex::discover_versioned_sqlite(home, "state_")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| home.join("state_5.sqlite"));
     if state.is_file() {
         let mut c = connection(&state)?;
         let cols = {
@@ -893,23 +920,87 @@ pub(super) fn import(
             guard.row(state.clone(), "threads", "id", &tid);
         }
     }
-    let proj = home.join("thread_history_1.sqlite");
-    if proj.is_file() || !default_home {
+    let proj = crate::codex::discover_versioned_sqlite(home, "thread_history_")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| home.join("thread_history_1.sqlite"));
+    let proj_existed = proj.is_file();
+    if proj_existed || !default_home {
         let mut c = connection(&proj)?;
         projection_schema(&c)?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM thread_items WHERE thread_id=?", [&tid])?;
-        tx.execute("DELETE FROM thread_turns WHERE thread_id=?", [&tid])?;
-        for t in proj_turns {
-            tx.execute("INSERT OR REPLACE INTO thread_turns(thread_id,turn_id,rollout_ordinal,status,error_json,started_at,completed_at,duration_ms,first_user_item_id,final_agent_item_id,rollout_byte_offset,rollout_end_ordinal,rollout_end_byte_offset,root_turn_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![tid,t.turn,t.start,t.status,t.error,t.started,t.completed,t.duration,t.user,t.agent,t.offset,t.end,t.end_offset,t.turn])?;
+        let write_res = (|| -> Result<()> {
+            let _ = crate::codex::clear_projection_tables(&tx, &tid)?;
+            {
+                let mut turn_stmt = tx.prepare_cached("INSERT OR REPLACE INTO thread_turns(thread_id,turn_id,rollout_ordinal,status,error_json,started_at,completed_at,duration_ms,first_user_item_id,final_agent_item_id,rollout_byte_offset,rollout_end_ordinal,rollout_end_byte_offset,root_turn_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+                for t in proj_turns {
+                    turn_stmt.execute(params![
+                        tid,
+                        t.turn,
+                        t.start,
+                        t.status,
+                        t.error,
+                        t.started,
+                        t.completed,
+                        t.duration,
+                        t.user,
+                        t.agent,
+                        t.offset,
+                        t.end,
+                        t.end_offset,
+                        t.turn
+                    ])?;
+                }
+                let mut item_stmt = tx.prepare_cached("INSERT OR REPLACE INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type,updated_at_ordinal,started_at_ms,completed_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)")?;
+                for i in proj_items {
+                    item_stmt.execute(params![
+                        tid,
+                        i.turn,
+                        i.id,
+                        i.ordinal,
+                        i.ms,
+                        serde_json::to_string(&i.item)?,
+                        i.kind,
+                        i.ordinal,
+                        i.ms,
+                        i.ms
+                    ])?;
+                }
+            }
+            let state_cols =
+                crate::codex::table_columns(&tx, "main", "thread_history_projection_state")
+                    .unwrap_or_default();
+            let has_rev = state_cols.iter().any(|col| col == "items_revision")
+                && state_cols
+                    .iter()
+                    .any(|col| col == "items_revision_byte_offset");
+            if has_rev {
+                tx.execute(
+                    "INSERT OR REPLACE INTO thread_history_projection_state(thread_id,next_rollout_byte_offset,next_rollout_ordinal,items_revision,items_revision_byte_offset) VALUES (?,?,?,hex(randomblob(16)),?)",
+                    params![tid, rollout.bytes.len() as i64, rollout.ordinal, rollout.bytes.len() as i64],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO thread_history_projection_state(thread_id,next_rollout_byte_offset,next_rollout_ordinal) VALUES (?,?,?)",
+                    params![tid, rollout.bytes.len() as i64, rollout.ordinal],
+                )?;
+            }
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => tx.commit()?,
+            Err(err) if proj_existed => {
+                drop(tx);
+                if let Ok(clear_tx) =
+                    c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                {
+                    let _ = crate::codex::clear_projection_tables(&clear_tx, &tid);
+                    let _ = clear_tx.commit();
+                }
+                let _ = err;
+            }
+            Err(err) => return Err(err),
         }
-        for i in proj_items {
-            tx.execute("INSERT OR REPLACE INTO thread_items(thread_id,turn_id,item_id,rollout_ordinal,created_at_ms,item_json,item_type,updated_at_ordinal,started_at_ms,completed_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            params![tid,i.turn,i.id,i.ordinal,i.ms,serde_json::to_string(&i.item)?,i.kind,i.ordinal,i.ms,i.ms])?;
-        }
-        tx.execute("INSERT OR REPLACE INTO thread_history_projection_state(thread_id,next_rollout_byte_offset,next_rollout_ordinal) VALUES (?,?,?)",params![tid,rollout.bytes.len() as i64,rollout.ordinal])?;
-        tx.commit()?;
     }
     let _ = update_global(home, &tid, &cwd, &roots);
     guard.commit();

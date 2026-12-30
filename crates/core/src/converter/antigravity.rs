@@ -422,6 +422,28 @@ fn update_summaries_proto(root: &Path, is_cli: bool, cid: &str, summary: &[u8]) 
     atomic_write(&path, &bytes)
 }
 
+fn encode_file_uri(path: &str) -> String {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches('/');
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    out.push_str("file:///");
+    let bytes = trimmed.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        let is_drive_colon = i == 1 && bytes[0].is_ascii_alphabetic() && byte == b':';
+        if byte == b'/'
+            || is_drive_colon
+            || byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+        {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 pub(super) fn import(
     doc: &Value,
     root: &Path,
@@ -447,14 +469,11 @@ pub(super) fn import(
         ws_uri = if norm.starts_with("file://") {
             norm
         } else {
-            format!("file:///{}", norm.trim_start_matches('/'))
+            encode_file_uri(&norm)
         };
     } else if is_cli {
         directory = home_dir().to_string_lossy().into_owned();
-        ws_uri = format!(
-            "file:///{}",
-            directory.replace('\\', "/").trim_start_matches('/')
-        );
+        ws_uri = encode_file_uri(&directory);
     } else {
         directory.clear();
         ws_uri = String::new();
@@ -735,7 +754,8 @@ pub(super) fn import(
             }
         };
         let payload = [v(1, stype), v(4, 3), b(5, &metadata), body].concat();
-        tx.execute("INSERT INTO steps(idx,step_type,status,has_subtrajectory,metadata,error_details,permissions,task_details,render_info,step_payload,step_format) VALUES (?,?,3,0,?,NULL,NULL,NULL,NULL,?,0)",params![idx as i64,stype as i64,metadata,payload])?;
+        tx.prepare_cached("INSERT INTO steps(idx,step_type,status,has_subtrajectory,metadata,error_details,permissions,task_details,render_info,step_payload,step_format) VALUES (?,?,3,0,?,NULL,NULL,NULL,NULL,?,0)")?
+            .execute(params![idx as i64,stype as i64,metadata,payload])?;
         lines.push(line);
     }
     let workspace = if ws_uri.is_empty() {
@@ -777,7 +797,7 @@ pub(super) fn import(
         let chunks = logs.join("chunks").join(name);
         fs::create_dir_all(&chunks)?;
         for (idx, part) in transcript.chunks(102400).enumerate() {
-            atomic_write(&chunks.join(format!("{idx:08}.jsonl")), part)?;
+            fs::write(chunks.join(format!("{idx:08}.jsonl")), part)?;
         }
     }
     let escaped = title

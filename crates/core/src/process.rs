@@ -302,6 +302,7 @@ pub fn classify(
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn codex_bundle(exe: &Path) -> bool {
     let path = exe
         .to_string_lossy()
@@ -368,12 +369,61 @@ mod win {
     }
 
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
         fn TerminateProcess(process: isize, exit_code: u32) -> i32;
         fn CloseHandle(object: isize) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+    }
+
+    pub fn enumerate_processes() -> Option<Vec<(u32, Option<u32>, String)>> {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap == 0 {
+                return None;
+            }
+            let mut out = Vec::new();
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let end = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_exe_file.len());
+                    let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]).to_lowercase();
+                    let ppid =
+                        (entry.th32_parent_process_id != 0).then_some(entry.th32_parent_process_id);
+                    out.push((entry.th32_process_id, ppid, name));
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            Some(out)
+        }
     }
 
     pub fn terminate_pid(pid: u32) -> bool {
@@ -678,7 +728,6 @@ fn needs_exe_and_cmd(name: &str) -> bool {
 
 pub fn snapshot_force(force: bool) -> ProcessMap {
     static CACHE: OnceLock<Mutex<Option<(Instant, ProcessMap)>>> = OnceLock::new();
-    static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -690,52 +739,126 @@ pub fn snapshot_force(force: bool) -> ProcessMap {
             }
         }
     }
-    let mut system = SYSTEM
-        .get_or_init(|| Mutex::new(System::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::OnlyIfNotSet)
-            .with_exe(UpdateKind::OnlyIfNotSet),
-    );
     let self_pid = std::process::id();
-    let mut entries = Vec::with_capacity(system.processes().len());
-    for (pid, p) in system.processes() {
-        let uid = pid.as_u32();
-        if uid == self_pid {
-            continue;
-        }
-        let name = p.name().to_string_lossy().to_lowercase();
-        let (exe, cmd, is_codex_bundle) = if needs_exe_and_cmd(&name) {
-            let exe = p
-                .exe()
-                .map(|v| v.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let mut cmd = String::new();
-            for (idx, part) in p.cmd().iter().enumerate() {
-                if idx > 0 {
-                    cmd.push(' ');
+    #[cfg(windows)]
+    let entries = {
+        if let Some(raw_procs) = win::enumerate_processes() {
+            let target_pids: Vec<Pid> = raw_procs
+                .iter()
+                .filter(|(pid, _, name)| *pid != self_pid && needs_exe_and_cmd(name))
+                .map(|(pid, _, _)| Pid::from_u32(*pid))
+                .collect();
+            let mut details = HashMap::<u32, (String, String)>::with_capacity(target_pids.len());
+            if !target_pids.is_empty() {
+                let mut system = System::new();
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&target_pids),
+                    false,
+                    ProcessRefreshKind::nothing()
+                        .with_cmd(UpdateKind::Always)
+                        .with_exe(UpdateKind::Always),
+                );
+                for pid in target_pids {
+                    if let Some(p) = system.process(pid) {
+                        let exe = p
+                            .exe()
+                            .map(|v| v.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let mut cmd = String::new();
+                        for (idx, part) in p.cmd().iter().enumerate() {
+                            if idx > 0 {
+                                cmd.push(' ');
+                            }
+                            cmd.push_str(&part.to_string_lossy().to_lowercase());
+                        }
+                        details.insert(pid.as_u32(), (exe, cmd));
+                    }
                 }
-                cmd.push_str(&part.to_string_lossy().to_lowercase());
             }
-            let is_codex_bundle = name == "chatgpt" && p.exe().is_some_and(codex_bundle);
-            (exe, cmd, is_codex_bundle)
+            let mut entries = Vec::with_capacity(raw_procs.len());
+            for (pid, parent_pid, name) in raw_procs {
+                if pid == self_pid {
+                    continue;
+                }
+                let (exe, cmd) = details.remove(&pid).unwrap_or_default();
+                entries.push(ProcEntry {
+                    pid,
+                    parent_pid,
+                    name,
+                    exe,
+                    cmd,
+                    codex_bundle: false,
+                });
+            }
+            entries
         } else {
-            (String::new(), String::new(), false)
-        };
-        entries.push(ProcEntry {
-            pid: uid,
-            parent_pid: p.parent().map(|pp| pp.as_u32()),
-            name,
-            exe,
-            cmd,
-            codex_bundle: is_codex_bundle,
-        });
-    }
-    drop(system);
+            Vec::new()
+        }
+    };
+    #[cfg(not(windows))]
+    let entries = {
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let target_pids: Vec<Pid> = system
+            .processes()
+            .iter()
+            .filter_map(|(pid, p)| {
+                let uid = pid.as_u32();
+                if uid == self_pid {
+                    return None;
+                }
+                let name = p.name().to_string_lossy().to_lowercase();
+                needs_exe_and_cmd(&name).then_some(*pid)
+            })
+            .collect();
+        if !target_pids.is_empty() {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&target_pids),
+                false,
+                ProcessRefreshKind::nothing()
+                    .with_cmd(UpdateKind::Always)
+                    .with_exe(UpdateKind::Always),
+            );
+        }
+        let mut entries = Vec::with_capacity(system.processes().len());
+        for (pid, p) in system.processes() {
+            let uid = pid.as_u32();
+            if uid == self_pid {
+                continue;
+            }
+            let name = p.name().to_string_lossy().to_lowercase();
+            let (exe, cmd, is_codex_bundle) = if needs_exe_and_cmd(&name) {
+                let exe = p
+                    .exe()
+                    .map(|v| v.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let mut cmd = String::new();
+                for (idx, part) in p.cmd().iter().enumerate() {
+                    if idx > 0 {
+                        cmd.push(' ');
+                    }
+                    cmd.push_str(&part.to_string_lossy().to_lowercase());
+                }
+                let is_codex_bundle = name == "chatgpt" && p.exe().is_some_and(codex_bundle);
+                (exe, cmd, is_codex_bundle)
+            } else {
+                (String::new(), String::new(), false)
+            };
+            entries.push(ProcEntry {
+                pid: uid,
+                parent_pid: p.parent().map(|pp| pp.as_u32()),
+                name,
+                exe,
+                cmd,
+                codex_bundle: is_codex_bundle,
+            });
+        }
+        entries
+    };
     #[cfg(windows)]
     let visible = Some(win::visible_window_pids());
     #[cfg(not(windows))]
@@ -839,31 +962,46 @@ pub fn stop_antigravity_hubs(provider_id: &str, daemon_dir: &Path, scan_global: 
     }
 
     let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
     let self_pid = std::process::id();
+    let target_pids: Vec<Pid> = system
+        .processes()
+        .iter()
+        .filter_map(|(pid, proc_info)| {
+            let uid = pid.as_u32();
+            if uid == self_pid
+                || matches!(
+                    proc_info.status(),
+                    ProcessStatus::Zombie | ProcessStatus::Dead
+                )
+            {
+                return None;
+            }
+            let from_daemon = daemon_pids.contains(&uid);
+            if !scan_global && !from_daemon {
+                return None;
+            }
+            let name = proc_info.name().to_string_lossy().to_lowercase();
+            (is_ag_language_server_name(&name)).then_some(*pid)
+        })
+        .collect();
+    if !target_pids.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&target_pids),
+            false,
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
+    }
     let mut signaled = BTreeSet::<u32>::new();
-    for (pid, proc_info) in system.processes() {
+    for pid in target_pids {
+        let Some(proc_info) = system.process(pid) else {
+            continue;
+        };
         let uid = pid.as_u32();
-        if uid == self_pid {
-            continue;
-        }
-        if matches!(
-            proc_info.status(),
-            ProcessStatus::Zombie | ProcessStatus::Dead
-        ) {
-            continue;
-        }
         let from_daemon = daemon_pids.contains(&uid);
-        if !scan_global && !from_daemon {
-            continue;
-        }
         let name = proc_info.name().to_string_lossy().to_lowercase();
         let exe = proc_info
             .exe()
@@ -1345,5 +1483,18 @@ mod tests {
             "language_server",
             true
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_toolhelp_enumerates_current_process_and_snapshot_runs() {
+        let procs = win::enumerate_processes().expect("toolhelp snapshot");
+        let self_pid = std::process::id();
+        assert!(procs
+            .iter()
+            .any(|(pid, _, name)| *pid == self_pid && !name.is_empty()));
+        let map = snapshot_force(true);
+        assert!(map.contains_key("claude"));
+        assert!(map.contains_key("codex"));
     }
 }

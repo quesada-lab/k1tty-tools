@@ -585,6 +585,15 @@ fn http_agent(read_timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
+fn embedded_error_code(body: &Value) -> u16 {
+    let raw = &body["error"]["code"];
+    raw.as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        .filter(|&n| n > 0)
+        .unwrap_or(200)
+}
+
 fn format_api_error(provider: &str, code: u16, body: &str) -> anyhow::Error {
     let label = provider_display_name(provider);
     let detail = serde_json::from_str::<Value>(body)
@@ -784,6 +793,12 @@ pub fn fetch_models(data_dir: &Path, data: &Value) -> Result<Value> {
             bail!("Не удалось подключиться к {label}: {t}");
         }
     };
+
+    if body.get("error").is_some_and(|e| !e.is_null()) {
+        let err_text = serde_json::to_string(&body).unwrap_or_default();
+        let embedded_code = embedded_error_code(&body);
+        return Err(format_api_error(&provider, embedded_code, &err_text));
+    }
 
     let catalog = match provider.as_str() {
         PROVIDER_OPENROUTER => parse_openrouter_models(&body),
@@ -1055,8 +1070,11 @@ fn extract_title_before(slice: &str) -> String {
 }
 
 fn recover_truncated_dialogue_json(raw: &str) -> Option<Value> {
-    let entries_pos = raw.find("\"entries\"")?;
-    let after_key = &raw[entries_pos + "\"entries\"".len()..];
+    let (entries_pos, key_len) = raw
+        .find("\"entries\"")
+        .map(|p| (p, "\"entries\"".len()))
+        .or_else(|| raw.find("\"messages\"").map(|p| (p, "\"messages\"".len())))?;
+    let after_key = &raw[entries_pos + key_len..];
     let colon = after_key.find(':')?;
     let after_colon = &after_key[colon + 1..];
     let arr_open = after_colon.find('[')?;
@@ -1665,20 +1683,59 @@ pub fn generate_dialogue(data_dir: &Path, data: &Value) -> Result<Value> {
     let url = format!("{}/chat/completions", normalize_base_url(&base_url));
     let timeout = if effort == "max" { 300 } else { 180 };
 
-    let body = match post_completion(&provider, &url, timeout, key.as_deref(), &payload) {
-        Ok(b) => b,
-        Err((Some(_), _)) => {
-            let fallback = strip_optional_request_params(&payload);
-            post_completion(&provider, &url, timeout, key.as_deref(), &fallback)
-                .map_err(|(_, e)| e)?
-        }
-        Err((None, e)) => return Err(e),
-    };
+    let (mut body, retried) =
+        match post_completion(&provider, &url, timeout, key.as_deref(), &payload) {
+            Ok(b) => (b, false),
+            Err((Some(_), _)) => {
+                let fallback = strip_optional_request_params(&payload);
+                let b = post_completion(&provider, &url, timeout, key.as_deref(), &fallback)
+                    .map_err(|(_, e)| e)?;
+                (b, true)
+            }
+            Err((None, e)) => return Err(e),
+        };
 
+    if body.get("error").is_some_and(|e| !e.is_null()) {
+        let err_text = serde_json::to_string(&body).unwrap_or_default();
+        let embedded_code = embedded_error_code(&body);
+        if !retried && should_retry_plain_json(embedded_code, &err_text) {
+            let fallback = strip_optional_request_params(&payload);
+            body = post_completion(&provider, &url, timeout, key.as_deref(), &fallback)
+                .map_err(|(_, e)| e)?;
+        }
+        if body.get("error").is_some_and(|e| !e.is_null()) {
+            let err_text = serde_json::to_string(&body).unwrap_or_default();
+            let embedded_code = embedded_error_code(&body);
+            return Err(format_api_error(&provider, embedded_code, &err_text));
+        }
+    }
     let finish_reason = body["choices"][0]["finish_reason"].as_str().unwrap_or("");
-    let content = body["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("");
+    let content_buf = match &body["choices"][0]["message"]["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut buf = String::new();
+            for item in arr {
+                match item {
+                    Value::String(t) => buf.push_str(t),
+                    Value::Object(map) => {
+                        let is_text = map
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_none_or(|t| t == "text");
+                        if is_text {
+                            if let Some(t) = map.get("text").and_then(Value::as_str) {
+                                buf.push_str(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            buf
+        }
+        _ => String::new(),
+    };
+    let content = content_buf.as_str();
     if content.trim().is_empty() {
         match finish_reason {
             "length" => bail!(
@@ -1763,6 +1820,59 @@ fn draft_path(data_dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(drafts_dir(data_dir).join(format!("{trimmed}.json")))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DraftSummaryRecord {
+    id: Option<String>,
+    title: Option<String>,
+    topic: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    stats: Value,
+}
+
+impl DraftSummaryRecord {
+    fn sort_key(&self) -> &str {
+        self.updated_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.created_at.as_deref())
+            .unwrap_or("")
+    }
+
+    fn into_summary(self) -> Value {
+        json!({
+            "id": self.id.unwrap_or_default(),
+            "title": self.title.unwrap_or_default(),
+            "topic": self.topic.unwrap_or_default(),
+            "provider": self.provider.unwrap_or_default(),
+            "model": self.model.unwrap_or_default(),
+            "effort": self.effort.unwrap_or_default(),
+            "created_at": self.created_at.unwrap_or_default(),
+            "updated_at": self.updated_at.unwrap_or_default(),
+            "stats": self.stats,
+        })
+    }
+}
+
+fn read_draft_summary(path: &Path) -> Result<DraftSummaryRecord> {
+    let bytes = std::fs::read(path)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn compare_draft_ts(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a).ok(),
+        chrono::DateTime::parse_from_rfc3339(b).ok(),
+    ) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        _ => a.cmp(b),
+    }
+}
+
 fn draft_summary(v: &Value) -> Value {
     json!({
         "id": v["id"].as_str().unwrap_or(""),
@@ -1777,32 +1887,37 @@ fn draft_summary(v: &Value) -> Value {
     })
 }
 
-fn prune_old_drafts(dir: &Path, max_keep: usize) {
+fn prune_old_drafts(dir: &Path, max_keep: usize, protect: Option<&Path>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut rows: Vec<(String, PathBuf)> = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let ts = storage::read_json(&p)
-            .ok()
-            .and_then(|v| {
-                v["updated_at"]
-                    .as_str()
-                    .or_else(|| v["created_at"].as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        rows.push((ts, p));
-    }
-    if rows.len() <= max_keep {
+    let paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    if paths.len() <= max_keep {
         return;
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in rows.into_iter().skip(max_keep) {
+    let mut rows: Vec<(bool, String, PathBuf)> = paths
+        .into_iter()
+        .map(|p| {
+            let is_protected = protect.is_some_and(|prot| {
+                prot == p.as_path() || prot.file_name().is_some_and(|n| p.file_name() == Some(n))
+            });
+            let ts = read_draft_summary(&p)
+                .ok()
+                .map(|r| r.sort_key().to_owned())
+                .unwrap_or_default();
+            (is_protected, ts, p)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| compare_draft_ts(&b.1, &a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, _, path) in rows.into_iter().skip(max_keep) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -1824,15 +1939,15 @@ pub fn save_draft(data_dir: &Path, data: &Value) -> Result<Value> {
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let path = draft_path(data_dir, &id)?;
     let existing = if path.is_file() {
-        storage::read_json(&path).ok()
+        read_draft_summary(&path).ok()
     } else {
         None
     };
 
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let created_at = existing
         .as_ref()
-        .and_then(|v| v["created_at"].as_str())
+        .and_then(|v| v.created_at.as_deref())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| now.clone());
@@ -1840,14 +1955,14 @@ pub fn save_draft(data_dir: &Path, data: &Value) -> Result<Value> {
     let title = data["title"]
         .as_str()
         .or_else(|| doc["meta"]["title"].as_str())
-        .or_else(|| existing.as_ref().and_then(|v| v["title"].as_str()))
+        .or_else(|| existing.as_ref().and_then(|v| v.title.as_deref()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Generated dialogue")
         .to_owned();
     let topic = data["topic"]
         .as_str()
-        .or_else(|| existing.as_ref().and_then(|v| v["topic"].as_str()))
+        .or_else(|| existing.as_ref().and_then(|v| v.topic.as_deref()))
         .unwrap_or("")
         .trim()
         .to_owned();
@@ -1855,21 +1970,21 @@ pub fn save_draft(data_dir: &Path, data: &Value) -> Result<Value> {
         .as_str()
         .or_else(|| doc["meta"]["generated_provider"].as_str())
         .or_else(|| doc["meta"]["source_provider"].as_str())
-        .or_else(|| existing.as_ref().and_then(|v| v["provider"].as_str()))
+        .or_else(|| existing.as_ref().and_then(|v| v.provider.as_deref()))
         .unwrap_or("openrouter")
         .trim()
         .to_owned();
     let model = data["model"]
         .as_str()
         .or_else(|| doc["meta"]["generated_model"].as_str())
-        .or_else(|| existing.as_ref().and_then(|v| v["model"].as_str()))
+        .or_else(|| existing.as_ref().and_then(|v| v.model.as_deref()))
         .unwrap_or("")
         .trim()
         .to_owned();
     let effort = data["effort"]
         .as_str()
         .or_else(|| doc["meta"]["generated_effort"].as_str())
-        .or_else(|| existing.as_ref().and_then(|v| v["effort"].as_str()))
+        .or_else(|| existing.as_ref().and_then(|v| v.effort.as_deref()))
         .unwrap_or("low")
         .trim()
         .to_owned();
@@ -1895,7 +2010,7 @@ pub fn save_draft(data_dir: &Path, data: &Value) -> Result<Value> {
     std::fs::create_dir_all(&dir)?;
     let bytes = serde_json::to_vec_pretty(&record)?;
     storage::atomic_write(&path, &bytes)?;
-    prune_old_drafts(&dir, MAX_SAVED_DRAFTS);
+    prune_old_drafts(&dir, MAX_SAVED_DRAFTS, Some(path.as_path()));
 
     Ok(json!({
         "ok": true,
@@ -1915,17 +2030,13 @@ pub fn list_drafts(data_dir: &Path) -> Result<Value> {
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let Ok(v) = storage::read_json(&p) else {
+        let Ok(rec) = read_draft_summary(&p) else {
             continue;
         };
-        let sort_key = v["updated_at"]
-            .as_str()
-            .or_else(|| v["created_at"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        rows.push((sort_key, draft_summary(&v)));
+        let sort_key = rec.sort_key().to_owned();
+        rows.push((sort_key, rec.into_summary()));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by(|a, b| compare_draft_ts(&b.0, &a.0));
     let drafts: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
     Ok(json!({
         "ok": true,
@@ -2287,5 +2398,92 @@ mod tests {
         assert_eq!(arg_val["path"], "a.rs");
         assert_eq!(arg_val["old_string"], "x");
         assert_eq!(arg_val["new_string"], "y");
+    }
+
+    #[test]
+    fn prune_and_list_drafts_preserve_just_saved_at_cap_and_read_summary_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = drafts_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let tied_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let big_payload = "x".repeat(32_768);
+        for i in 0..MAX_SAVED_DRAFTS {
+            let id = format!("zz-tied-{i:02}");
+            let record = json!({
+                "id": id,
+                "created_at": tied_ts,
+                "updated_at": tied_ts,
+                "provider": "openrouter",
+                "model": "qwen/qwen3-coder:free",
+                "effort": "low",
+                "topic": format!("Topic {i}"),
+                "title": format!("Tied {i}"),
+                "stats": {"total": 2, "turns": 1, "est_tokens": 10},
+                "doc": {
+                    "meta": {"title": format!("Tied {i}")},
+                    "entries": [{"kind": "user", "text": big_payload}]
+                }
+            });
+            std::fs::write(
+                dir.join(format!("zz-tied-{i:02}.json")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let doc = json!({
+            "meta": {"source_provider": "deepseek", "title": "Just Saved Draft", "directory": ""},
+            "entries": [
+                {"kind": "user", "subtype": "prompt", "text": "Prompt"},
+                {"kind": "assistant", "subtype": "reply", "text": "Reply"}
+            ]
+        });
+        let saved = save_draft(
+            tmp.path(),
+            &json!({
+                "id": "aa-just-saved",
+                "title": "Just Saved Draft",
+                "topic": "Critical tie case",
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "effort": "high",
+                "doc": doc
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved["id"], "aa-just-saved");
+        assert!(saved["draft"]["updated_at"].as_str().unwrap().contains('.'));
+
+        let loaded = load_draft(tmp.path(), "aa-just-saved").unwrap();
+        assert_eq!(loaded["draft"]["id"], "aa-just-saved");
+
+        let listed = list_drafts(tmp.path()).unwrap();
+        let arr = listed["drafts"].as_array().unwrap();
+        assert_eq!(arr.len(), MAX_SAVED_DRAFTS);
+        let found = arr
+            .iter()
+            .find(|item| item["id"] == "aa-just-saved")
+            .expect("just-saved draft must survive cap pruning");
+        assert_eq!(found["title"], "Just Saved Draft");
+        assert_eq!(found["topic"], "Critical tie case");
+        assert_eq!(found["provider"], "deepseek");
+        assert_eq!(found["model"], "deepseek-chat");
+        assert_eq!(found["effort"], "high");
+        assert_eq!(found["stats"]["total"], 2);
+        assert!(found.get("doc").is_none());
+
+        assert_eq!(
+            embedded_error_code(&json!({"error": {"code": 429, "message": "limit"}})),
+            429
+        );
+        assert_eq!(
+            embedded_error_code(&json!({"error": {"code": "400", "message": "bad"}})),
+            400
+        );
+        assert_eq!(
+            embedded_error_code(&json!({"error": {"code": "invalid_request"}})),
+            200
+        );
+        assert_eq!(embedded_error_code(&json!({"error": "oops"})), 200);
     }
 }

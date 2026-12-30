@@ -17,22 +17,204 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
-const TABLES: [&str; 4] = [
-    "thread_items",
-    "thread_turns",
-    "thread_realtime_items",
-    "thread_history_projection_state",
-];
 const PAGE_BYTE_BUDGET: usize = 2 * 1024 * 1024;
+const ZST_CACHE_MAX_ENTRIES: usize = 4;
+const ZST_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn is_zst_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.ends_with(".jsonl.zst"))
+}
+
+fn is_rollout_filename(name: &str, require_dash: bool) -> bool {
+    let prefix_ok = if require_dash {
+        name.starts_with("rollout-")
+    } else {
+        name.starts_with("rollout")
+    };
+    prefix_ok && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+}
+
+fn rollout_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))
+}
+
+fn rollout_twin_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    if let Some(base) = name.strip_suffix(".jsonl.zst") {
+        Some(parent.join(format!("{base}.jsonl")))
+    } else if let Some(base) = name.strip_suffix(".jsonl") {
+        Some(parent.join(format!("{base}.jsonl.zst")))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn open_rollout_reader(path: &Path, capacity: usize) -> Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    if is_zst_rollout(path) {
+        let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, file))
+            .with_context(|| format!("Не удалось распаковать zstd-файл {}", path.display()))?;
+        Ok(Box::new(BufReader::with_capacity(capacity, dec)))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(capacity, file)))
+    }
+}
+
+fn decompress_zst_to_file(src: &Path, dst: &mut File) -> Result<u64> {
+    let file = File::open(src)?;
+    let mut dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(256 * 1024, file))
+        .with_context(|| format!("Не удалось распаковать zstd-файл {}", src.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, dst);
+    let written = std::io::copy(&mut dec, &mut writer)?;
+    writer.flush()?;
+    Ok(written)
+}
+
+fn compress_file_to_zst(src: &Path, dst: &mut File) -> Result<()> {
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(src)?);
+    let mut encoder =
+        zstd::stream::write::Encoder::new(BufWriter::with_capacity(256 * 1024, &mut *dst), 3)?;
+    std::io::copy(&mut reader, &mut encoder)?;
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
+    drop(writer);
+    dst.sync_all()?;
+    Ok(())
+}
+
+fn path_stat_key(path: &Path) -> Result<(u64, u128)> {
+    let meta = path.metadata()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok((meta.len(), mtime_nanos))
+}
+
+struct ZstCacheEntry {
+    len: u64,
+    mtime_nanos: u128,
+    plain_bytes: u64,
+    temp: Arc<tempfile::NamedTempFile>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ZstCacheState {
+    clock: u64,
+    entries: HashMap<PathBuf, ZstCacheEntry>,
+    inflight: HashMap<PathBuf, Arc<Mutex<()>>>,
+}
+
+struct ResolvedRollout {
+    plain: PathBuf,
+    _pin: Option<Arc<tempfile::NamedTempFile>>,
+}
+
+fn parse_versioned_sqlite_num(name: &str, prefix: &str) -> Option<u64> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".sqlite")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
+pub(crate) fn discover_versioned_sqlite(root: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u64, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let ver = parse_versioned_sqlite_num(s, prefix)?;
+            let p = e.path();
+            p.is_file().then_some((ver, p))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+pub(crate) fn table_columns(c: &Connection, schema: &str, table: &str) -> Result<Vec<String>> {
+    let mut q = c.prepare(&format!(
+        "PRAGMA {}.table_info({})",
+        quote_ident(schema),
+        quote_ident(table)
+    ))?;
+    let rows = q
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn discover_tables_with_column(c: &Connection, schema: &str, col: &str) -> Result<Vec<String>> {
+    let mut q = c.prepare(&format!(
+        "SELECT name FROM {}.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations' ORDER BY name",
+        quote_ident(schema)
+    ))?;
+    let names = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    let mut state_last = false;
+    for name in names {
+        if table_columns(c, schema, &name)?
+            .iter()
+            .any(|c_name| c_name == col)
+        {
+            if name == "thread_history_projection_state" {
+                state_last = true;
+            } else {
+                out.push(name);
+            }
+        }
+    }
+    if state_last {
+        out.push("thread_history_projection_state".into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn clear_projection_tables(
+    c: &Connection,
+    cid: &str,
+) -> Result<serde_json::Map<String, Value>> {
+    let tables = discover_tables_with_column(c, "main", "thread_id")?;
+    let mut counts = serde_json::Map::new();
+    for table in tables {
+        let count = c.execute(
+            &format!("DELETE FROM {} WHERE thread_id=?", quote_ident(&table)),
+            [cid],
+        )?;
+        counts.insert(table, json!(count));
+    }
+    Ok(counts)
+}
+
+type StringMap = HashMap<String, String>;
 
 pub struct CodexProvider {
     paths: ProviderPaths,
     path_cache: Mutex<HashMap<String, Vec<PathBuf>>>,
     title_cache: Mutex<HashMap<PathBuf, (u64, u128, String, String)>>,
-    index_cache: Mutex<Option<(u64, u128, HashMap<String, String>)>>,
+    index_cache: Mutex<Option<(u64, u128, Arc<StringMap>)>>,
+    zst_cache: Mutex<ZstCacheState>,
 }
 impl CodexProvider {
     pub fn new(paths: ProviderPaths) -> Self {
@@ -41,7 +223,159 @@ impl CodexProvider {
             path_cache: Mutex::new(HashMap::new()),
             title_cache: Mutex::new(HashMap::new()),
             index_cache: Mutex::new(None),
+            zst_cache: Mutex::new(ZstCacheState::default()),
         }
+    }
+    fn evict_zst_locked(state: &mut ZstCacheState, keep: Option<&Path>) {
+        loop {
+            let total: u64 = state.entries.values().map(|e| e.plain_bytes).sum();
+            if state.entries.len() <= ZST_CACHE_MAX_ENTRIES && total <= ZST_CACHE_MAX_BYTES {
+                break;
+            }
+            let victim = state
+                .entries
+                .iter()
+                .filter(|(k, _)| keep.is_none_or(|kp| k.as_path() != kp))
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    state.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    fn cached_zst_plain(&self, path: &Path) -> Option<ResolvedRollout> {
+        if !is_zst_rollout(path) {
+            return None;
+        }
+        let (len, mtime_nanos) = path_stat_key(path).ok()?;
+        let mut state = self.zst_cache.lock().unwrap_or_else(|e| e.into_inner());
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        if let Some(entry) = state.entries.get_mut(path) {
+            if entry.len == len && entry.mtime_nanos == mtime_nanos && entry.temp.path().is_file() {
+                entry.last_used = tick;
+                return Some(ResolvedRollout {
+                    plain: entry.temp.path().to_path_buf(),
+                    _pin: Some(Arc::clone(&entry.temp)),
+                });
+            }
+        }
+        None
+    }
+    fn resolve_readable(&self, path: &Path) -> Result<ResolvedRollout> {
+        if !is_zst_rollout(path) {
+            return Ok(ResolvedRollout {
+                plain: path.to_path_buf(),
+                _pin: None,
+            });
+        }
+        if let Some(hit) = self.cached_zst_plain(path) {
+            return Ok(hit);
+        }
+        let key = path.to_path_buf();
+        let file_lock = {
+            let mut state = self.zst_cache.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                state
+                    .inflight
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = self.cached_zst_plain(path) {
+            return Ok(hit);
+        }
+        let (len, mtime_nanos) = path_stat_key(path)?;
+        let mut temp = tempfile::NamedTempFile::new()?;
+        let plain_bytes = decompress_zst_to_file(path, temp.as_file_mut())?;
+        let arc = Arc::new(temp);
+        let out = ResolvedRollout {
+            plain: arc.path().to_path_buf(),
+            _pin: Some(Arc::clone(&arc)),
+        };
+        let mut state = self.zst_cache.lock().unwrap_or_else(|e| e.into_inner());
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        state.entries.insert(
+            key.clone(),
+            ZstCacheEntry {
+                len,
+                mtime_nanos,
+                plain_bytes,
+                temp: arc,
+                last_used: tick,
+            },
+        );
+        Self::evict_zst_locked(&mut state, Some(&key));
+        if Arc::strong_count(&file_lock) <= 2 {
+            state.inflight.remove(&key);
+        }
+        Ok(out)
+    }
+    fn resolve_all_readable(
+        &self,
+        files: &[PathBuf],
+    ) -> Result<(Vec<ResolvedRollout>, Vec<PathBuf>)> {
+        let mut resolved = Vec::with_capacity(files.len());
+        let mut plains = Vec::with_capacity(files.len());
+        for p in files {
+            let r = self.resolve_readable(p)?;
+            plains.push(r.plain.clone());
+            resolved.push(r);
+        }
+        Ok((resolved, plains))
+    }
+    fn store_zst_cache(&self, real: &Path, temp: tempfile::NamedTempFile) {
+        if !is_zst_rollout(real) {
+            return;
+        }
+        let Ok((len, mtime_nanos)) = path_stat_key(real) else {
+            self.invalidate_zst_cache(Some(real));
+            return;
+        };
+        let plain_bytes = temp.path().metadata().map(|m| m.len()).unwrap_or(0);
+        let arc = Arc::new(temp);
+        let key = real.to_path_buf();
+        let mut state = self.zst_cache.lock().unwrap_or_else(|e| e.into_inner());
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        state.entries.insert(
+            key.clone(),
+            ZstCacheEntry {
+                len,
+                mtime_nanos,
+                plain_bytes,
+                temp: arc,
+                last_used: tick,
+            },
+        );
+        Self::evict_zst_locked(&mut state, Some(&key));
+    }
+    fn invalidate_zst_cache(&self, path: Option<&Path>) {
+        let mut state = self.zst_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = path {
+            state.entries.remove(p);
+        } else {
+            state.entries.clear();
+        }
+    }
+    fn open_stream_for_path(
+        &self,
+        path: &Path,
+        capacity: usize,
+    ) -> Result<(Option<ResolvedRollout>, Box<dyn BufRead>)> {
+        if let Some(cached) = self.cached_zst_plain(path) {
+            let reader = Box::new(BufReader::with_capacity(
+                capacity,
+                File::open(&cached.plain)?,
+            ));
+            return Ok((Some(cached), reader));
+        }
+        Ok((None, open_rollout_reader(path, capacity)?))
     }
     fn invalidate_paths(&self, cid: Option<&str>) {
         let mut cache = self.path_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -54,8 +388,20 @@ impl CodexProvider {
     fn sessions(&self) -> PathBuf {
         self.paths.root.join("sessions")
     }
+    fn projection_dbs(&self) -> Vec<PathBuf> {
+        discover_versioned_sqlite(&self.paths.root, "thread_history_")
+    }
+    fn turn_metadata_dbs(&self) -> Vec<PathBuf> {
+        discover_versioned_sqlite(&self.paths.root, "turn_metadata_")
+    }
+    fn state_dbs(&self) -> Vec<PathBuf> {
+        discover_versioned_sqlite(&self.paths.root, "state_")
+    }
     fn projection(&self) -> PathBuf {
-        self.paths.root.join("thread_history_1.sqlite")
+        self.projection_dbs()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.paths.root.join("thread_history_1.sqlite"))
     }
     fn index(&self) -> PathBuf {
         self.paths.root.join("session_index.jsonl")
@@ -77,40 +423,88 @@ impl CodexProvider {
             .remove("codex")
             .unwrap_or_default()
     }
-    fn all_files(&self) -> Vec<PathBuf> {
-        j::paths(&self.sessions(), "jsonl")
+    fn all_files(&self) -> Vec<(PathBuf, u64, u128, f64)> {
+        let raw: Vec<_> = walkdir::WalkDir::new(self.sessions())
+            .follow_links(false)
             .into_iter()
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("rollout-"))
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_type().is_file()
+                    && e.file_name()
+                        .to_str()
+                        .is_some_and(|n| is_rollout_filename(n, true))
             })
-            .collect()
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                let len = meta.len();
+                let mtime_dur = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
+                let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
+                Some((e.into_path(), len, nanos, ts))
+            })
+            .collect();
+        let plain_keys: HashSet<(PathBuf, String)> = raw
+            .iter()
+            .filter(|(p, _, _, _)| !is_zst_rollout(p))
+            .filter_map(|(p, _, _, _)| {
+                Some((p.parent()?.to_path_buf(), rollout_stem(p)?.to_owned()))
+            })
+            .collect();
+        let mut p: Vec<_> = raw
+            .into_iter()
+            .filter(|(path, _, _, _)| {
+                if !is_zst_rollout(path) {
+                    return true;
+                }
+                let Some(parent) = path.parent() else {
+                    return true;
+                };
+                let Some(stem) = rollout_stem(path) else {
+                    return true;
+                };
+                !plain_keys.contains(&(parent.to_path_buf(), stem.to_owned()))
+            })
+            .collect();
+        p.sort_by(|a, b| a.0.cmp(&b.0));
+        p
     }
-    fn cached_file_meta(&self, p: &Path) -> Result<(String, String, u64, f64)> {
-        let meta = p.metadata()?;
-        let len = meta.len();
-        let mtime_dur = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
-        let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
-        if let Some((id, stamp)) = self
-            .title_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(p)
-            .and_then(|(l, m, id, st)| (*l == len && *m == nanos).then(|| (id.clone(), st.clone())))
+    fn resolve_scanned_ids(&self, scanned: &[(PathBuf, u64, u128, f64)]) -> Vec<Option<String>> {
+        let mut ids: Vec<Option<String>> = vec![None; scanned.len()];
+        let mut misses: Vec<usize> = Vec::new();
         {
-            return Ok((id, stamp, len, ts));
+            let cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, (p, len, nanos, _)) in scanned.iter().enumerate() {
+                if let Some((l, m, id, _)) = cache.get(p) {
+                    if *l == *len && *m == *nanos {
+                        ids[idx] = Some(id.clone());
+                        continue;
+                    }
+                }
+                misses.push(idx);
+            }
         }
-        let (id, stamp) = file_meta(p)?;
-        self.title_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(p.to_path_buf(), (len, nanos, id.clone(), stamp.clone()));
-        Ok((id, stamp, len, ts))
+        if !misses.is_empty() {
+            let parsed = if misses.len() >= 8 {
+                j::parallel_for_each(&misses, |&idx| (idx, file_meta(&scanned[idx].0).ok()))
+            } else {
+                misses
+                    .iter()
+                    .map(|&idx| (idx, file_meta(&scanned[idx].0).ok()))
+                    .collect()
+            };
+            let mut cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, res) in parsed {
+                if let Some((id, stamp)) = res {
+                    let (ref p, len, nanos, _) = scanned[idx];
+                    cache.insert(p.clone(), (len, nanos, id.clone(), stamp));
+                    ids[idx] = Some(id);
+                }
+            }
+        }
+        ids
     }
     fn files(&self, cid: &str) -> Result<Vec<PathBuf>> {
         j::valid_id(cid)?;
@@ -125,9 +519,11 @@ impl CodexProvider {
                 return Ok(paths);
             }
         }
+        let scanned = self.all_files();
+        let ids = self.resolve_scanned_ids(&scanned);
         let mut groups = HashMap::<String, Vec<PathBuf>>::new();
-        for p in self.all_files() {
-            if let Ok((id, _, _, _)) = self.cached_file_meta(&p) {
+        for ((p, _, _, _), id) in scanned.into_iter().zip(ids) {
+            if let Some(id) = id {
                 if !id.is_empty() {
                     groups.entry(id).or_default().push(p);
                 }
@@ -142,15 +538,9 @@ impl CodexProvider {
     }
     fn title(&self, cid: &str) -> String {
         if let Ok(titles) = self.cached_index_titles() {
-            if let Some(cached_paths) = self
-                .path_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(cid)
-                .cloned()
-            {
-                for p in &cached_paths {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if let Ok(paths) = self.files(cid) {
+                for p in &paths {
+                    if let Some(stem) = rollout_stem(p) {
                         if let Some(u) = last_uuid_in_str(stem) {
                             if let Some(t) = titles.get(u).filter(|s| !s.is_empty()) {
                                 return t.clone();
@@ -163,12 +553,7 @@ impl CodexProvider {
                 return t.clone();
             }
         }
-        self.list()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|v| j::s(v, "id") == cid)
-            .map(|v| j::s(&v, "title").into())
-            .unwrap_or_else(|| cid.into())
+        cid.into()
     }
     fn revision_files(&self, files: &[PathBuf]) -> Result<String> {
         let mut h = Sha256::new();
@@ -235,9 +620,9 @@ impl CodexProvider {
                 }
             }
         }
-        if self.projection().is_file() {
+        for db in self.projection_dbs() {
             let probe = (|| -> Result<()> {
-                let c = Connection::open(self.projection())?;
+                let c = Connection::open(&db)?;
                 c.busy_timeout(Duration::from_millis(100))?;
                 c.execute_batch("BEGIN IMMEDIATE;ROLLBACK")?;
                 Ok(())
@@ -248,15 +633,28 @@ impl CodexProvider {
                 ));
             }
         }
+        for db in self.turn_metadata_dbs() {
+            let probe = (|| -> Result<()> {
+                let c = Connection::open(&db)?;
+                c.busy_timeout(Duration::from_millis(100))?;
+                c.execute_batch("BEGIN IMMEDIATE;ROLLBACK")?;
+                Ok(())
+            })();
+            if probe.is_err() {
+                return Ok(Some(
+                    "База метаданных ходов Codex занята. Закройте Codex и повторите.".into(),
+                ));
+            }
+        }
         Ok(None)
     }
-    fn cached_index_titles(&self) -> Result<HashMap<String, String>> {
+    fn cached_index_titles(&self) -> Result<Arc<HashMap<String, String>>> {
         let idx = self.index();
         let Ok(meta) = idx.metadata() else {
-            return Ok(HashMap::new());
+            return Ok(Arc::new(HashMap::new()));
         };
         if !meta.is_file() {
-            return Ok(HashMap::new());
+            return Ok(Arc::new(HashMap::new()));
         }
         let len = meta.len();
         let mtime_nanos = meta
@@ -272,7 +670,7 @@ impl CodexProvider {
             .as_ref()
         {
             if *l == len && *m == mtime_nanos {
-                return Ok(map.clone());
+                return Ok(Arc::clone(map));
             }
         }
         #[derive(serde::Deserialize)]
@@ -298,82 +696,25 @@ impl CodexProvider {
                 );
             }
         }
+        let titles = Arc::new(titles);
         *self.index_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((len, mtime_nanos, titles.clone()));
+            Some((len, mtime_nanos, Arc::clone(&titles)));
         Ok(titles)
     }
     fn list(&self) -> Result<Vec<Value>> {
-        let (titles_res, files) = std::thread::scope(|s| {
+        Ok(self.list_with_titles()?.0)
+    }
+    fn list_with_titles(&self) -> Result<(Vec<Value>, Arc<StringMap>)> {
+        let (titles_res, scanned) = std::thread::scope(|s| {
             let h_titles = s.spawn(|| self.cached_index_titles());
             let h_files = s.spawn(|| self.all_files());
             (h_titles.join().unwrap(), h_files.join().unwrap())
         });
         let titles = titles_res?;
-        let stats: Vec<Option<(u64, u128, f64)>> = if files.len() >= 16 {
-            j::parallel_for_each(&files, |p| {
-                let meta = p.metadata().ok()?;
-                let len = meta.len();
-                let mtime_dur = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
-                let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
-                Some((len, nanos, ts))
-            })
-        } else {
-            files
-                .iter()
-                .map(|p| {
-                    let meta = p.metadata().ok()?;
-                    let len = meta.len();
-                    let mtime_dur = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                    let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
-                    let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
-                    Some((len, nanos, ts))
-                })
-                .collect()
-        };
-        let mut ids: Vec<Option<String>> = vec![None; files.len()];
-        let mut misses: Vec<usize> = Vec::new();
-        {
-            let cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (idx, p) in files.iter().enumerate() {
-                let Some((len, nanos, _)) = stats[idx] else {
-                    continue;
-                };
-                if let Some((l, m, id, _)) = cache.get(p) {
-                    if *l == len && *m == nanos {
-                        ids[idx] = Some(id.clone());
-                        continue;
-                    }
-                }
-                misses.push(idx);
-            }
-        }
-        if !misses.is_empty() {
-            let parsed = if misses.len() >= 8 {
-                j::parallel_for_each(&misses, |&idx| (idx, file_meta(&files[idx]).ok()))
-            } else {
-                misses
-                    .iter()
-                    .map(|&idx| (idx, file_meta(&files[idx]).ok()))
-                    .collect()
-            };
-            let mut cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (idx, res) in parsed {
-                if let (Some((len, nanos, _)), Some((id, stamp))) = (stats[idx], res) {
-                    cache.insert(files[idx].clone(), (len, nanos, id.clone(), stamp));
-                    ids[idx] = Some(id);
-                }
-            }
-        }
+        let ids = self.resolve_scanned_ids(&scanned);
         let mut groups = BTreeMap::<String, Vec<(PathBuf, u64, f64)>>::new();
-        for ((p, st), id) in files.into_iter().zip(stats).zip(ids) {
-            if let (Some((len, _, ts)), Some(id)) = (st, id) {
+        for ((p, len, _, ts), id) in scanned.into_iter().zip(ids) {
+            if let Some(id) = id {
                 if !id.is_empty() {
                     groups.entry(id).or_default().push((p, len, ts));
                 }
@@ -393,7 +734,7 @@ impl CodexProvider {
         for (cid, entries) in groups {
             let mut title = None;
             for (p, _, _) in &entries {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if let Some(stem) = rollout_stem(p) {
                     if let Some(u) = last_uuid_in_str(stem) {
                         if let Some(t) = titles.get(u).filter(|s| !s.is_empty()) {
                             title = Some(t.clone());
@@ -408,7 +749,19 @@ impl CodexProvider {
             let size: u64 = entries.iter().map(|(_, len, _)| *len).sum();
             let time = entries.iter().map(|(_, _, ts)| *ts).fold(0f64, f64::max);
             let count = entries.len();
-            out.push(json!({"provider":"codex","id":cid,"title":title,"subtitle":format!("rollout-файлов: {count}{}",if count==1{""}else{" (только чтение)"}),"badge":format!("{count} ф."),"size":size,"mtime":j::display_time(time),"mtime_ts":time,"writable":self.test_mode()||count==1}));
+            let has_zst = entries.iter().any(|(p, _, _)| is_zst_rollout(p));
+            let subtitle = match (count == 1, has_zst) {
+                (true, false) => format!("rollout-файлов: {count}"),
+                (true, true) => format!("rollout-файлов: {count} (.zst)"),
+                (false, false) => format!("rollout-файлов: {count} (только чтение)"),
+                (false, true) => format!("rollout-файлов: {count} (только чтение, .zst)"),
+            };
+            let badge = if has_zst {
+                format!("{count} ф. · zst")
+            } else {
+                format!("{count} ф.")
+            };
+            out.push(json!({"provider":"codex","id":cid,"title":title,"subtitle":subtitle,"badge":badge,"size":size,"mtime":j::display_time(time),"mtime_ts":time,"writable":self.test_mode()||count==1}));
         }
         out.sort_by(|a, b| {
             b["mtime_ts"]
@@ -416,21 +769,22 @@ impl CodexProvider {
                 .partial_cmp(&a["mtime_ts"].as_f64())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        Ok(out)
+        Ok((out, titles))
     }
     fn entries(&self, data: &Value) -> Result<Value> {
         let cid = j::required(data, "cid")?;
         let files = self.files(cid)?;
         let writable = self.writable_files(&files);
+        let (_pinned, plain_files) = self.resolve_all_readable(&files)?;
         let (items, cursor, msgs, has_newer) =
             if let Some(around) = data["around_key"].as_str().filter(|s| !s.is_empty()) {
-                read_page_around(&files, data, writable, around)?
+                read_page_around(&plain_files, data, writable, around)?
             } else {
-                let (items, cursor, msgs) = read_page(&files, data, writable)?;
+                let (items, cursor, msgs) = read_page(&plain_files, data, writable)?;
                 (items, cursor, msgs, false)
             };
         let lock = self.probe_lock_files(Some(&files))?;
-        let mut resp = json!({"provider":"codex","cid":cid,"turns":j::turns(items),"page_msgs":msgs,"total_label":format!("загружено: {msgs}"),"cursor":cursor,"has_more":cursor.is_some(),"writable":writable,"file_locked":lock.is_some(),"lock_reason":lock.unwrap_or_default(),"blocked_info":self.detect_block_files(cid,&files)?,"block_presets":block_presets()});
+        let mut resp = json!({"provider":"codex","cid":cid,"turns":j::turns(items),"page_msgs":msgs,"total_label":format!("загружено: {msgs}"),"cursor":cursor,"has_more":cursor.is_some(),"writable":writable,"file_locked":lock.is_some(),"lock_reason":lock.unwrap_or_default(),"blocked_info":self.detect_block_files(cid,&plain_files)?,"block_presets":block_presets()});
         if has_newer {
             resp["has_newer"] = json!(true);
         }
@@ -440,8 +794,9 @@ impl CodexProvider {
         let cid = j::required(data, "cid")?;
         let files = self.files(cid)?;
         let rev = self.revision_files(&files)?;
-        let (fi, off) = byte_key(&files, j::required(data, "key")?)?;
-        let row = j::read_at(&files[fi], off)?.obj()?;
+        let (_pinned, plain_files) = self.resolve_all_readable(&files)?;
+        let (fi, off) = byte_key(&plain_files, j::required(data, "key")?)?;
+        let row = j::read_at(&plain_files[fi], off)?.obj()?;
         let info = edit_info(&row)?;
         self.check_revision_files(&files, &rev)?;
         let writable = self.writable_files(&files);
@@ -454,8 +809,9 @@ impl CodexProvider {
         let files = self.files(cid)?;
         let mode = j::s(data, "mode");
         let rev = self.revision_files(&files)?;
-        let ranges = cut_ranges(&files, j::required(data, "key")?, mode)?;
-        let raw = cut_report(cid, mode, &files, &ranges)?;
+        let (_pinned, plain_files) = self.resolve_all_readable(&files)?;
+        let ranges = cut_ranges(&plain_files, j::required(data, "key")?, mode)?;
+        let raw = cut_report(cid, mode, &plain_files, &ranges)?;
         self.check_revision_files(&files, &rev)?;
         let writable = self.writable_files(&files);
         let preview = raw["will_delete"]["steps_preview"]
@@ -473,35 +829,39 @@ impl CodexProvider {
         )
     }
     fn backup_projection(&self, cid: &str, dest: &Path) -> Result<()> {
-        if !self.projection().is_file() {
+        let proj = self.projection();
+        if !proj.is_file() {
             return Ok(());
         }
-        let src = Connection::open_with_flags(self.projection(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let src = Connection::open_with_flags(&proj, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         src.busy_timeout(Duration::from_millis(1000))?;
+        let tables = discover_tables_with_column(&src, "main", "thread_id")?;
+        if tables.is_empty() {
+            return Ok(());
+        }
         let dst = Connection::open(dest)?;
         src.execute_batch("BEGIN")?;
         dst.execute_batch("BEGIN")?;
-        for table in TABLES {
+        for table in tables {
             let sql: String = src
                 .query_row(
                     "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-                    [table],
+                    [&table],
                     |r| r.get(0),
                 )
                 .with_context(|| format!("Не найдена таблица проекции: {table}"))?;
             dst.execute_batch(&sql)?;
-            let mut stmt = src.prepare(&format!("SELECT * FROM \"{table}\" WHERE thread_id=?"))?;
+            let qt = quote_ident(&table);
+            let mut stmt = src.prepare(&format!("SELECT * FROM {qt} WHERE thread_id=?"))?;
             let cols = stmt.column_count();
             let mut rows = stmt.query([cid])?;
-            let insert = format!(
-                "INSERT INTO \"{table}\" VALUES ({})",
-                vec!["?"; cols].join(",")
-            );
+            let insert = format!("INSERT INTO {qt} VALUES ({})", vec!["?"; cols].join(","));
+            let mut ins = dst.prepare(&insert)?;
             while let Some(row) = rows.next()? {
                 let values: Vec<rusqlite::types::Value> = (0..cols)
                     .map(|i| row.get(i))
                     .collect::<std::result::Result<_, _>>()?;
-                dst.execute(&insert, params_from_iter(values))?;
+                ins.execute(params_from_iter(values))?;
             }
         }
         dst.execute_batch("COMMIT")?;
@@ -613,18 +973,10 @@ impl CodexProvider {
         };
         let mut meta = json!({"tid":cid,"created":j::stamp(),"files":files.len(),"tag":tag,"sha256":hash,"file_hashes":hashes,"projection_sha256":phash});
         if tag == "delete" && self.index().is_file() {
-            let stems: Vec<_> = files
-                .iter()
-                .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
-                .collect();
+            let stems: Vec<_> = files.iter().filter_map(|p| rollout_stem(p)).collect();
             let idx: Vec<_> = j::read_lines(&self.index())?
                 .into_iter()
-                .filter(|l| {
-                    l.obj().is_ok_and(|v| {
-                        let id = j::s(&v, "id");
-                        id == cid || (!id.is_empty() && stems.iter().any(|s| s.contains(id)))
-                    })
-                })
+                .filter(|l| index_line_matches(&l.raw, cid, &stems))
                 .map(|l| {
                     String::from_utf8_lossy(&l.raw)
                         .trim_end_matches(['\r', '\n'])
@@ -636,38 +988,110 @@ impl CodexProvider {
         j::save_json(&bdir.join("backup.meta.json"), &meta)?;
         Ok(bdir)
     }
-    fn projection_connection(&self) -> Result<Option<Connection>> {
-        if !self.projection().is_file() {
+    fn projection_connection(&self) -> Result<Option<(PathBuf, Connection)>> {
+        let proj = self.projection();
+        if !proj.is_file() {
             return Ok(None);
         }
-        let c = Connection::open(self.projection())?;
+        let c = Connection::open(&proj)?;
         c.busy_timeout(Duration::from_secs(3))?;
-        Ok(Some(c))
+        Ok(Some((proj, c)))
+    }
+    fn clear_extra_projections(&self, skip_path: Option<&Path>, cid: &str) {
+        for db in self.projection_dbs() {
+            if skip_path.is_some_and(|p| p == db) {
+                continue;
+            }
+            if let Ok(c) = Connection::open(&db) {
+                let _ = c.busy_timeout(Duration::from_millis(2000));
+                if c.execute_batch("BEGIN IMMEDIATE").is_ok() {
+                    if clear_projection_tables(&c, cid).is_ok() && c.execute_batch("COMMIT").is_ok()
+                    {
+                        wal_checkpoint_truncate(&c);
+                    } else {
+                        let _ = c.execute_batch("ROLLBACK");
+                    }
+                }
+            }
+        }
+    }
+    fn clear_turn_metadata(&self, cid: &str) {
+        for db in self.turn_metadata_dbs() {
+            if let Ok(c) = Connection::open(&db) {
+                let _ = c.busy_timeout(Duration::from_millis(2000));
+                let _ = c.execute_batch("PRAGMA foreign_keys = ON;");
+                if c.execute_batch("BEGIN IMMEDIATE").is_ok() {
+                    let res = (|| -> Result<()> {
+                        let rollout_tables = discover_tables_with_column(&c, "main", "rollout")?;
+                        if rollout_tables.iter().any(|t| t == "turns") {
+                            if let Ok(fact_cols) = table_columns(&c, "main", "facts") {
+                                if fact_cols.iter().any(|col| col == "turn") {
+                                    let _ = c.execute(
+                                        "DELETE FROM \"facts\" WHERE turn IN (SELECT id FROM \"turns\" WHERE rollout=?)",
+                                        [cid],
+                                    );
+                                }
+                            }
+                        }
+                        for table in rollout_tables {
+                            c.execute(
+                                &format!("DELETE FROM {} WHERE rollout=?", quote_ident(&table)),
+                                [cid],
+                            )?;
+                        }
+                        for table in discover_tables_with_column(&c, "main", "thread_id")? {
+                            c.execute(
+                                &format!("DELETE FROM {} WHERE thread_id=?", quote_ident(&table)),
+                                [cid],
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    if res.is_ok() && c.execute_batch("COMMIT").is_ok() {
+                        wal_checkpoint_truncate(&c);
+                    } else {
+                        let _ = c.execute_batch("ROLLBACK");
+                    }
+                }
+            }
+        }
+    }
+    fn sync_after_mutation(&self, primary_proj: Option<&Path>, cid: &str) {
+        self.clear_extra_projections(primary_proj, cid);
+        self.clear_turn_metadata(cid);
+        self.sync_state_db_touch(cid);
     }
     fn sync_state_db_delete(&self, cid: &str) {
-        let db = self.paths.root.join("state_5.sqlite");
-        if !db.is_file() {
-            return;
-        }
-        if let Ok(c) = Connection::open(&db) {
-            let _ = c.busy_timeout(Duration::from_millis(3000));
-            let _ = c.execute("DELETE FROM threads WHERE id = ?", [cid]);
-            let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.clear_turn_metadata(cid);
+        for db in self.state_dbs() {
+            if let Ok(c) = Connection::open(&db) {
+                let _ = c.busy_timeout(Duration::from_millis(3000));
+                let _ = c.execute_batch("PRAGMA foreign_keys = ON;");
+                let _ = c.execute("DELETE FROM threads WHERE id = ?", [cid]);
+                let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
         }
     }
     fn sync_state_db_touch(&self, cid: &str) {
-        let db = self.paths.root.join("state_5.sqlite");
-        if !db.is_file() {
-            return;
-        }
-        if let Ok(c) = Connection::open(&db) {
-            let _ = c.busy_timeout(Duration::from_millis(1000));
-            let now_ts = Utc::now().timestamp();
-            let _ = c.execute(
-                "UPDATE threads SET updated_at = ? WHERE id = ?",
-                params![now_ts, cid],
-            );
-            let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let now_ts = Utc::now().timestamp();
+        let now_ms = Utc::now().timestamp_millis();
+        for db in self.state_dbs() {
+            if let Ok(c) = Connection::open(&db) {
+                let _ = c.busy_timeout(Duration::from_millis(1000));
+                let cols = table_columns(&c, "main", "threads").unwrap_or_default();
+                if cols.iter().any(|col| col == "updated_at_ms") {
+                    let _ = c.execute(
+                        "UPDATE threads SET updated_at = ?, updated_at_ms = ? WHERE id = ?",
+                        params![now_ts, now_ms, cid],
+                    );
+                } else if cols.iter().any(|col| col == "updated_at") {
+                    let _ = c.execute(
+                        "UPDATE threads SET updated_at = ? WHERE id = ?",
+                        params![now_ts, cid],
+                    );
+                }
+                let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
         }
     }
     fn sync_global_state_delete(&self, cid: &str) {
@@ -741,19 +1165,24 @@ impl CodexProvider {
         } else {
             j::s(data, "mode")
         };
+        let any_zst = files.iter().any(|p| is_zst_rollout(p));
+        let (pinned, plain_files) = self.resolve_all_readable(&files)?;
         let key = j::required(data, "key")?;
-        let (fi, off) = byte_key(&files, key)?;
-        for p in &files {
+        let (fi, off) = byte_key(&plain_files, key)?;
+        for p in &plain_files {
             validate_ordinals(p)?;
         }
         let ranges = if mode == "edit" {
             Vec::new()
         } else {
-            cut_ranges(&files, key, mode)?
+            cut_ranges(&plain_files, key, mode)?
         };
         if mode == "head"
             && files.len() > 1
-            && j::read_at(&files[fi], 0)?.obj()?.get("ordinal").is_some()
+            && j::read_at(&plain_files[fi], 0)?
+                .obj()?
+                .get("ordinal")
+                .is_some()
         {
             bail!("Обрезка начала многосегментного треда пока не поддерживается")
         };
@@ -763,9 +1192,9 @@ impl CodexProvider {
         let mut report = if mode == "edit" {
             json!({"thread":cid,"mode":"edit"})
         } else {
-            cut_report(cid, mode, &files, &ranges)?
+            cut_report(cid, mode, &plain_files, &ranges)?
         };
-        if files.len() == 1 {
+        if files.len() == 1 && !any_zst {
             let p = &files[0];
             let file_len = p.metadata()?.len();
             if mode == "tail"
@@ -812,24 +1241,20 @@ impl CodexProvider {
                     undo_tail = Some(t);
                 }
                 let con = self.projection_connection()?;
-                if let Some(c) = &con {
+                if let Some((_, c)) = &con {
                     c.execute_batch("BEGIN IMMEDIATE")?;
                 }
                 ctx.phase("cut");
                 let result = (|| -> Result<Value> {
                     guards[0].truncate_at(cut_off)?;
-                    let mut counts = serde_json::Map::new();
-                    if let Some(c) = &con {
-                        for table in TABLES {
-                            let count = c.execute(
-                                &format!("DELETE FROM \"{table}\" WHERE thread_id=?"),
-                                [cid],
-                            )?;
-                            counts.insert(table.into(), json!(count));
-                        }
+                    let counts = if let Some((_, c)) = &con {
+                        let counts = clear_projection_tables(c, cid)?;
                         c.execute_batch("COMMIT")?;
                         wal_checkpoint_truncate(c);
-                    }
+                        counts
+                    } else {
+                        serde_json::Map::new()
+                    };
                     Ok(Value::Object(counts))
                 })();
                 match result {
@@ -837,7 +1262,7 @@ impl CodexProvider {
                         report["projection"] = counts;
                     }
                     Err(error) => {
-                        if let Some(c) = &con {
+                        if let Some((_, c)) = &con {
                             let _ = c.execute_batch("ROLLBACK");
                         }
                         if let Some(bdir) = &backup {
@@ -860,7 +1285,7 @@ impl CodexProvider {
                     }
                 }
                 drop(guards);
-                self.sync_state_db_touch(cid);
+                self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
                 if let Some(mp) = marker {
                     j::save_json(&mp, &json!({"status":"complete","operation":mode}))?;
                 }
@@ -907,24 +1332,20 @@ impl CodexProvider {
                     j::save_json(mp, &json!({"status":"prepared","operation":mode}))?;
                 }
                 let con = self.projection_connection()?;
-                if let Some(c) = &con {
+                if let Some((_, c)) = &con {
                     c.execute_batch("BEGIN IMMEDIATE")?;
                 }
                 ctx.phase("edit");
                 let result = (|| -> Result<Value> {
                     guards[0].write_tail_bytes(tail_off, &new_tail)?;
-                    let mut counts = serde_json::Map::new();
-                    if let Some(c) = &con {
-                        for table in TABLES {
-                            let count = c.execute(
-                                &format!("DELETE FROM \"{table}\" WHERE thread_id=?"),
-                                [cid],
-                            )?;
-                            counts.insert(table.into(), json!(count));
-                        }
+                    let counts = if let Some((_, c)) = &con {
+                        let counts = clear_projection_tables(c, cid)?;
                         c.execute_batch("COMMIT")?;
                         wal_checkpoint_truncate(c);
-                    }
+                        counts
+                    } else {
+                        serde_json::Map::new()
+                    };
                     Ok(Value::Object(counts))
                 })();
                 match result {
@@ -932,7 +1353,7 @@ impl CodexProvider {
                         report["projection"] = counts;
                     }
                     Err(error) => {
-                        if let Some(c) = &con {
+                        if let Some((_, c)) = &con {
                             let _ = c.execute_batch("ROLLBACK");
                         }
                         let _ = guards[0].write_tail_bytes(tail_off, &old_tail);
@@ -940,7 +1361,7 @@ impl CodexProvider {
                     }
                 }
                 drop(guards);
-                self.sync_state_db_touch(cid);
+                self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
                 if let Some(mp) = marker {
                     j::save_json(&mp, &json!({"status":"complete","operation":mode}))?;
                 }
@@ -955,36 +1376,56 @@ impl CodexProvider {
                 return Ok(report);
             }
         }
-        let mut candidates: Vec<Option<tempfile::NamedTempFile>> = Vec::new();
+        let mut candidates: Vec<
+            Option<(tempfile::NamedTempFile, Option<tempfile::NamedTempFile>)>,
+        > = Vec::new();
         for (idx, p) in files.iter().enumerate() {
-            let mut tmp = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
+            let plain_p = &plain_files[idx];
+            let zst = is_zst_rollout(p);
+            let mut work_plain = if zst {
+                tempfile::NamedTempFile::new()?
+            } else {
+                tempfile::NamedTempFile::new_in(p.parent().unwrap())?
+            };
             if mode == "edit" {
                 if idx == fi {
                     let text = j::s(data, "text");
                     if text.trim().is_empty() {
                         bail!("Пустой текст, сохранение не выполнено.")
                     }
-                    let r = edit_candidate(p, tmp.as_file_mut(), off, text)?;
+                    let r = edit_candidate(plain_p, work_plain.as_file_mut(), off, text)?;
                     report
                         .as_object_mut()
                         .unwrap()
                         .extend(r.as_object().unwrap().clone());
                 } else {
-                    std::io::copy(&mut File::open(p)?, tmp.as_file_mut())?;
+                    std::io::copy(&mut File::open(plain_p)?, work_plain.as_file_mut())?;
                 }
             } else {
                 let my: Vec<_> = ranges.iter().filter(|r| r.0 == idx).copied().collect();
                 if my
                     .iter()
-                    .any(|r| r.1 == 0 && r.2 == p.metadata().map(|m| m.len()).unwrap_or(0))
+                    .any(|r| r.1 == 0 && r.2 == plain_p.metadata().map(|m| m.len()).unwrap_or(0))
                 {
                     candidates.push(None);
                     continue;
                 }
-                cut_candidate(p, tmp.as_file_mut(), &my, mode == "head" && idx == fi)?;
+                cut_candidate(
+                    plain_p,
+                    work_plain.as_file_mut(),
+                    &my,
+                    mode == "head" && idx == fi,
+                )?;
             }
-            tmp.as_file().sync_all()?;
-            candidates.push(Some(tmp));
+            if zst {
+                work_plain.as_file_mut().flush()?;
+                let mut zst_tmp = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
+                compress_file_to_zst(work_plain.path(), zst_tmp.as_file_mut())?;
+                candidates.push(Some((zst_tmp, Some(work_plain))));
+            } else {
+                work_plain.as_file().sync_all()?;
+                candidates.push(Some((work_plain, None)));
+            }
         }
         let backup = if ctx.auto_backup {
             ctx.phase("backup");
@@ -997,7 +1438,7 @@ impl CodexProvider {
             j::save_json(p, &json!({"status":"prepared","operation":mode}))?;
         }
         let con = self.projection_connection()?;
-        if let Some(c) = &con {
+        if let Some((_, c)) = &con {
             c.execute_batch("BEGIN IMMEDIATE")?;
         }
         let mut changed = Vec::new();
@@ -1021,21 +1462,19 @@ impl CodexProvider {
         ctx.phase(if mode == "edit" { "edit" } else { "cut" });
         let result = (|| -> Result<Value> {
             for (i, candidate) in candidates.iter().enumerate() {
-                if let Some(c) = candidate {
+                if let Some((commit_file, _)) = candidate {
                     changed.push(i);
-                    guards[i].replace_from(c.path())?;
+                    guards[i].replace_from(commit_file.path())?;
                 }
             }
-            let mut counts = serde_json::Map::new();
-            if let Some(c) = &con {
-                for table in TABLES {
-                    let count =
-                        c.execute(&format!("DELETE FROM \"{table}\" WHERE thread_id=?"), [cid])?;
-                    counts.insert(table.into(), json!(count));
-                }
+            let counts = if let Some((_, c)) = &con {
+                let counts = clear_projection_tables(c, cid)?;
                 c.execute_batch("COMMIT")?;
                 wal_checkpoint_truncate(c);
-            }
+                counts
+            } else {
+                serde_json::Map::new()
+            };
             Ok(Value::Object(counts))
         })();
         match result {
@@ -1043,7 +1482,7 @@ impl CodexProvider {
                 report["projection"] = counts;
             }
             Err(error) => {
-                if let Some(c) = &con {
+                if let Some((_, c)) = &con {
                     let _ = c.execute_batch("ROLLBACK");
                 }
                 for i in changed {
@@ -1064,13 +1503,21 @@ impl CodexProvider {
                 return Err(error);
             }
         }
+        drop(pinned);
         drop(guards);
-        self.sync_state_db_touch(cid);
+        self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
         let mut removed_any_file = false;
-        for (i, candidate) in candidates.iter().enumerate() {
-            if candidate.is_none() {
-                fs::remove_file(&files[i])?;
-                removed_any_file = true;
+        for (i, candidate) in candidates.into_iter().enumerate() {
+            match candidate {
+                None => {
+                    self.invalidate_zst_cache(Some(&files[i]));
+                    fs::remove_file(&files[i])?;
+                    removed_any_file = true;
+                }
+                Some((_, Some(work_plain))) => {
+                    self.store_zst_cache(&files[i], work_plain);
+                }
+                Some((_, None)) => {}
             }
         }
         if removed_any_file {
@@ -1123,16 +1570,18 @@ impl CodexProvider {
         if raw_keys.is_empty() {
             bail!("Не выбраны сообщения для удаления.")
         }
+        let any_zst = files.iter().any(|p| is_zst_rollout(p));
+        let (pinned, plain_files) = self.resolve_all_readable(&files)?;
         let mut by_file: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
         for key in &raw_keys {
-            let (fi, off) = byte_key(&files, key)?;
+            let (fi, off) = byte_key(&plain_files, key)?;
             if off == 0 {
                 bail!("Нельзя удалить метаданные сессии")
             }
             by_file.entry(fi).or_default().insert(off);
         }
         for &fi in by_file.keys() {
-            validate_ordinals(&files[fi])?;
+            validate_ordinals(&plain_files[fi])?;
         }
         let tag = if batch { "del_batch" } else { "del_single" };
         let warns = vec![if self.test_mode() {
@@ -1141,34 +1590,20 @@ impl CodexProvider {
             "После изменения заново откройте тред в Codex; перестроение проекции может занять время."
         }];
         let clear_projection = |c: &Connection| -> Result<()> {
-            for table in TABLES {
-                let exists: bool = c
-                    .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                        [table],
-                        |_| Ok(true),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false);
-                if exists {
-                    let _ = c.execute(&format!("DELETE FROM \"{table}\" WHERE thread_id=?"), [cid]);
-                }
-            }
+            let _ = clear_projection_tables(c, cid)?;
             Ok(())
         };
 
         let mut plans_by_file: BTreeMap<usize, DeleteFilePlan> = BTreeMap::new();
         for (&fi, offsets) in &by_file {
-            plans_by_file.insert(fi, resolve_delete_plan_for_file(&files[fi], offsets)?);
+            plans_by_file.insert(fi, resolve_delete_plan_for_file(&plain_files[fi], offsets)?);
         }
         let deleted_keys: Vec<String> = by_file
             .iter()
             .flat_map(|(&fi, offsets)| offsets.iter().map(move |&off| format!("{fi}:b{off}")))
             .collect();
 
-        if files.len() == 1 {
+        if files.len() == 1 && !any_zst {
             let p = &files[0];
             let plan = plans_by_file
                 .get(&0)
@@ -1233,14 +1668,18 @@ impl CodexProvider {
                         continue;
                     }
                     if let Some(ord) = next_ordinal {
-                        let mut v: Value = serde_json::from_slice(raw)?;
-                        if v["ordinal"].as_u64() != Some(ord) {
-                            v["ordinal"] = json!(ord);
-                            let ending = j::ending(raw);
-                            new_tail.extend_from_slice(&serde_json::to_vec(&v)?);
-                            new_tail.extend_from_slice(ending);
+                        if let Some(patched) = patch_ordinal_bytes(raw, ord) {
+                            new_tail.extend_from_slice(&patched);
                         } else {
-                            new_tail.extend_from_slice(raw);
+                            let mut v: Value = serde_json::from_slice(raw)?;
+                            if v["ordinal"].as_u64() != Some(ord) {
+                                v["ordinal"] = json!(ord);
+                                let ending = j::ending(raw);
+                                new_tail.extend_from_slice(&serde_json::to_vec(&v)?);
+                                new_tail.extend_from_slice(ending);
+                            } else {
+                                new_tail.extend_from_slice(raw);
+                            }
                         }
                         next_ordinal = Some(ord + 1);
                     } else {
@@ -1266,13 +1705,13 @@ impl CodexProvider {
                     None
                 };
                 let con = self.projection_connection()?;
-                if let Some(c) = &con {
+                if let Some((_, c)) = &con {
                     c.execute_batch("BEGIN IMMEDIATE")?;
                 }
                 ctx.phase("cut");
                 let res = (|| -> Result<()> {
                     guards[0].write_tail_bytes(min_off, &new_tail)?;
-                    if let Some(c) = &con {
+                    if let Some((_, c)) = &con {
                         clear_projection(c)?;
                         c.execute_batch("COMMIT")?;
                         wal_checkpoint_truncate(c);
@@ -1280,14 +1719,14 @@ impl CodexProvider {
                     Ok(())
                 })();
                 if let Err(error) = res {
-                    if let Some(c) = &con {
+                    if let Some((_, c)) = &con {
                         let _ = c.execute_batch("ROLLBACK");
                     }
                     let _ = guards[0].write_tail_bytes(min_off, &old_tail);
                     return Err(error);
                 }
                 drop(guards);
-                self.sync_state_db_touch(cid);
+                self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
                 ctx.phase("done");
                 return Ok(json!({
                     "thread": cid,
@@ -1307,9 +1746,15 @@ impl CodexProvider {
         } else {
             None
         };
-        let mut tail_plans: Vec<(usize, u64, File)> = Vec::new();
+        enum DeletePrepared {
+            PlainTail(u64, File),
+            ZstFull(tempfile::NamedTempFile, tempfile::NamedTempFile),
+        }
+        let mut prepared_plans: Vec<(usize, DeletePrepared)> = Vec::new();
         for (&fi, plan) in &plans_by_file {
-            let p = &files[fi];
+            let real_p = &files[fi];
+            let p = &plain_files[fi];
+            let zst = is_zst_rollout(real_p);
             let min_off = plan
                 .min_off()
                 .context("Не выбраны сообщения для удаления.")?;
@@ -1326,66 +1771,96 @@ impl CodexProvider {
             } else {
                 None
             };
-            let mut tmp = tempfile::tempfile()?;
-            {
-                let mut src = File::open(p)?;
-                src.seek(SeekFrom::Start(min_off))?;
-                let mut reader = BufReader::with_capacity(256 * 1024, src);
-                let mut writer = BufWriter::with_capacity(256 * 1024, &mut tmp);
-                let mut raw = Vec::new();
-                let mut cur_off = min_off;
-                loop {
-                    raw.clear();
-                    let n = reader.read_until(b'\n', &mut raw)?;
-                    if n == 0 {
-                        break;
-                    }
-                    let line_off = cur_off;
-                    cur_off += n as u64;
-                    if plan.drop_offsets.contains(&line_off) {
-                        continue;
-                    }
-                    if plan.clear_task_complete_offsets.contains(&line_off) {
-                        let mut v: Value = serde_json::from_slice(&raw)?;
-                        if let Some(pl) = v.get_mut("payload").and_then(Value::as_object_mut) {
-                            pl.insert("last_agent_message".into(), Value::Null);
+            let write_filtered_tail =
+                |writer: &mut BufWriter<&mut File>, next_ordinal: &mut Option<u64>| -> Result<()> {
+                    let mut src = File::open(p)?;
+                    src.seek(SeekFrom::Start(min_off))?;
+                    let mut reader = BufReader::with_capacity(256 * 1024, src);
+                    let mut raw = Vec::new();
+                    let mut cur_off = min_off;
+                    loop {
+                        raw.clear();
+                        let n = reader.read_until(b'\n', &mut raw)?;
+                        if n == 0 {
+                            break;
                         }
-                        if let Some(ord) = next_ordinal {
-                            v["ordinal"] = json!(ord);
-                            next_ordinal = Some(ord + 1);
+                        let line_off = cur_off;
+                        cur_off += n as u64;
+                        if plan.drop_offsets.contains(&line_off) {
+                            continue;
                         }
-                        let ending = j::ending(&raw).to_vec();
-                        let ser = serde_json::to_vec(&v)?;
-                        writer.write_all(&ser)?;
-                        writer.write_all(&ending)?;
-                        continue;
-                    }
-                    if let Some(ord) = next_ordinal {
-                        let mut v: Value = serde_json::from_slice(&raw)?;
-                        if v["ordinal"].as_u64() != Some(ord) {
-                            v["ordinal"] = json!(ord);
+                        if plan.clear_task_complete_offsets.contains(&line_off) {
+                            let mut v: Value = serde_json::from_slice(&raw)?;
+                            if let Some(pl) = v.get_mut("payload").and_then(Value::as_object_mut) {
+                                pl.insert("last_agent_message".into(), Value::Null);
+                            }
+                            if let Some(ord) = *next_ordinal {
+                                v["ordinal"] = json!(ord);
+                                *next_ordinal = Some(ord + 1);
+                            }
                             let ending = j::ending(&raw).to_vec();
                             let ser = serde_json::to_vec(&v)?;
                             writer.write_all(&ser)?;
                             writer.write_all(&ending)?;
+                            continue;
+                        }
+                        if let Some(ord) = *next_ordinal {
+                            if let Some(patched) = patch_ordinal_bytes(&raw, ord) {
+                                writer.write_all(&patched)?;
+                            } else {
+                                let mut v: Value = serde_json::from_slice(&raw)?;
+                                if v["ordinal"].as_u64() != Some(ord) {
+                                    v["ordinal"] = json!(ord);
+                                    let ending = j::ending(&raw).to_vec();
+                                    let ser = serde_json::to_vec(&v)?;
+                                    writer.write_all(&ser)?;
+                                    writer.write_all(&ending)?;
+                                } else {
+                                    writer.write_all(&raw)?;
+                                }
+                            }
+                            *next_ordinal = Some(ord + 1);
                         } else {
                             writer.write_all(&raw)?;
                         }
-                        next_ordinal = Some(ord + 1);
-                    } else {
-                        writer.write_all(&raw)?;
                     }
+                    writer.flush()?;
+                    Ok(())
+                };
+            if zst {
+                let mut work_plain = tempfile::NamedTempFile::new()?;
+                {
+                    let mut writer = BufWriter::with_capacity(256 * 1024, work_plain.as_file_mut());
+                    if min_off > 0 {
+                        let mut prefix = File::open(p)?.take(min_off);
+                        std::io::copy(&mut prefix, &mut writer)?;
+                    }
+                    write_filtered_tail(&mut writer, &mut next_ordinal)?;
                 }
-                writer.flush()?;
+                let mut zst_tmp = tempfile::NamedTempFile::new_in(real_p.parent().unwrap())?;
+                compress_file_to_zst(work_plain.path(), zst_tmp.as_file_mut())?;
+                prepared_plans.push((fi, DeletePrepared::ZstFull(zst_tmp, work_plain)));
+            } else {
+                let mut tmp = tempfile::tempfile()?;
+                {
+                    let mut writer = BufWriter::with_capacity(256 * 1024, &mut tmp);
+                    write_filtered_tail(&mut writer, &mut next_ordinal)?;
+                }
+                prepared_plans.push((fi, DeletePrepared::PlainTail(min_off, tmp)));
             }
-            tail_plans.push((fi, min_off, tmp));
         }
-        let mut undo_files: Vec<(usize, u64, tempfile::NamedTempFile)> = Vec::new();
+        let mut undo_files: Vec<(usize, Option<u64>, tempfile::NamedTempFile)> = Vec::new();
         if backup.is_none() {
-            for &(fi, min_off, _) in &tail_plans {
-                let mut t = tempfile::NamedTempFile::new_in(files[fi].parent().unwrap())?;
-                let mut src = File::open(&files[fi])?;
-                src.seek(SeekFrom::Start(min_off))?;
+            for (fi, prep) in &prepared_plans {
+                let mut t = tempfile::NamedTempFile::new_in(files[*fi].parent().unwrap())?;
+                let mut src = File::open(&files[*fi])?;
+                let seek_off = match prep {
+                    DeletePrepared::PlainTail(min_off, _) => {
+                        src.seek(SeekFrom::Start(*min_off))?;
+                        Some(*min_off)
+                    }
+                    DeletePrepared::ZstFull(_, _) => None,
+                };
                 let mut buf = vec![0u8; 256 * 1024];
                 loop {
                     let n = src.read(&mut buf)?;
@@ -1395,21 +1870,28 @@ impl CodexProvider {
                     t.write_all(&buf[..n])?;
                 }
                 t.as_file().sync_all()?;
-                undo_files.push((fi, min_off, t));
+                undo_files.push((*fi, seek_off, t));
             }
         }
         let con = self.projection_connection()?;
-        if let Some(c) = &con {
+        if let Some((_, c)) = &con {
             c.execute_batch("BEGIN IMMEDIATE")?;
         }
         ctx.phase("cut");
         let mut written_files: Vec<usize> = Vec::new();
         let res = (|| -> Result<()> {
-            for (fi, min_off, tmp) in &mut tail_plans {
+            for (fi, prep) in &mut prepared_plans {
                 written_files.push(*fi);
-                guards[*fi].replace_tail_from_file(*min_off, tmp)?;
+                match prep {
+                    DeletePrepared::PlainTail(min_off, tmp) => {
+                        guards[*fi].replace_tail_from_file(*min_off, tmp)?;
+                    }
+                    DeletePrepared::ZstFull(zst_tmp, _) => {
+                        guards[*fi].replace_from(zst_tmp.path())?;
+                    }
+                }
             }
-            if let Some(c) = &con {
+            if let Some((_, c)) = &con {
                 clear_projection(c)?;
                 c.execute_batch("COMMIT")?;
                 wal_checkpoint_truncate(c);
@@ -1417,7 +1899,7 @@ impl CodexProvider {
             Ok(())
         })();
         if let Err(error) = res {
-            if let Some(c) = &con {
+            if let Some((_, c)) = &con {
                 let _ = c.execute_batch("ROLLBACK");
             }
             for fi in written_files {
@@ -1427,16 +1909,27 @@ impl CodexProvider {
                     if saved.is_file() {
                         let _ = guards[fi].replace_from(&saved);
                     }
-                } else if let Some((_, min_off, u)) = undo_files.iter().find(|(i, _, _)| *i == fi) {
-                    if let Ok(mut f) = File::open(u.path()) {
-                        let _ = guards[fi].replace_tail_from_file(*min_off, &mut f);
+                } else if let Some((_, seek_off, u)) = undo_files.iter().find(|(i, _, _)| *i == fi)
+                {
+                    if let Some(min_off) = seek_off {
+                        if let Ok(mut f) = File::open(u.path()) {
+                            let _ = guards[fi].replace_tail_from_file(*min_off, &mut f);
+                        }
+                    } else {
+                        let _ = guards[fi].replace_from(u.path());
                     }
                 }
             }
             return Err(error);
         }
+        drop(pinned);
         drop(guards);
-        self.sync_state_db_touch(cid);
+        self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
+        for (fi, prep) in prepared_plans {
+            if let DeletePrepared::ZstFull(_, work_plain) = prep {
+                self.store_zst_cache(&files[fi], work_plain);
+            }
+        }
         ctx.phase("done");
         Ok(json!({
             "thread": cid,
@@ -1476,18 +1969,10 @@ impl CodexProvider {
                 String::new()
             };
             let idx_lines = if self.index().is_file() {
-                let stems: Vec<_> = files
-                    .iter()
-                    .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
-                    .collect();
+                let stems: Vec<_> = files.iter().filter_map(|p| rollout_stem(p)).collect();
                 j::read_lines(&self.index())?
                     .into_iter()
-                    .filter(|l| {
-                        l.obj().is_ok_and(|v| {
-                            let id = j::s(&v, "id");
-                            id == cid || (!id.is_empty() && stems.iter().any(|s| s.contains(id)))
-                        })
-                    })
+                    .filter(|l| index_line_matches(&l.raw, cid, &stems))
                     .map(|l| {
                         String::from_utf8_lossy(&l.raw)
                             .trim_end_matches(['\r', '\n'])
@@ -1500,20 +1985,22 @@ impl CodexProvider {
             prepared_bdir = Some((bdir, phash, idx_lines));
         }
         ctx.phase("cut");
-        if let Some(c) = self.projection_connection()? {
+        let mut primary_proj = None;
+        if let Some((proj_path, c)) = self.projection_connection()? {
             c.execute_batch("BEGIN IMMEDIATE")?;
-            for table in TABLES {
-                c.execute(&format!("DELETE FROM \"{table}\" WHERE thread_id=?"), [cid])?;
-            }
+            let _ = clear_projection_tables(&c, cid)?;
             c.execute_batch("COMMIT")?;
             wal_checkpoint_truncate(&c);
+            primary_proj = Some(proj_path);
         }
+        self.clear_extra_projections(primary_proj.as_deref(), cid);
         drop(guards);
         let backup = if let Some((bdir, phash, idx_lines)) = prepared_bdir {
             let mut hashes = serde_json::Map::new();
             let mut sizes = serde_json::Map::new();
             let mut any_moved = false;
             let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut copied_removed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
             let move_res = (|| -> Result<()> {
                 for p in &files {
                     let rel = p.strip_prefix(self.sessions())?;
@@ -1527,29 +2014,35 @@ impl CodexProvider {
                     } else {
                         hashes.insert(rel_str, json!(h));
                         fs::remove_file(p)?;
+                        copied_removed_pairs.push((p.clone(), dst));
                     }
                 }
+                let hash = if hashes.len() == 1 && !any_moved {
+                    hashes.values().next().unwrap().clone()
+                } else {
+                    json!("")
+                };
+                let mut meta = json!({"tid":cid,"created":j::stamp(),"files":files.len(),"tag":"delete","sha256":hash,"file_hashes":hashes,"file_sizes":sizes,"projection_sha256":phash});
+                if any_moved {
+                    meta["moved"] = json!(true);
+                }
+                if !idx_lines.is_empty() || self.index().is_file() {
+                    meta["session_index_lines"] = json!(idx_lines);
+                }
+                j::save_json(&bdir.join("backup.meta.json"), &meta)?;
                 Ok(())
             })();
             if let Err(err) = move_res {
                 for (orig, moved_dst) in moved_pairs {
                     let _ = fs::rename(&moved_dst, &orig);
                 }
+                for (orig, copied_dst) in copied_removed_pairs {
+                    if !orig.exists() {
+                        let _ = j::copy_atomic(&copied_dst, &orig);
+                    }
+                }
                 return Err(err);
             }
-            let hash = if hashes.len() == 1 && !any_moved {
-                hashes.values().next().unwrap().clone()
-            } else {
-                json!("")
-            };
-            let mut meta = json!({"tid":cid,"created":j::stamp(),"files":files.len(),"tag":"delete","sha256":hash,"file_hashes":hashes,"file_sizes":sizes,"projection_sha256":phash});
-            if any_moved {
-                meta["moved"] = json!(true);
-            }
-            if !idx_lines.is_empty() || self.index().is_file() {
-                meta["session_index_lines"] = json!(idx_lines);
-            }
-            j::save_json(&bdir.join("backup.meta.json"), &meta)?;
             Some(bdir)
         } else {
             for p in &files {
@@ -1557,20 +2050,15 @@ impl CodexProvider {
             }
             None
         };
+        for p in &files {
+            self.invalidate_zst_cache(Some(p));
+        }
         self.invalidate_paths(Some(cid));
         if self.index().is_file() {
-            let stems: Vec<_> = files
-                .iter()
-                .filter_map(|p| p.file_stem().and_then(|s| s.to_str()))
-                .collect();
+            let stems: Vec<_> = files.iter().filter_map(|p| rollout_stem(p)).collect();
             let kept: Vec<_> = j::read_lines(&self.index())?
                 .into_iter()
-                .filter(|l| {
-                    !l.obj().is_ok_and(|v| {
-                        let id = j::s(&v, "id");
-                        id == cid || (!id.is_empty() && stems.iter().any(|s| s.contains(id)))
-                    })
-                })
+                .filter(|l| !index_line_matches(&l.raw, cid, &stems))
                 .collect();
             j::atomic_write(&self.index(), &j::write_lines(&kept))?;
         }
@@ -1583,28 +2071,66 @@ impl CodexProvider {
         )
     }
     fn backup_files(&self, bdir: &Path) -> Vec<PathBuf> {
-        let mut files = j::paths(&bdir.join("sessions"), "jsonl")
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(bdir.join("sessions"))
+            .follow_links(false)
             .into_iter()
-            .filter(|p| {
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .starts_with("rollout-")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_type().is_file()
+                    && e.file_name()
+                        .to_str()
+                        .is_some_and(|n| is_rollout_filename(n, true))
             })
-            .collect::<Vec<_>>();
+            .map(|e| e.into_path())
+            .collect();
         if files.is_empty() {
-            files = j::paths(bdir, "jsonl")
-                .into_iter()
-                .filter(|p| {
-                    p.parent() == Some(bdir)
-                        && p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .starts_with("rollout")
-                })
-                .collect();
+            if let Ok(entries) = fs::read_dir(bdir) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_file())
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| is_rollout_filename(n, false))
+                    {
+                        files.push(entry.path());
+                    }
+                }
+            }
         }
+        files.sort();
         files
+    }
+    fn has_backup_rollout(bdir: &Path) -> bool {
+        let sessions = bdir.join("sessions");
+        if sessions.is_dir() {
+            for entry in walkdir::WalkDir::new(&sessions)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                if entry.file_type().is_file()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| is_rollout_filename(n, true))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(bdir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_file())
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| is_rollout_filename(n, false))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
     fn backups(&self, data: &Value) -> Result<Value> {
         let cid = j::s(data, "cid");
@@ -1614,50 +2140,122 @@ impl CodexProvider {
         let roots = if cid.is_empty() {
             j::dirs(&self.paths.backup_root)
         } else {
-            vec![self.paths.backup_root.join(cid)]
+            let single = self.paths.backup_root.join(cid);
+            if single.is_dir() {
+                vec![single]
+            } else {
+                Vec::new()
+            }
         };
-        let title_map: HashMap<String, String> = self
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                let id = j::s(&v, "id");
-                let title = j::s(&v, "title");
-                (!id.is_empty() && !title.is_empty()).then(|| (id.to_owned(), title.to_owned()))
+        if roots.is_empty() {
+            return Ok(
+                json!({"groups":[],"root":self.paths.backup_root,"total_count":0,"total_bytes":0}),
+            );
+        }
+        let (title_map, index_titles): (Option<StringMap>, Option<Arc<StringMap>>) =
+            if cid.is_empty() {
+                match self.list_with_titles() {
+                    Ok((items, idx_titles)) => {
+                        let map = items
+                            .into_iter()
+                            .filter_map(|v| {
+                                let id = j::s(&v, "id");
+                                let title = j::s(&v, "title");
+                                (!id.is_empty() && !title.is_empty())
+                                    .then(|| (id.to_owned(), title.to_owned()))
+                            })
+                            .collect();
+                        (Some(map), Some(idx_titles))
+                    }
+                    Err(_) => (
+                        Some(HashMap::new()),
+                        Some(self.cached_index_titles().unwrap_or_default()),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
+        let group_cids: Vec<String> = roots
+            .iter()
+            .map(|dir| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
             })
             .collect();
-        let index_titles = self.cached_index_titles().unwrap_or_default();
-        let (mut groups, mut count, mut size) = (Vec::new(), 0, 0);
-        for dir in roots {
-            let cid = dir.file_name().unwrap_or_default().to_string_lossy();
-            let mut rows = Vec::new();
-            for bdir in j::dirs(&dir) {
-                let has_meta = bdir.join("backup.meta.json").is_file();
-                let meta = j::load_json(&bdir.join("backup.meta.json")).unwrap_or(json!({}));
-                let tag = j::s(&meta, "tag");
-                let restorable = has_meta
-                    && (tag == "delete"
-                        || meta["moved"].as_bool() == Some(true)
-                        || meta["tail_backup"].is_object()
-                        || matches!(tag, "k1tty_unlock" | "k1tty_lock")
-                        || (!j::s(&meta, "sha256").is_empty()
-                            && (!j::s(&meta, "projection_sha256").is_empty()
-                                || !bdir.join("projection.sqlite").is_file()))
-                        || self.test_mode());
-                let sz = crate::storage::cached_backup_size(&bdir);
-                count += 1;
-                size += sz;
-                rows.push(json!({"provider":"codex","cid":cid,"dir":bdir,"name":bdir.file_name().unwrap_or_default().to_string_lossy(),"size":sz,"meta":meta,"restorable":restorable,"inspectable":!self.backup_files(&bdir).is_empty(),"reason":if restorable{""}else if !has_meta{"Копия без backup.meta.json"}else{"Старая копия без контрольных сумм требует ручного восстановления"}}));
+        let mut flat: Vec<(usize, PathBuf)> = Vec::new();
+        for (gi, dir) in roots.iter().enumerate() {
+            for bdir in j::dirs(dir) {
+                flat.push((gi, bdir));
             }
-            if !rows.is_empty() {
-                let title = title_map
-                    .get(cid.as_ref())
-                    .or_else(|| index_titles.get(cid.as_ref()))
+        }
+        let test_mode = self.test_mode();
+        let probed = j::parallel_for_each(&flat, |&(gi, ref bdir)| {
+            let meta_res = j::load_json(&bdir.join("backup.meta.json"));
+            let has_meta = meta_res.is_ok();
+            let meta = meta_res.unwrap_or_else(|_| json!({}));
+            let tag = j::s(&meta, "tag");
+            let is_tail = meta["tail_backup"].is_object();
+            let restorable = has_meta
+                && (tag == "delete"
+                    || meta["moved"].as_bool() == Some(true)
+                    || is_tail
+                    || matches!(tag, "k1tty_unlock" | "k1tty_lock")
+                    || (!j::s(&meta, "sha256").is_empty()
+                        && (!j::s(&meta, "projection_sha256").is_empty()
+                            || !bdir.join("projection.sqlite").is_file()))
+                    || test_mode);
+            let sz = crate::storage::cached_backup_size(bdir);
+            let inspectable = !is_tail && Self::has_backup_rollout(bdir);
+            let row = json!({
+                "provider": "codex",
+                "cid": group_cids[gi],
+                "dir": bdir,
+                "name": bdir.file_name().unwrap_or_default().to_string_lossy(),
+                "size": sz,
+                "meta": meta,
+                "restorable": restorable,
+                "inspectable": inspectable,
+                "reason": if restorable {
+                    ""
+                } else if !has_meta {
+                    "Копия без backup.meta.json"
+                } else {
+                    "Старая копия без контрольных сумм требует ручного восстановления"
+                }
+            });
+            (gi, sz, row)
+        });
+        let mut per_group: Vec<Vec<Value>> = vec![Vec::new(); roots.len()];
+        let mut count = 0;
+        let mut size = 0;
+        for (gi, sz, row) in probed {
+            count += 1;
+            size += sz;
+            per_group[gi].push(row);
+        }
+        let mut groups = Vec::new();
+        for (gi, rows) in per_group.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let cid = &group_cids[gi];
+            let title = if let (Some(tm), Some(it)) = (&title_map, &index_titles) {
+                tm.get(cid)
+                    .or_else(|| it.get(cid))
                     .cloned()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| cid.to_string());
-                groups.push(json!({"provider":"codex","cid":cid,"title":title,"backups":rows}));
-            }
+                    .unwrap_or_else(|| cid.clone())
+            } else {
+                let t = self.title(cid);
+                if !t.is_empty() {
+                    t
+                } else {
+                    cid.clone()
+                }
+            };
+            groups.push(json!({"provider":"codex","cid":cid,"title":title,"backups":rows}));
         }
         Ok(
             json!({"groups":groups,"root":self.paths.backup_root,"total_count":count,"total_bytes":size}),
@@ -1683,7 +2281,8 @@ impl CodexProvider {
                 .to_string_lossy()
                 .into_owned()
         };
-        let (items, cursor, msgs) = read_page(&files, data, false)?;
+        let (_pinned, plain_files) = self.resolve_all_readable(&files)?;
+        let (items, cursor, msgs) = read_page(&plain_files, data, false)?;
         Ok(
             json!({"provider":"codex","cid":cid,"backup_dir":bdir,"backup_name":bdir.file_name().unwrap_or_default().to_string_lossy(),"title":self.title(&cid),"readonly":true,"turns":j::turns(items),"page_msgs":msgs,"total_label":format!("загружено: {msgs}"),"cursor":cursor,"has_more":cursor.is_some(),"writable":false}),
         )
@@ -1799,9 +2398,10 @@ impl CodexProvider {
             }
         }
         let con = self.projection_connection()?;
-        if let Some(c) = &con {
+        let mut restore_tables: Option<(Vec<String>, bool)> = None;
+        if let Some((_, c)) = &con {
             if snapshot.is_file() {
-                attach_checked(c, &snapshot)?;
+                restore_tables = Some(attach_checked(c, &snapshot)?);
             }
             c.execute_batch("BEGIN IMMEDIATE")?;
         }
@@ -1866,14 +2466,25 @@ impl CodexProvider {
                     }
                 }
             }
-            if let Some(c) = &con {
-                for table in TABLES {
+            if let Some((_, c)) = &con {
+                let live_tables = discover_tables_with_column(c, "main", "thread_id")?;
+                for table in &live_tables {
                     c.execute(
-                        &format!("DELETE FROM main.\"{table}\" WHERE thread_id=?"),
+                        &format!("DELETE FROM main.{} WHERE thread_id=?", quote_ident(table)),
                         [cid],
                     )?;
-                    if snapshot.is_file() {
-                        c.execute(&format!("INSERT INTO main.\"{table}\" SELECT * FROM saved.\"{table}\" WHERE thread_id=?"),[cid])?;
+                }
+                if let Some((saved_tables, schema_matched)) = &restore_tables {
+                    let all_live_covered =
+                        *schema_matched && live_tables.iter().all(|t| saved_tables.contains(t));
+                    if all_live_covered {
+                        for table in saved_tables {
+                            let qt = quote_ident(table);
+                            c.execute(
+                                &format!("INSERT INTO main.{qt} SELECT * FROM saved.{qt} WHERE thread_id=?"),
+                                [cid],
+                            )?;
+                        }
                     }
                 }
                 c.execute_batch("COMMIT")?;
@@ -1882,7 +2493,7 @@ impl CodexProvider {
             Ok(())
         })();
         if let Err(error) = result {
-            if let Some(c) = &con {
+            if let Some((_, c)) = &con {
                 let _ = c.execute_batch("ROLLBACK");
             }
             if let Some(undo) = &undo {
@@ -1921,6 +2532,15 @@ impl CodexProvider {
             return Err(error);
         }
         drop(guards);
+        for (target, _) in &targets {
+            if let Some(twin) = rollout_twin_path(target) {
+                if !targets.iter().any(|(t, _)| t == &twin) && twin.is_file() {
+                    let _ = fs::remove_file(&twin);
+                }
+            }
+        }
+        self.invalidate_zst_cache(None);
+        self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
         self.invalidate_paths(None);
         if let Some(saved) = meta["session_index_lines"].as_array() {
             let mut raw = fs::read_to_string(self.index()).unwrap_or_default();
@@ -1942,7 +2562,8 @@ impl CodexProvider {
     #[cfg(test)]
     fn detect_block(&self, cid: &str) -> Result<Option<Value>> {
         let files = self.files(cid)?;
-        self.detect_block_files(cid, &files)
+        let (_pinned, plain_files) = self.resolve_all_readable(&files)?;
+        self.detect_block_files(cid, &plain_files)
     }
     fn detect_block_files(&self, cid: &str, files: &[PathBuf]) -> Result<Option<Value>> {
         if self.projection().is_file() {
@@ -1977,57 +2598,7 @@ impl CodexProvider {
         }
         let mut answer = None;
         if let Some(p) = files.last() {
-            let seen = std::cell::Cell::new(0usize);
-            j::reverse_lines_filtered(
-                File::open(p)?,
-                None,
-                |head| {
-                    if seen.get() >= 40 {
-                        return false;
-                    }
-                    if codex_head_not_task_complete(head) {
-                        seen.set(seen.get() + 1);
-                        return true;
-                    }
-                    false
-                },
-                |_, raw| {
-                    let n = seen.get() + 1;
-                    seen.set(n);
-                    if n > 40 {
-                        return Ok(false);
-                    }
-                    if !contains_bytes(raw, b"\"task_complete\"") {
-                        return Ok(true);
-                    }
-                    let Ok(v) = serde_json::from_slice::<Value>(raw) else {
-                        return Ok(true);
-                    };
-                    let pl = &v["payload"];
-                    if j::s(pl, "type") == "task_complete" {
-                        if !pl["error"].is_null() && pl["error"] != false {
-                            let e = &pl["error"];
-                            let code = e
-                                .get("codex_error_info")
-                                .or_else(|| e.get("codexErrorInfo"))
-                                .cloned()
-                                .unwrap_or(json!("error"));
-                            let msg = if e.is_object() {
-                                e["message"].clone()
-                            } else {
-                                e.clone()
-                            };
-                            let mut d = describe_error(&code, &msg);
-                            d["is_blocked"] = json!(true);
-                            d["turn_id"] = pl["turn_id"].clone();
-                            d["status"] = json!("failed");
-                            answer = Some(d);
-                        }
-                        return Ok(false);
-                    }
-                    Ok(true)
-                },
-            )?;
+            answer = detect_block_in_tail(File::open(p)?)?;
         }
         Ok(answer)
     }
@@ -2055,10 +2626,13 @@ impl CodexProvider {
         self.assert_writable(Some(cid))?;
         let files = self.files(cid)?;
         let path = files.last().context("Тред не найден")?;
+        let zst = is_zst_rollout(path);
         let mut guard = j::LockedFile::open(path, true)?;
-        let orig_size = path.metadata()?.len();
+        let resolved = self.resolve_readable(path)?;
+        let plain_path = &resolved.plain;
+        let orig_size = plain_path.metadata()?.len();
         let mut rows = Vec::new();
-        j::reverse_lines(File::open(path)?, None, |off, raw| {
+        j::reverse_lines(File::open(plain_path)?, None, |off, raw| {
             if rows.len() >= 80 {
                 return Ok(false);
             }
@@ -2126,7 +2700,11 @@ impl CodexProvider {
         let tag = if unlock { "k1tty_unlock" } else { "k1tty_lock" };
         let backup = if ctx.auto_backup {
             ctx.phase("backup");
-            Some(self.lock_backup_files(cid, tag, &files, path, min_off)?)
+            if zst {
+                Some(self.backup_files_for(cid, tag, &files)?)
+            } else {
+                Some(self.lock_backup_files(cid, tag, &files, path, min_off)?)
+            }
         } else {
             None
         };
@@ -2134,14 +2712,14 @@ impl CodexProvider {
         let mut new_tail = Vec::new();
         let mut last_newline = true;
         if orig_size > 0 && min_off == orig_size {
-            let mut probe = File::open(path)?;
+            let mut probe = File::open(plain_path)?;
             probe.seek(SeekFrom::Start(orig_size - 1))?;
             let mut last_b = [0u8; 1];
             probe.read_exact(&mut last_b)?;
             last_newline = last_b[0] == b'\n';
         }
         if min_off < orig_size {
-            let mut f = File::open(path)?;
+            let mut f = File::open(plain_path)?;
             f.seek(SeekFrom::Start(min_off))?;
             f.read_to_end(&mut old_tail)?;
             let mut cursor = 0usize;
@@ -2183,32 +2761,100 @@ impl CodexProvider {
         let rollout_changed = !patches.is_empty() || append.is_some();
         let new_size = min_off + new_tail.len() as u64;
         let delta = new_size as i64 - orig_size as i64;
+        let mut zst_commit: Option<(tempfile::NamedTempFile, tempfile::NamedTempFile)> = None;
+        let mut zst_undo: Option<tempfile::NamedTempFile> = None;
+        if zst && rollout_changed {
+            let mut work_plain = tempfile::NamedTempFile::new()?;
+            {
+                let mut writer = BufWriter::with_capacity(256 * 1024, work_plain.as_file_mut());
+                if min_off > 0 {
+                    let mut prefix = File::open(plain_path)?.take(min_off);
+                    std::io::copy(&mut prefix, &mut writer)?;
+                }
+                writer.write_all(&new_tail)?;
+                writer.flush()?;
+            }
+            let mut zst_tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            compress_file_to_zst(work_plain.path(), zst_tmp.as_file_mut())?;
+            if backup.is_none() {
+                let mut undo = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                std::io::copy(&mut File::open(path)?, undo.as_file_mut())?;
+                undo.as_file().sync_all()?;
+                zst_undo = Some(undo);
+            }
+            zst_commit = Some((zst_tmp, work_plain));
+        }
         let con = self.projection_connection()?;
-        if let Some(c) = &con {
+        if let Some((_, c)) = &con {
             c.execute_batch("BEGIN IMMEDIATE")?;
         }
         ctx.phase(if unlock { "unlock" } else { "lock" });
         let result = (|| -> Result<usize> {
             if rollout_changed {
-                guard.write_tail_bytes(min_off, &new_tail)?;
+                if let Some((zst_tmp, _)) = &zst_commit {
+                    guard.replace_from(zst_tmp.path())?;
+                } else {
+                    guard.write_tail_bytes(min_off, &new_tail)?;
+                }
             }
             let mut changed = 0;
-            if let Some(c) = &con {
-                if unlock {
-                    changed=c.execute("UPDATE thread_turns SET status='completed',error_json=NULL WHERE thread_id=? AND (status='failed' OR error_json IS NOT NULL)",[cid])?;
-                    c.execute("DELETE FROM thread_realtime_items WHERE thread_id=?", [cid])?;
-                } else {
-                    let latest=c.query_row("SELECT rowid,rollout_end_byte_offset FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",[cid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
-                    if let Some((row, end)) = latest {
-                        let err = serde_json::to_string(
-                            &json!({"message":message,"codexErrorInfo":camel,"additionalDetails":null,"misalignment":null}),
-                        )?;
-                        c.execute("UPDATE thread_turns SET status='failed',error_json=?,rollout_end_byte_offset=? WHERE rowid=?",params![err,end.map(|n|n+delta),row])?;
-                        changed = 1;
+            if let Some((_, c)) = &con {
+                let db_update = (|| -> Result<usize> {
+                    let mut n = 0usize;
+                    if unlock {
+                        n = c.execute("UPDATE thread_turns SET status='completed',error_json=NULL WHERE thread_id=? AND (status='failed' OR error_json IS NOT NULL)", [cid])?;
+                        let _ =
+                            c.execute("DELETE FROM thread_realtime_items WHERE thread_id=?", [cid]);
+                    } else {
+                        let latest = c
+                            .query_row(
+                                "SELECT rowid,rollout_end_byte_offset FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1",
+                                [cid],
+                                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+                            )
+                            .optional()?;
+                        if let Some((row, end)) = latest {
+                            let err = serde_json::to_string(
+                                &json!({"message":message,"codexErrorInfo":camel,"additionalDetails":null,"misalignment":null}),
+                            )?;
+                            c.execute(
+                                "UPDATE thread_turns SET status='failed',error_json=?,rollout_end_byte_offset=? WHERE rowid=?",
+                                params![err, end.map(|v| v + delta), row],
+                            )?;
+                            n = 1;
+                        }
                     }
-                }
-                if delta != 0 && files.len() == 1 {
-                    c.execute("UPDATE thread_history_projection_state SET next_rollout_byte_offset=? WHERE thread_id=?",params![new_size,cid])?;
+                    let state_cols = table_columns(c, "main", "thread_history_projection_state")
+                        .unwrap_or_default();
+                    let has_rev = state_cols.iter().any(|col| col == "items_revision")
+                        && state_cols
+                            .iter()
+                            .any(|col| col == "items_revision_byte_offset");
+                    if delta != 0 && files.len() == 1 {
+                        if has_rev {
+                            let _ = c.execute(
+                                "UPDATE thread_history_projection_state SET next_rollout_byte_offset=?,items_revision=hex(randomblob(16)),items_revision_byte_offset=? WHERE thread_id=?",
+                                params![new_size, new_size, cid],
+                            );
+                        } else {
+                            let _ = c.execute(
+                                "UPDATE thread_history_projection_state SET next_rollout_byte_offset=? WHERE thread_id=?",
+                                params![new_size, cid],
+                            );
+                        }
+                    } else if has_rev && n > 0 {
+                        let _ = c.execute(
+                            "UPDATE thread_history_projection_state SET items_revision=hex(randomblob(16)) WHERE thread_id=?",
+                            [cid],
+                        );
+                    }
+                    Ok(n)
+                })();
+                match db_update {
+                    Ok(n) => changed = n,
+                    Err(_) => {
+                        let _ = clear_projection_tables(c, cid);
+                    }
                 }
                 c.execute_batch("COMMIT")?;
                 wal_checkpoint_truncate(c);
@@ -2218,15 +2864,35 @@ impl CodexProvider {
         let changed = match result {
             Ok(n) => n,
             Err(e) => {
-                if let Some(c) = &con {
+                if let Some((_, c)) = &con {
                     let _ = c.execute_batch("ROLLBACK");
                 }
                 if rollout_changed {
-                    let _ = guard.write_tail_bytes(min_off, &old_tail);
+                    if zst {
+                        if let Some(bdir) = &backup {
+                            if let Ok(rel) = path.strip_prefix(self.sessions()) {
+                                let saved = bdir.join("sessions").join(rel);
+                                if saved.is_file() {
+                                    let _ = guard.replace_from(&saved);
+                                }
+                            }
+                        } else if let Some(u) = &zst_undo {
+                            let _ = guard.replace_from(u.path());
+                        }
+                    } else {
+                        let _ = guard.write_tail_bytes(min_off, &old_tail);
+                    }
                 }
                 return Err(e);
             }
         };
+        drop(resolved);
+        drop(guard);
+        self.clear_extra_projections(con.as_ref().map(|(p, _)| p.as_path()), cid);
+        self.clear_turn_metadata(cid);
+        if let Some((_, work_plain)) = zst_commit {
+            self.store_zst_cache(path, work_plain);
+        }
         ctx.phase("done");
         let mut result = json!({"tid":cid,"backup":backup,"lines_patched":patches.len()+usize::from(append.is_some()),"warns":[if self.test_mode(){"ТЕСТ-РЕЖИМ: изменения сохраняются в песочницу."}else if unlock{"Чат успешно разблокирован K1tty Tools. Обновите диалог в приложении Codex."}else{"Чат заблокирован. Вы можете разбанить его в любой момент."}]});
         if unlock {
@@ -2246,27 +2912,36 @@ impl CodexProvider {
         if files.is_empty() {
             bail!("Тред Codex {cid} не найден.")
         };
-        let directory = j::read_at(&files[0], 0)?
-            .obj()?
-            .get("payload")
-            .map(|v| j::strip_long_prefix(j::s(v, "cwd")))
-            .unwrap_or_default();
+        let directory = {
+            let (_pin, mut r) = self.open_stream_for_path(&files[0], 16 * 1024)?;
+            let mut first = Vec::new();
+            r.read_until(b'\n', &mut first)?;
+            serde_json::from_slice::<Value>(&first)
+                .ok()
+                .and_then(|v| {
+                    v.get("payload")
+                        .map(|p| j::strip_long_prefix(j::s(p, "cwd")))
+                })
+                .unwrap_or_default()
+        };
         let size = files
             .iter()
             .filter_map(|p| p.metadata().ok())
             .map(|m| m.len())
             .sum();
+        let include_tools = data["include_tools"] != false;
         let mut entries = Vec::new();
+        let mut raw = Vec::new();
         for (fi, p) in files.iter().enumerate() {
-            let mut f = BufReader::new(File::open(p)?);
+            let (_pin, mut f) = self.open_stream_for_path(p, 256 * 1024)?;
             let mut offset = 0;
             loop {
-                let mut raw = Vec::new();
+                raw.clear();
                 let n = f.read_until(b'\n', &mut raw)?;
                 if n == 0 {
                     break;
                 }
-                if codex_visit_skip(&raw) {
+                if codex_visit_skip(&raw) || (!include_tools && !codex_raw_may_be_dialogue(&raw)) {
                     offset += n as u64;
                     continue;
                 }
@@ -2290,7 +2965,7 @@ impl CodexProvider {
             &directory,
             size,
             entries,
-            data["include_tools"] != false,
+            include_tools,
         ))
     }
     fn preview_slim(&self, data: &Value) -> Result<Value> {
@@ -2311,7 +2986,7 @@ impl CodexProvider {
         let mut heavy_tool_bytes = 0usize;
         let mut raw = Vec::new();
         for p in &files {
-            let mut reader = BufReader::with_capacity(1024 * 1024, File::open(p)?);
+            let (_pin, mut reader) = self.open_stream_for_path(p, 1024 * 1024)?;
             loop {
                 raw.clear();
                 let n = reader.read_until(b'\n', &mut raw)?;
@@ -2417,20 +3092,26 @@ impl CodexProvider {
             .iter()
             .map(|p| j::LockedFile::open(p, true))
             .collect::<Result<_>>()?;
+        let (pinned, plain_files) = self.resolve_all_readable(&files)?;
+        for p in &plain_files {
+            validate_ordinals(p)?;
+        }
         let mut thinking_removed = 0usize;
         let mut tools_trimmed = 0usize;
         let mut original_total = 0u64;
         let mut new_total = 0u64;
-        let mut tmp_files: Vec<File> = Vec::with_capacity(files.len());
-        for p in &files {
-            original_total += p.metadata()?.len();
-            let mut tmp = tempfile::tempfile()?;
+        let mut tmp_files: Vec<(tempfile::NamedTempFile, Option<tempfile::NamedTempFile>)> =
+            Vec::with_capacity(files.len());
+        for (fi, plain_p) in plain_files.iter().enumerate() {
+            let zst = is_zst_rollout(&files[fi]);
+            original_total += plain_p.metadata()?.len();
+            let mut work_plain = tempfile::NamedTempFile::new()?;
             let mut next_ordinal: Option<u64> = None;
             let mut first_line = true;
             let mut any_dropped = false;
             {
-                let mut reader = BufReader::with_capacity(256 * 1024, File::open(p)?);
-                let mut writer = BufWriter::with_capacity(256 * 1024, &mut tmp);
+                let mut reader = BufReader::with_capacity(256 * 1024, File::open(plain_p)?);
+                let mut writer = BufWriter::with_capacity(256 * 1024, work_plain.as_file_mut());
                 let mut raw = Vec::new();
                 loop {
                     raw.clear();
@@ -2447,10 +3128,10 @@ impl CodexProvider {
                         new_total += raw.len() as u64;
                         continue;
                     }
-                    let may_hit = any_dropped
+                    let may_hit = (any_dropped && next_ordinal.is_some())
                         || (remove_thinking
                             && (j::contains_bytes(&raw, b"\"reasoning\"")
-                                || j::contains_bytes(&raw, b"\"event_msg\"")))
+                                || j::contains_bytes(&raw, b"\"Reasoning\"")))
                         || (trim_heavy_tools
                             && (j::contains_bytes(&raw, b"\"function_call_output\"")
                                 || j::contains_bytes(&raw, b"\"custom_tool_call_output\"")));
@@ -2461,6 +3142,23 @@ impl CodexProvider {
                         writer.write_all(&raw)?;
                         new_total += raw.len() as u64;
                         continue;
+                    }
+                    if any_dropped
+                        && next_ordinal.is_some()
+                        && !(remove_thinking
+                            && (j::contains_bytes(&raw, b"\"reasoning\"")
+                                || j::contains_bytes(&raw, b"\"Reasoning\"")))
+                        && !(trim_heavy_tools
+                            && (j::contains_bytes(&raw, b"\"function_call_output\"")
+                                || j::contains_bytes(&raw, b"\"custom_tool_call_output\"")))
+                    {
+                        let ord = next_ordinal.unwrap();
+                        if let Some(patched) = patch_ordinal_bytes(&raw, ord) {
+                            writer.write_all(&patched)?;
+                            new_total += patched.len() as u64;
+                            next_ordinal = Some(ord + 1);
+                            continue;
+                        }
                     }
                     let Ok(mut obj) = serde_json::from_slice::<Value>(&raw) else {
                         writer.write_all(&raw)?;
@@ -2529,7 +3227,13 @@ impl CodexProvider {
                 }
                 writer.flush()?;
             }
-            tmp_files.push(tmp);
+            if zst {
+                let mut zst_tmp = tempfile::NamedTempFile::new_in(files[fi].parent().unwrap())?;
+                compress_file_to_zst(work_plain.path(), zst_tmp.as_file_mut())?;
+                tmp_files.push((zst_tmp, Some(work_plain)));
+            } else {
+                tmp_files.push((work_plain, None));
+            }
         }
         if thinking_removed == 0 && tools_trimmed == 0 {
             return Ok(json!({
@@ -2550,42 +3254,67 @@ impl CodexProvider {
         } else {
             None
         };
+        let mut undo_files: Vec<(usize, tempfile::NamedTempFile)> = Vec::new();
+        if backup.is_none() {
+            for (i, p) in files.iter().enumerate() {
+                let mut t = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
+                let mut src = File::open(p)?;
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let n = src.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    t.write_all(&buf[..n])?;
+                }
+                t.as_file().sync_all()?;
+                undo_files.push((i, t));
+            }
+        }
         let con = self.projection_connection()?;
-        if let Some(c) = &con {
+        if let Some((_, c)) = &con {
             c.execute_batch("BEGIN IMMEDIATE")?;
         }
         ctx.phase("cut");
+        let mut written_files: Vec<usize> = Vec::new();
         let res = (|| -> Result<()> {
-            for (i, tmp) in tmp_files.iter_mut().enumerate() {
-                guards[i].replace_tail_from_file(0, tmp)?;
-            }
-            if let Some(c) = &con {
-                for table in TABLES {
-                    c.execute(&format!("DELETE FROM \"{table}\" WHERE thread_id=?"), [cid])?;
+            for (i, (commit_tmp, zst_plain)) in tmp_files.iter_mut().enumerate() {
+                written_files.push(i);
+                if zst_plain.is_some() {
+                    guards[i].replace_from(commit_tmp.path())?;
+                } else {
+                    guards[i].replace_tail_from_file(0, commit_tmp.as_file_mut())?;
                 }
+            }
+            if let Some((_, c)) = &con {
+                let _ = clear_projection_tables(c, cid)?;
                 c.execute_batch("COMMIT")?;
                 wal_checkpoint_truncate(c);
             }
             Ok(())
         })();
         if let Err(error) = res {
-            if let Some(c) = &con {
+            if let Some((_, c)) = &con {
                 let _ = c.execute_batch("ROLLBACK");
             }
-            if let Some(bdir) = &backup {
-                for (i, p) in files.iter().enumerate() {
-                    if let Some(name) = p.file_name() {
-                        let src = bdir.join(name);
-                        if src.is_file() {
-                            let _ = guards[i].replace_from(&src);
-                        }
-                    }
-                }
-            }
+            rollback_slim_files(
+                self.sessions(),
+                &files,
+                &mut guards,
+                &written_files,
+                backup.as_deref(),
+                &undo_files,
+            );
             return Err(error);
         }
+        drop(pinned);
         drop(guards);
-        self.sync_state_db_touch(cid);
+        self.sync_after_mutation(con.as_ref().map(|(p, _)| p.as_path()), cid);
+        for (i, (_, zst_plain)) in tmp_files.into_iter().enumerate() {
+            if let Some(work_plain) = zst_plain {
+                self.store_zst_cache(&files[i], work_plain);
+            }
+        }
         let freed_bytes = original_total.saturating_sub(new_total) as usize;
         ctx.phase("done");
         Ok(json!({
@@ -2625,7 +3354,7 @@ impl CodexProvider {
         let files = self.files(cid)?;
         let mut raw = Vec::new();
         for (fi, p) in files.iter().enumerate() {
-            let mut reader = BufReader::with_capacity(1024 * 1024, File::open(p)?);
+            let (_pin, mut reader) = self.open_stream_for_path(p, 1024 * 1024)?;
             let mut offset = 0u64;
             loop {
                 raw.clear();
@@ -2678,7 +3407,7 @@ fn codex_emit_entry(
         text: j::s(&it, "text"),
     })
 }
-const MAX_MIRROR_LINE_WINDOW: usize = 24;
+const MAX_MIRROR_LINE_WINDOW: usize = 128;
 
 struct DeleteFilePlan {
     drop_offsets: BTreeSet<u64>,
@@ -2699,7 +3428,9 @@ impl DeleteFilePlan {
 fn response_turn_id(v: &Value) -> Option<String> {
     v.pointer("/payload/internal_chat_message_metadata_passthrough/turn_id")
         .or_else(|| v.pointer("/metadata/retained_source/id/turn_id"))
+        .or_else(|| v.pointer("/metadata/turn_id"))
         .or_else(|| v.pointer("/payload/turn_id"))
+        .or_else(|| v.pointer("/turn_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -2739,10 +3470,11 @@ fn turn_id_compatible(a: Option<&str>, b: &str) -> bool {
 }
 
 fn is_tool_mirror_item_type(it: &str) -> bool {
-    matches!(
-        it,
-        "CommandExecution" | "FileChange" | "Extension" | "McpToolCall" | "ImageView" | "WebSearch"
-    )
+    !it.is_empty()
+        && !matches!(
+            it,
+            "UserMessage" | "AgentMessage" | "Reasoning" | "ContextCompaction" | "HookPrompt"
+        )
 }
 
 fn resolve_delete_plan_for_file(
@@ -2752,8 +3484,59 @@ fn resolve_delete_plan_for_file(
     let mut drop_offsets = target_offsets.clone();
     let mut clear_task_complete_offsets = BTreeSet::new();
     let mut claimed_mirrors: HashSet<u64> = HashSet::new();
+    let mut expanded_targets = target_offsets.clone();
 
     for &off in target_offsets {
+        let line = j::read_at(path, off)?;
+        let Ok(v) = line.obj() else {
+            continue;
+        };
+        if j::s(&v, "type") != "response_item" {
+            continue;
+        }
+        let pl = &v["payload"];
+        let pt = j::s(pl, "type");
+        if matches!(pt, "custom_tool_call_output" | "function_call_output") {
+            let call_id = j::s(pl, "call_id");
+            if !call_id.is_empty() {
+                let turn_id = response_turn_id(&v);
+                let mut seen = 0usize;
+                j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
+                    if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
+                        return Ok(false);
+                    }
+                    seen += 1;
+                    let Ok(rv) = serde_json::from_slice::<Value>(raw) else {
+                        return Ok(true);
+                    };
+                    let rtype = j::s(&rv, "type");
+                    let rpl = &rv["payload"];
+                    let rpt = j::s(rpl, "type");
+                    if rtype == "turn_context"
+                        || (rtype == "event_msg" && rpt == "task_started")
+                        || (rtype == "response_item" && rpt == "message")
+                    {
+                        return Ok(false);
+                    }
+                    if rtype == "response_item"
+                        && matches!(rpt, "custom_tool_call" | "function_call")
+                        && j::s(rpl, "call_id") == call_id
+                        && turn_id_compatible(
+                            turn_id.as_deref(),
+                            response_turn_id(&rv).as_deref().unwrap_or(""),
+                        )
+                    {
+                        drop_offsets.insert(pos);
+                        expanded_targets.insert(pos);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+            }
+        }
+    }
+
+    for &off in &expanded_targets {
         let line = j::read_at(path, off)?;
         let end_off = off + line.raw.len() as u64;
         let Ok(v) = line.obj() else {
@@ -2771,6 +3554,7 @@ fn resolve_delete_plan_for_file(
 
         if pt == "message" && role == "assistant" {
             let text = join_text(&pl["content"]);
+            let mut matched_agent_mirror = false;
             let mut seen = 0usize;
             j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
                 if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
@@ -2794,13 +3578,17 @@ fn resolve_delete_plan_for_file(
                 if rtype == "event_msg" && !claimed_mirrors.contains(&pos) {
                     if rpt == "item_completed" && j::s(&rpl["item"], "type") == "AgentMessage" {
                         let item = &rpl["item"];
-                        let id_hit = !id.is_empty() && j::s(item, "id") == id;
-                        let text_hit = turn_id_compatible(turn_id.as_deref(), j::s(rpl, "turn_id"))
+                        let item_id = j::s(item, "id");
+                        let id_conflict = !id.is_empty() && !item_id.is_empty() && item_id != id;
+                        let id_hit = !id.is_empty() && item_id == id;
+                        let text_hit = !id_conflict
+                            && turn_id_compatible(turn_id.as_deref(), j::s(rpl, "turn_id"))
                             && !text.is_empty()
                             && mirror_item_text(item) == text;
                         if id_hit || text_hit {
                             drop_offsets.insert(pos);
                             claimed_mirrors.insert(pos);
+                            matched_agent_mirror = true;
                             return Ok(false);
                         }
                     } else if rpt == "agent_message"
@@ -2816,7 +3604,7 @@ fn resolve_delete_plan_for_file(
 
             let mut src = File::open(path)?;
             src.seek(SeekFrom::Start(end_off))?;
-            let mut reader = BufReader::new(src);
+            let mut reader = BufReader::with_capacity(64 * 1024, src);
             let mut raw = Vec::new();
             let mut cur = end_off;
             for _ in 0..MAX_MIRROR_LINE_WINDOW {
@@ -2844,16 +3632,21 @@ fn resolve_delete_plan_for_file(
                 if ftype == "event_msg" {
                     if fpt == "item_completed"
                         && j::s(&fpl["item"], "type") == "AgentMessage"
+                        && !matched_agent_mirror
                         && !claimed_mirrors.contains(&pos)
                     {
                         let item = &fpl["item"];
-                        let id_hit = !id.is_empty() && j::s(item, "id") == id;
-                        let text_hit = turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
+                        let item_id = j::s(item, "id");
+                        let id_conflict = !id.is_empty() && !item_id.is_empty() && item_id != id;
+                        let id_hit = !id.is_empty() && item_id == id;
+                        let text_hit = !id_conflict
+                            && turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
                             && !text.is_empty()
                             && mirror_item_text(item) == text;
                         if id_hit || text_hit {
                             drop_offsets.insert(pos);
                             claimed_mirrors.insert(pos);
+                            matched_agent_mirror = true;
                         }
                     } else if fpt == "agent_message"
                         && !claimed_mirrors.contains(&pos)
@@ -2865,7 +3658,7 @@ fn resolve_delete_plan_for_file(
                     } else if fpt == "task_complete"
                         && turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
                         && !text.is_empty()
-                        && j::s(fpl, "last_agent_message") == text
+                        && j::s(fpl, "last_agent_message").trim() == text.trim()
                     {
                         clear_task_complete_offsets.insert(pos);
                     }
@@ -2874,7 +3667,7 @@ fn resolve_delete_plan_for_file(
         } else if pt == "message" && role == "user" {
             let text = join_text(&pl["content"]);
             let first_txt = first_text_block(&pl["content"]);
-            let match_user = |mpl: &Value| -> (bool, bool) {
+            let match_user = |mpl: &Value, immediate: bool| -> (bool, bool) {
                 let item = &mpl["item"];
                 if !id.is_empty() && j::s(item, "id") == id {
                     return (true, false);
@@ -2891,7 +3684,7 @@ fn resolve_delete_plan_for_file(
                 if text_hit {
                     return (true, false);
                 }
-                let turn_fallback = turn_id.is_some() && !mpl_turn.is_empty();
+                let turn_fallback = (turn_id.is_some() && !mpl_turn.is_empty()) || immediate;
                 (false, turn_fallback)
             };
 
@@ -2899,10 +3692,10 @@ fn resolve_delete_plan_for_file(
             let mut turn_fallback_pos: Option<u64> = None;
             let mut src = File::open(path)?;
             src.seek(SeekFrom::Start(end_off))?;
-            let mut reader = BufReader::new(src);
+            let mut reader = BufReader::with_capacity(64 * 1024, src);
             let mut raw = Vec::new();
             let mut cur = end_off;
-            for _ in 0..MAX_MIRROR_LINE_WINDOW {
+            for step in 0..MAX_MIRROR_LINE_WINDOW {
                 raw.clear();
                 let n = reader.read_until(b'\n', &mut raw)?;
                 if n == 0 {
@@ -2924,7 +3717,7 @@ fn resolve_delete_plan_for_file(
                 if ftype == "event_msg" && !claimed_mirrors.contains(&pos) {
                     if fpt == "item_completed" && j::s(&fpl["item"], "type") == "UserMessage" {
                         if !matched_user_mirror {
-                            let (exact, fallback) = match_user(fpl);
+                            let (exact, fallback) = match_user(fpl, step == 0);
                             if exact {
                                 drop_offsets.insert(pos);
                                 claimed_mirrors.insert(pos);
@@ -2956,6 +3749,7 @@ fn resolve_delete_plan_for_file(
                     if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
                         return Ok(false);
                     }
+                    let immediate = seen == 0;
                     seen += 1;
                     let Ok(rv) = serde_json::from_slice::<Value>(raw) else {
                         return Ok(true);
@@ -2972,7 +3766,7 @@ fn resolve_delete_plan_for_file(
                     }
                     if rtype == "event_msg" && !claimed_mirrors.contains(&pos) {
                         if rpt == "item_completed" && j::s(&rpl["item"], "type") == "UserMessage" {
-                            let (exact, fallback) = match_user(rpl);
+                            let (exact, fallback) = match_user(rpl, immediate);
                             if exact {
                                 drop_offsets.insert(pos);
                                 claimed_mirrors.insert(pos);
@@ -3035,7 +3829,7 @@ fn resolve_delete_plan_for_file(
                 if !matched {
                     let mut src = File::open(path)?;
                     src.seek(SeekFrom::Start(end_off))?;
-                    let mut reader = BufReader::new(src);
+                    let mut reader = BufReader::with_capacity(64 * 1024, src);
                     let mut raw = Vec::new();
                     let mut cur = end_off;
                     for _ in 0..MAX_MIRROR_LINE_WINDOW {
@@ -3074,10 +3868,15 @@ fn resolve_delete_plan_for_file(
         } else if matches!(pt, "custom_tool_call" | "function_call") {
             let mut src = File::open(path)?;
             src.seek(SeekFrom::Start(end_off))?;
-            let mut reader = BufReader::new(src);
+            let mut reader = BufReader::with_capacity(64 * 1024, src);
             let mut raw = Vec::new();
             let mut cur = end_off;
-            for _ in 0..16 {
+            let mut fallback_mirrors: Vec<(u64, String)> = Vec::new();
+            let mut sibling_call_ids: HashSet<String> = HashSet::new();
+            let mut saw_sibling_tool = false;
+            let mut matched_exact = false;
+            let mut found_output = false;
+            for _ in 0..MAX_MIRROR_LINE_WINDOW {
                 raw.clear();
                 let n = reader.read_until(b'\n', &mut raw)?;
                 if n == 0 {
@@ -3091,25 +3890,132 @@ fn resolve_delete_plan_for_file(
                 let ftype = j::s(&fv, "type");
                 let fpl = &fv["payload"];
                 let fpt = j::s(fpl, "type");
-                if (ftype == "event_msg" && fpt == "task_started")
-                    || (ftype == "response_item"
-                        && matches!(fpt, "custom_tool_call" | "function_call" | "message"))
+                if ftype == "turn_context"
+                    || (ftype == "event_msg" && matches!(fpt, "task_started" | "task_complete"))
+                    || (ftype == "response_item" && fpt == "message")
                 {
                     break;
                 }
+                if found_output {
+                    if ftype == "token_usage_record"
+                        || (ftype == "event_msg" && fpt == "token_count")
+                    {
+                        continue;
+                    }
+                    if ftype == "event_msg"
+                        && fpt == "item_completed"
+                        && turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
+                        && !claimed_mirrors.contains(&pos)
+                    {
+                        let item_type = j::s(&fpl["item"], "type");
+                        let item_id = j::s(&fpl["item"], "id");
+                        if !call_id.is_empty() && item_id == call_id {
+                            drop_offsets.insert(pos);
+                            claimed_mirrors.insert(pos);
+                            matched_exact = true;
+                            continue;
+                        }
+                        if is_tool_mirror_item_type(item_type)
+                            && !saw_sibling_tool
+                            && (item_id.is_empty() || !sibling_call_ids.contains(item_id))
+                        {
+                            fallback_mirrors.push((pos, item_id.to_owned()));
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if ftype == "response_item" && matches!(fpt, "custom_tool_call" | "function_call") {
+                    let fturn = response_turn_id(&fv);
+                    if !turn_id_compatible(turn_id.as_deref(), fturn.as_deref().unwrap_or("")) {
+                        break;
+                    }
+                    saw_sibling_tool = true;
+                    let sib_cid = j::s(fpl, "call_id");
+                    if !sib_cid.is_empty() && sib_cid != call_id {
+                        sibling_call_ids.insert(sib_cid.to_owned());
+                    }
+                    if call_id.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
                 if ftype == "event_msg"
                     && fpt == "item_completed"
-                    && is_tool_mirror_item_type(j::s(&fpl["item"], "type"))
                     && turn_id_compatible(turn_id.as_deref(), j::s(fpl, "turn_id"))
                     && !claimed_mirrors.contains(&pos)
                 {
-                    drop_offsets.insert(pos);
-                    claimed_mirrors.insert(pos);
+                    let item_type = j::s(&fpl["item"], "type");
+                    let item_id = j::s(&fpl["item"], "id");
+                    if !call_id.is_empty() && item_id == call_id {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                        matched_exact = true;
+                        continue;
+                    }
+                    if is_tool_mirror_item_type(item_type)
+                        && !saw_sibling_tool
+                        && (item_id.is_empty() || !sibling_call_ids.contains(item_id))
+                    {
+                        fallback_mirrors.push((pos, item_id.to_owned()));
+                    }
                 } else if ftype == "response_item"
                     && matches!(fpt, "custom_tool_call_output" | "function_call_output")
-                    && (call_id.is_empty() || j::s(fpl, "call_id") == call_id)
                 {
-                    break;
+                    let out_cid = j::s(fpl, "call_id");
+                    if !out_cid.is_empty() && out_cid != call_id {
+                        sibling_call_ids.insert(out_cid.to_owned());
+                    }
+                    if !call_id.is_empty() && out_cid == call_id {
+                        drop_offsets.insert(pos);
+                        found_output = true;
+                        if saw_sibling_tool {
+                            break;
+                        }
+                    } else if call_id.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if !matched_exact && !call_id.is_empty() {
+                let mut seen = 0usize;
+                j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
+                    if pos == 0 || seen >= MAX_MIRROR_LINE_WINDOW {
+                        return Ok(false);
+                    }
+                    seen += 1;
+                    let Ok(rv) = serde_json::from_slice::<Value>(raw) else {
+                        return Ok(true);
+                    };
+                    let rtype = j::s(&rv, "type");
+                    let rpl = &rv["payload"];
+                    let rpt = j::s(rpl, "type");
+                    if rtype == "turn_context"
+                        || (rtype == "event_msg" && matches!(rpt, "task_started" | "task_complete"))
+                        || (rtype == "response_item" && rpt == "message")
+                    {
+                        return Ok(false);
+                    }
+                    if rtype == "event_msg"
+                        && rpt == "item_completed"
+                        && turn_id_compatible(turn_id.as_deref(), j::s(rpl, "turn_id"))
+                        && j::s(&rpl["item"], "id") == call_id
+                        && !claimed_mirrors.contains(&pos)
+                    {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                        matched_exact = true;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+            }
+            if !matched_exact && !saw_sibling_tool {
+                for (pos, item_id) in fallback_mirrors {
+                    if item_id.is_empty() || !sibling_call_ids.contains(&item_id) {
+                        drop_offsets.insert(pos);
+                        claimed_mirrors.insert(pos);
+                    }
                 }
             }
         }
@@ -3206,11 +4112,13 @@ impl Provider for CodexProvider {
         let Some(path) = files.get(fi) else {
             return Ok(None);
         };
+        let resolved = self.resolve_readable(path)?;
+        let plain_path = &resolved.plain;
         let offset = if let Some(byte) = pos.strip_prefix('b') {
             byte.parse::<u64>()?
         } else {
             let count = pos.parse::<usize>()?;
-            let mut f = BufReader::new(File::open(path)?);
+            let mut f = BufReader::with_capacity(64 * 1024, File::open(plain_path)?);
             let mut off = 0u64;
             let mut raw = Vec::new();
             for _ in 0..count {
@@ -3223,7 +4131,7 @@ impl Provider for CodexProvider {
             }
             off
         };
-        let row = j::read_at(path, offset)?.obj()?;
+        let row = j::read_at(plain_path, offset)?.obj()?;
         if let Some(mut it) = history_item(&row, fi, &format!("b{offset}")) {
             if let Some(Value::String(text)) = it.as_object_mut().and_then(|m| m.remove("text")) {
                 return Ok(Some(text));
@@ -3251,6 +4159,10 @@ impl Provider for CodexProvider {
             .filter_map(|p| j::content_signature(p))
             .collect();
         (!sigs.is_empty()).then(|| sigs.join("|"))
+    }
+    fn after_external_import(&self, _cid: &str, _ctx: &OpContext) -> Result<()> {
+        self.invalidate_paths(None);
+        Ok(())
     }
     fn call(&self, op: &str, data: &Value, ctx: &OpContext) -> Result<Value> {
         match op {
@@ -3414,9 +4326,137 @@ struct CodexMetaLine<'a> {
     payload: Option<CodexMetaPayload<'a>>,
 }
 
+fn raw_source_is_subagent(raw: &[u8], v: usize) -> Option<(usize, bool)> {
+    match *raw.get(v)? {
+        b'"' => {
+            let (end, s) = j::raw_plain_str_with_end(raw, v)?;
+            Some((end, s == b"subagent"))
+        }
+        b'{' => {
+            let mut obj = j::RawObject::at(raw, v)?;
+            let mut sub = false;
+            while let Some((k, kv)) = obj.next_field()? {
+                if k == b"subagent" {
+                    sub = true;
+                }
+                obj.skip(kv)?;
+            }
+            Some((obj.end_pos(), sub))
+        }
+        b'n' | b't' | b'f' => {
+            let end = j::raw_skip_value(raw, v)?;
+            match &raw[v..end] {
+                b"null" | b"true" | b"false" => Some((end, false)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn raw_meta_str(raw: &[u8], v: usize) -> Option<(usize, Option<String>)> {
+    match *raw.get(v)? {
+        b'"' => {
+            let (end, s) = j::raw_plain_str_with_end(raw, v)?;
+            Some((end, Some(std::str::from_utf8(s).ok()?.to_owned())))
+        }
+        b'n' => {
+            let end = j::raw_skip_value(raw, v)?;
+            (&raw[v..end] == b"null").then_some((end, None))
+        }
+        _ => None,
+    }
+}
+
+fn raw_file_meta(raw: &[u8]) -> Option<(String, String)> {
+    let mut top = j::RawObject::at(raw, 0)?;
+    let mut timestamp: Option<String> = None;
+    let mut has_payload = false;
+    let mut is_subagent = false;
+    let mut session_id: Option<String> = None;
+    let mut parent_thread_id: Option<String> = None;
+    let mut id: Option<String> = None;
+    while let Some((key, v)) = top.next_field()? {
+        match key {
+            b"timestamp" => {
+                let (end, val) = raw_meta_str(raw, v)?;
+                timestamp = val;
+                top.set_pos(end);
+            }
+            b"payload" => match *raw.get(v)? {
+                b'n' => {
+                    let end = j::raw_skip_value(raw, v)?;
+                    if &raw[v..end] != b"null" {
+                        return None;
+                    }
+                    has_payload = false;
+                    top.set_pos(end);
+                }
+                b'{' => {
+                    has_payload = true;
+                    is_subagent = false;
+                    session_id = None;
+                    parent_thread_id = None;
+                    id = None;
+                    let mut pl = j::RawObject::at(raw, v)?;
+                    while let Some((pk, pv)) = pl.next_field()? {
+                        match pk {
+                            b"source" => {
+                                let (end, sub) = raw_source_is_subagent(raw, pv)?;
+                                is_subagent = sub;
+                                pl.set_pos(end);
+                            }
+                            b"session_id" => {
+                                let (end, val) = raw_meta_str(raw, pv)?;
+                                session_id = val;
+                                pl.set_pos(end);
+                            }
+                            b"parent_thread_id" => {
+                                let (end, val) = raw_meta_str(raw, pv)?;
+                                parent_thread_id = val;
+                                pl.set_pos(end);
+                            }
+                            b"id" => {
+                                let (end, val) = raw_meta_str(raw, pv)?;
+                                id = val;
+                                pl.set_pos(end);
+                            }
+                            _ => {
+                                pl.skip(pv)?;
+                            }
+                        }
+                    }
+                    top.set_pos(pl.end_pos());
+                }
+                _ => return None,
+            },
+            _ => {
+                top.skip(v)?;
+            }
+        }
+    }
+    if j::raw_ws(raw, top.end_pos()) != raw.len() {
+        return None;
+    }
+    let ts = timestamp.unwrap_or_default();
+    if !has_payload || is_subagent {
+        return Some((String::new(), ts));
+    }
+    let chosen = session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| parent_thread_id.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| id.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    Some((chosen.into(), ts))
+}
+
 fn file_meta(path: &Path) -> Result<(String, String)> {
     let mut first = Vec::new();
-    BufReader::new(File::open(path)?).read_until(b'\n', &mut first)?;
+    open_rollout_reader(path, 16 * 1024)?.read_until(b'\n', &mut first)?;
+    if let Some(meta) = raw_file_meta(&first) {
+        return Ok(meta);
+    }
     let v: CodexMetaLine = serde_json::from_slice(&first)?;
     let ts = v.timestamp.unwrap_or_default().into_owned();
     let Some(pl) = v.payload else {
@@ -3680,6 +4720,154 @@ struct CodexKindProbe<'a> {
     typ: Option<Cow<'a, str>>,
     payload: Option<CodexPayloadProbe<'a>>,
 }
+const BLOCK_HEAD_SIZE: usize = 16 * 1024;
+
+fn detect_block_in_tail(mut f: File) -> Result<Option<Value>> {
+    let mut pos = f.metadata()?.len();
+    const CHUNK: usize = 128 * 1024;
+    let mut buf = vec![0u8; CHUNK];
+    let mut head = Vec::<u8>::new();
+    let mut head_tmp = Vec::<u8>::new();
+    let mut scratch = Vec::<u8>::new();
+    let mut pending_end: Option<u64> = None;
+    let mut seen = 0usize;
+    let prepend = |head: &mut Vec<u8>, front: &[u8], tmp: &mut Vec<u8>| {
+        let take = front.len().min(BLOCK_HEAD_SIZE);
+        tmp.clear();
+        tmp.extend_from_slice(&front[..take]);
+        let rest = BLOCK_HEAD_SIZE - take;
+        tmp.extend_from_slice(&head[..head.len().min(rest)]);
+        std::mem::swap(head, tmp);
+    };
+    let parse_task_complete = |raw: &[u8]| -> Option<Option<Value>> {
+        if !contains_bytes(raw, b"\"task_complete\"") {
+            return None;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+            return None;
+        };
+        let pl = &v["payload"];
+        if j::s(pl, "type") != "task_complete" {
+            return None;
+        }
+        if !pl["error"].is_null() && pl["error"] != false {
+            let e = &pl["error"];
+            let code = e
+                .get("codex_error_info")
+                .or_else(|| e.get("codexErrorInfo"))
+                .cloned()
+                .unwrap_or(json!("error"));
+            let msg = if e.is_object() {
+                e["message"].clone()
+            } else {
+                e.clone()
+            };
+            let mut d = describe_error(&code, &msg);
+            d["is_blocked"] = json!(true);
+            d["turn_id"] = pl["turn_id"].clone();
+            d["status"] = json!("failed");
+            Some(Some(d))
+        } else {
+            Some(None)
+        }
+    };
+    while pos > 0 {
+        let n = pos.min(CHUNK as u64) as usize;
+        pos -= n as u64;
+        f.seek(SeekFrom::Start(pos))?;
+        f.read_exact(&mut buf[..n])?;
+        let mut e = n;
+        loop {
+            let chunk = &buf[..n];
+            if let Some(nl) = chunk[..e].iter().rposition(|&c| c == b'\n') {
+                let start = pos + nl as u64 + 1;
+                if let Some(line_end) = pending_end.take() {
+                    if seen >= 40 {
+                        return Ok(None);
+                    }
+                    let tail_len = e - (nl + 1);
+                    prepend(&mut head, &chunk[nl + 1..e], &mut head_tmp);
+                    let total = line_end - start;
+                    let mut probe: &[u8] = &head;
+                    if total as usize == probe.len() && probe.last() == Some(&b'\r') {
+                        probe = &probe[..probe.len() - 1];
+                    }
+                    seen += 1;
+                    if !codex_head_not_task_complete(probe) {
+                        scratch.clear();
+                        scratch.reserve(total as usize);
+                        scratch.extend_from_slice(&chunk[nl + 1..e]);
+                        let rest = total as usize - tail_len;
+                        let old = scratch.len();
+                        scratch.resize(old + rest, 0);
+                        f.seek(SeekFrom::Start(pos + n as u64))?;
+                        f.read_exact(&mut scratch[old..])?;
+                        if scratch.last() == Some(&b'\r') {
+                            scratch.pop();
+                        }
+                        if let Some(res) = parse_task_complete(&scratch) {
+                            return Ok(res);
+                        }
+                    }
+                    head.clear();
+                } else {
+                    let mut slice = &chunk[nl + 1..e];
+                    if !slice.is_empty() {
+                        if seen >= 40 {
+                            return Ok(None);
+                        }
+                        if slice.last() == Some(&b'\r') {
+                            slice = &slice[..slice.len() - 1];
+                        }
+                        seen += 1;
+                        if !codex_head_not_task_complete(slice) {
+                            if let Some(res) = parse_task_complete(slice) {
+                                return Ok(res);
+                            }
+                        }
+                    }
+                }
+                e = nl;
+            } else {
+                if e > 0 {
+                    if seen >= 40 {
+                        return Ok(None);
+                    }
+                    if pending_end.is_none() {
+                        pending_end = Some(pos + e as u64);
+                        head.clear();
+                    }
+                    prepend(&mut head, &chunk[..e], &mut head_tmp);
+                }
+                break;
+            }
+        }
+    }
+    if let Some(line_end) = pending_end {
+        if seen >= 40 {
+            return Ok(None);
+        }
+        let total = line_end as usize;
+        let mut probe: &[u8] = &head;
+        if total == probe.len() && probe.last() == Some(&b'\r') {
+            probe = &probe[..probe.len() - 1];
+        }
+        if !codex_head_not_task_complete(probe) {
+            scratch.clear();
+            scratch.resize(total, 0);
+            f.seek(SeekFrom::Start(0))?;
+            f.read_exact(&mut scratch)?;
+            if scratch.last() == Some(&b'\r') {
+                scratch.pop();
+            }
+            if let Some(res) = parse_task_complete(&scratch) {
+                return Ok(res);
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn codex_head_not_task_complete(head: &[u8]) -> bool {
     let Some(mut top) = j::RawObject::at(head, 0) else {
         return false;
@@ -3744,7 +4932,15 @@ fn codex_fast_skip_inner(raw: &[u8]) -> Option<bool> {
                 let mut pl = j::RawObject::at(raw, v)?;
                 let mut pt_val: Option<&[u8]> = None;
                 let mut role_val: Option<&[u8]> = None;
-                while let Some((pk, pv)) = pl.next_field()? {
+                let mut truncated = false;
+                loop {
+                    let Some(field) = pl.next_field() else {
+                        truncated = true;
+                        break;
+                    };
+                    let Some((pk, pv)) = field else {
+                        break;
+                    };
                     if pk == b"type" {
                         let pt = j::raw_plain_str(raw, pv)?;
                         if pt != b"message" && pt != b"task_complete" {
@@ -3764,8 +4960,12 @@ fn codex_fast_skip_inner(raw: &[u8]) -> Option<bool> {
                         }
                     }
                     if pl.skip(pv).is_none() {
+                        truncated = true;
                         break;
                     }
+                }
+                if truncated && pt_val.is_none() {
+                    return None;
                 }
                 if pt_val == Some(b"message") {
                     if let Some(role) = role_val {
@@ -4043,7 +5243,7 @@ fn byte_key(files: &[PathBuf], key: &str) -> Result<(usize, u64)> {
         byte.parse::<u64>()?
     } else {
         let count = pos.parse::<usize>()?;
-        let mut f = BufReader::new(File::open(p)?);
+        let mut f = BufReader::with_capacity(64 * 1024, File::open(p)?);
         let mut off = 0;
         for _ in 0..count {
             let mut raw = Vec::new();
@@ -4061,32 +5261,168 @@ fn byte_key(files: &[PathBuf], key: &str) -> Result<(usize, u64)> {
     }
     Ok((fi, offset))
 }
-fn extend_events(path: &Path, offset: u64, kind: &str) -> Result<u64> {
+fn extend_events(path: &Path, offset: u64, kind: &str, stop_before: Option<u64>) -> Result<u64> {
     let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(offset))?;
-    let mut f = BufReader::new(f);
+    let mut f = BufReader::with_capacity(64 * 1024, f);
     let mut off = offset;
     let want = match kind {
-        "user" => "UserMessage",
-        "assistant" => "AgentMessage",
-        _ => return Ok(offset),
+        "user" => Some("UserMessage"),
+        "assistant" => Some("AgentMessage"),
+        _ => None,
     };
-    loop {
-        let mut raw = Vec::new();
-        let n = f.read_until(b'\n', &mut raw)?;
-        if n == 0 {
-            return Ok(off);
+    if let Some(want) = want {
+        loop {
+            if stop_before.is_some_and(|lim| off >= lim) {
+                return Ok(off);
+            }
+            let mut raw = Vec::new();
+            let n = f.read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                return Ok(off);
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+                return Ok(off);
+            };
+            if j::s(&v["payload"], "type") != "item_completed"
+                || j::s(&v["payload"]["item"], "type") != want
+            {
+                break;
+            }
+            off += n as u64;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
-            return Ok(off);
-        };
-        if j::s(&v["payload"], "type") != "item_completed"
-            || j::s(&v["payload"]["item"], "type") != want
-        {
-            return Ok(off);
-        }
-        off += n as u64;
     }
+    if let Some(lim) = stop_before {
+        if off < lim {
+            let mut scan = File::open(path)?;
+            scan.seek(SeekFrom::Start(off))?;
+            let mut reader = BufReader::with_capacity(64 * 1024, scan);
+            let mut cur = off;
+            let mut task_complete_end: Option<u64> = None;
+            let mut has_next_turn = false;
+            let mut raw = Vec::new();
+            while cur < lim {
+                raw.clear();
+                let n = reader.read_until(b'\n', &mut raw)?;
+                if n == 0 {
+                    break;
+                }
+                let next_cur = cur + n as u64;
+                if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                    let t = j::s(&v, "type");
+                    let pt = j::s(&v["payload"], "type");
+                    if task_complete_end.is_none() {
+                        if t == "token_usage_record" || (t == "event_msg" && pt == "token_count") {
+                            cur = next_cur;
+                            continue;
+                        }
+                        if t == "event_msg"
+                            && pt == "task_complete"
+                            && (v["payload"]["error"].is_null() || v["payload"]["error"] == false)
+                        {
+                            task_complete_end = Some(next_cur);
+                            cur = next_cur;
+                            continue;
+                        }
+                        break;
+                    } else if t == "event_msg" && pt == "task_started" {
+                        has_next_turn = true;
+                        break;
+                    } else if t == "turn_context"
+                        || t == "world_state"
+                        || (t == "event_msg" && pt == "thread_settings_applied")
+                    {
+                        cur = next_cur;
+                        continue;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if has_next_turn {
+                if let Some(end) = task_complete_end {
+                    return Ok(end);
+                }
+            }
+        }
+    }
+    Ok(off)
+}
+fn is_turn_preamble_response(pl: &Value) -> bool {
+    match j::s(pl, "type") {
+        "additional_tools" | "configuration_update" => true,
+        "message" => match j::s(pl, "role") {
+            "developer" | "system" => true,
+            "user" => auto_injected(&join_text(&pl["content"])),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+fn head_cut_boundary(path: &Path, off: u64, meta_end: u64) -> Result<u64> {
+    if off <= meta_end {
+        return Ok(off);
+    }
+    let mut target_is_assistant = false;
+    let mut target_id = String::new();
+    if let Ok(v) = j::read_at(path, off)?.obj() {
+        if j::s(&v, "type") == "response_item"
+            && j::s(&v["payload"], "type") == "message"
+            && j::s(&v["payload"], "role") == "assistant"
+        {
+            target_is_assistant = true;
+            target_id = j::s(&v["payload"], "id").to_owned();
+        }
+    }
+    let mut simple_boundary = off;
+    let mut passed_preamble = false;
+    let mut task_started_pos: Option<u64> = None;
+    let mut seen = 0usize;
+    j::reverse_lines(File::open(path)?, Some(off), |pos, raw| {
+        if pos < meta_end || seen >= 32 {
+            return Ok(false);
+        }
+        seen += 1;
+        let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+            return Ok(false);
+        };
+        let t = j::s(&v, "type");
+        let pl = &v["payload"];
+        let pt = j::s(pl, "type");
+        if !passed_preamble
+            && target_is_assistant
+            && seen == 1
+            && t == "event_msg"
+            && pt == "item_completed"
+            && j::s(&pl["item"], "type") == "AgentMessage"
+            && (target_id.is_empty() || j::s(&pl["item"], "id") == target_id)
+        {
+            simple_boundary = pos;
+            return Ok(true);
+        }
+        if t == "turn_context"
+            || t == "world_state"
+            || (t == "event_msg" && pt == "thread_settings_applied")
+        {
+            if !passed_preamble {
+                simple_boundary = pos;
+            }
+            return Ok(true);
+        }
+        if t == "response_item" && is_turn_preamble_response(pl) {
+            passed_preamble = true;
+            return Ok(true);
+        }
+        if t == "event_msg" && pt == "task_started" {
+            task_started_pos = Some(pos);
+            return Ok(false);
+        }
+        Ok(false)
+    })?;
+    let boundary = task_started_pos.unwrap_or(simple_boundary);
+    Ok(boundary.max(meta_end))
 }
 type CutRange = (usize, u64, u64);
 fn cut_ranges(files: &[PathBuf], key: &str, mode: &str) -> Result<Vec<CutRange>> {
@@ -4096,16 +5432,24 @@ fn cut_ranges(files: &[PathBuf], key: &str, mode: &str) -> Result<Vec<CutRange>>
     let (fi, off) = byte_key(files, key)?;
     let mut ranges = Vec::new();
     if mode == "tail" {
+        let meta_end = j::read_at(&files[fi], 0)?.raw.len() as u64;
+        let search_before = head_cut_boundary(&files[fi], off, meta_end)?;
         let mut previous = None;
         for j in (0..=fi).rev() {
             j::reverse_lines(
                 File::open(&files[j])?,
-                if j == fi { Some(off) } else { None },
+                if j == fi { Some(search_before) } else { None },
                 |pos, raw| {
                     if let Ok(v) = serde_json::from_slice::<Value>(raw) {
                         if let Some(it) = history_item(&v, j, &format!("b{pos}")) {
                             let len = j::read_at(&files[j], pos)?.raw.len() as u64;
-                            let end = extend_events(&files[j], pos + len, j::s(&it, "kind"))?;
+                            let stop_before = (j == fi).then_some(off);
+                            let end = extend_events(
+                                &files[j],
+                                pos + len,
+                                j::s(&it, "kind"),
+                                stop_before,
+                            )?;
                             previous = Some((j, end));
                             return Ok(false);
                         }
@@ -4136,8 +5480,9 @@ fn cut_ranges(files: &[PathBuf], key: &str, mode: &str) -> Result<Vec<CutRange>>
                 if off < meta {
                     bail!("Нельзя удалить метаданные сессии")
                 };
-                if off > meta {
-                    ranges.push((j, meta, off));
+                let cut_end = head_cut_boundary(p, off, meta)?;
+                if cut_end > meta {
+                    ranges.push((j, meta, cut_end));
                 }
             }
         }
@@ -4149,13 +5494,14 @@ fn cut_report(cid: &str, mode: &str, files: &[PathBuf], ranges: &[CutRange]) -> 
     let exact = bytes <= 16 * 1024 * 1024;
     let (mut lines, mut messages, mut previews) = (0, 0, Vec::new());
     if exact {
+        let mut raw = Vec::new();
         for &(fi, start, end) in ranges {
             let mut f = File::open(&files[fi])?;
             f.seek(SeekFrom::Start(start))?;
-            let mut f = BufReader::new(f.take(end - start));
+            let mut f = BufReader::with_capacity(256 * 1024, f.take(end - start));
             let mut off = start;
             loop {
-                let mut raw = Vec::new();
+                raw.clear();
                 let n = f.read_until(b'\n', &mut raw)?;
                 if n == 0 {
                     break;
@@ -4202,6 +5548,79 @@ fn codex_raw_ordinal(raw: &[u8]) -> Option<Option<u64>> {
         obj.skip(v)?;
     }
     Some(None)
+}
+fn patch_ordinal_bytes<'a>(raw: &'a [u8], new_ord: u64) -> Option<Cow<'a, [u8]>> {
+    let mut obj = j::RawObject::at(raw, 0)?;
+    while let Some((k, v)) = obj.next_field()? {
+        if k == b"ordinal" {
+            let (end, cur_ord) = j::raw_u64(raw, v)?;
+            if cur_ord == new_ord {
+                return Some(Cow::Borrowed(raw));
+            }
+            let digits = new_ord.to_string();
+            let mut out = Vec::with_capacity(raw.len() - (end - v) + digits.len());
+            out.extend_from_slice(&raw[..v]);
+            out.extend_from_slice(digits.as_bytes());
+            out.extend_from_slice(&raw[end..]);
+            return Some(Cow::Owned(out));
+        }
+        obj.skip(v)?;
+    }
+    None
+}
+fn index_line_matches(raw: &[u8], cid: &str, stems: &[&str]) -> bool {
+    if contains_bytes(raw, cid.as_bytes()) {
+        if let Some(mut obj) = j::RawObject::at(raw, 0) {
+            while let Some(Some((k, v))) = obj.next_field() {
+                if k == b"id" {
+                    if let Some(s) = j::raw_plain_str(raw, v) {
+                        if let Ok(id) = std::str::from_utf8(s) {
+                            return id == cid
+                                || (!id.is_empty() && stems.iter().any(|st| st.contains(id)));
+                        }
+                    }
+                    break;
+                }
+                if obj.skip(v).is_none() {
+                    break;
+                }
+            }
+        }
+    } else {
+        let has_uuid = stems
+            .iter()
+            .filter_map(|s| last_uuid_in_str(s))
+            .any(|u| contains_bytes(raw, u.as_bytes()));
+        if !has_uuid {
+            return false;
+        }
+    }
+    serde_json::from_slice::<Value>(raw).is_ok_and(|v| {
+        let id = j::s(&v, "id");
+        id == cid || (!id.is_empty() && stems.iter().any(|s| s.contains(id)))
+    })
+}
+fn rollback_slim_files(
+    sessions_dir: PathBuf,
+    files: &[PathBuf],
+    guards: &mut [j::LockedFile],
+    written_files: &[usize],
+    backup: Option<&Path>,
+    undo_files: &[(usize, tempfile::NamedTempFile)],
+) {
+    for &i in written_files {
+        let p = &files[i];
+        if let Some(bdir) = backup {
+            if let Ok(rel) = p.strip_prefix(&sessions_dir) {
+                let src = bdir.join("sessions").join(rel);
+                if src.is_file() {
+                    let _ = guards[i].replace_from(&src);
+                }
+            }
+        } else if let Some((_, u)) = undo_files.iter().find(|(idx, _)| *idx == i) {
+            let _ = guards[i].replace_from(u.path());
+        }
+    }
 }
 fn validate_ordinals(path: &Path) -> Result<()> {
     let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
@@ -4499,21 +5918,76 @@ enum CodexSlimProbe {
     Thinking,
     ToolOutput(usize),
 }
+fn codex_raw_slim_probe_payload(raw: &[u8], pl_pos: usize) -> Option<(usize, CodexSlimProbe)> {
+    let mut pl = j::RawObject::at(raw, pl_pos)?;
+    let mut pt: Option<&[u8]> = None;
+    let mut seen_out = false;
+    let mut out_len = 0usize;
+    while let Some((pk, pv)) = pl.next_field()? {
+        match pk {
+            b"type" => {
+                if pt.is_some() {
+                    return None;
+                }
+                let (end, s) = j::raw_plain_str_with_end(raw, pv)?;
+                pt = Some(s);
+                pl.set_pos(end);
+                continue;
+            }
+            b"output" => {
+                if seen_out {
+                    return None;
+                }
+                seen_out = true;
+                if raw.get(pv) == Some(&b'"') {
+                    let (end, len) = j::raw_json_str_len(raw, pv)?;
+                    out_len = len;
+                    pl.set_pos(end);
+                    continue;
+                }
+                out_len = 0;
+            }
+            _ => {}
+        }
+        pl.skip(pv)?;
+    }
+    let probe = match pt? {
+        b"reasoning" => CodexSlimProbe::Thinking,
+        b"function_call_output" | b"custom_tool_call_output" => CodexSlimProbe::ToolOutput(out_len),
+        _ => CodexSlimProbe::Skip,
+    };
+    Some((pl.end_pos(), probe))
+}
 fn codex_raw_slim_probe(raw: &[u8]) -> Option<CodexSlimProbe> {
     let mut top = j::RawObject::at(raw, 0)?;
     let mut tt: Option<&[u8]> = None;
+    let mut pl_seen = false;
     let mut pl_pos: Option<usize> = None;
+    let mut parsed_pl: Option<CodexSlimProbe> = None;
     while let Some((k, v)) = top.next_field()? {
         match k {
             b"type" => {
                 if tt.is_some() {
                     return None;
                 }
-                tt = Some(j::raw_plain_str(raw, v)?);
+                let (end, s) = j::raw_plain_str_with_end(raw, v)?;
+                if s == b"event_msg" {
+                    return None;
+                }
+                tt = Some(s);
+                top.set_pos(end);
+                continue;
             }
             b"payload" => {
-                if pl_pos.is_some() {
+                if pl_seen {
                     return None;
+                }
+                pl_seen = true;
+                if tt == Some(b"response_item") {
+                    let (end, probe) = codex_raw_slim_probe_payload(raw, v)?;
+                    parsed_pl = Some(probe);
+                    top.set_pos(end);
+                    continue;
                 }
                 pl_pos = Some(v);
             }
@@ -4522,202 +5996,249 @@ fn codex_raw_slim_probe(raw: &[u8]) -> Option<CodexSlimProbe> {
         top.skip(v)?;
     }
     let t = tt?;
-    if t == b"event_msg" {
-        return None;
-    }
     if t != b"response_item" {
         return Some(CodexSlimProbe::Skip);
     }
-    let mut pl = j::RawObject::at(raw, pl_pos?)?;
-    let mut pt: Option<&[u8]> = None;
-    let mut out_pos: Option<usize> = None;
-    while let Some((pk, pv)) = pl.next_field()? {
-        match pk {
-            b"type" => {
-                if pt.is_some() {
-                    return None;
-                }
-                pt = Some(j::raw_plain_str(raw, pv)?);
-            }
-            b"output" => {
-                if out_pos.is_some() {
-                    return None;
-                }
-                out_pos = Some(pv);
-            }
-            _ => {}
-        }
-        pl.skip(pv)?;
+    if let Some(probe) = parsed_pl {
+        return Some(probe);
     }
-    match pt? {
-        b"reasoning" => Some(CodexSlimProbe::Thinking),
-        b"function_call_output" | b"custom_tool_call_output" => match out_pos {
-            None => Some(CodexSlimProbe::ToolOutput(0)),
-            Some(op) if raw.get(op) == Some(&b'"') => {
-                let (_, len) = j::raw_json_str_len(raw, op)?;
-                Some(CodexSlimProbe::ToolOutput(len))
-            }
-            Some(_) => Some(CodexSlimProbe::ToolOutput(0)),
-        },
-        _ => Some(CodexSlimProbe::Skip),
-    }
+    let (_, probe) = codex_raw_slim_probe_payload(raw, pl_pos?)?;
+    Some(probe)
 }
-fn codex_raw_join_text_len(
-    raw: &[u8],
-    arr_pos: usize,
-    reject_auto_injected: bool,
-) -> Option<(usize, usize)> {
+fn codex_raw_join_text_info(raw: &[u8], arr_pos: usize) -> Option<(usize, usize, usize, bool)> {
     if raw.get(arr_pos) != Some(&b'[') {
         return if raw.get(arr_pos..arr_pos + 4) == Some(b"null") {
-            Some((0, 0))
+            Some((arr_pos + 4, 0, 0, false))
         } else {
             None
         };
     }
     let mut p = j::raw_ws(raw, arr_pos + 1);
     if *raw.get(p)? == b']' {
-        return Some((0, 0));
+        return Some((p + 1, 0, 0, false));
     }
     let mut total = 0usize;
     let mut parts = 0usize;
+    let mut first_unsafe = false;
     loop {
         if *raw.get(p)? == b'{' {
             let mut obj = j::RawObject::at(raw, p)?;
-            let mut text_pos: Option<usize> = None;
+            let mut seen_text = false;
+            let mut text_len: Option<usize> = None;
+            let mut text_unsafe = false;
             while let Some((k, v)) = obj.next_field()? {
                 if k == b"text" {
-                    if text_pos.is_some() {
+                    if seen_text {
                         return None;
                     }
-                    text_pos = Some(v);
+                    seen_text = true;
+                    if raw.get(v) == Some(&b'"') {
+                        let (end, len) = j::raw_json_str_len(raw, v)?;
+                        if len > 0 {
+                            if parts == 0 {
+                                let inner = raw.get(v + 1..end - 1)?;
+                                if inner[0] == b'<'
+                                    || inner[0] == b'\\'
+                                    || inner[0].is_ascii_whitespace()
+                                {
+                                    text_unsafe = true;
+                                }
+                            }
+                            text_len = Some(len);
+                        }
+                        obj.set_pos(end);
+                        continue;
+                    }
                 }
                 obj.skip(v)?;
             }
-            if let Some(tp) = text_pos {
-                if raw.get(tp) == Some(&b'"') {
-                    let (end, len) = j::raw_json_str_len(raw, tp)?;
-                    if len > 0 {
-                        if reject_auto_injected && parts == 0 {
-                            let inner = raw.get(tp + 1..end - 1)?;
-                            if inner[0] == b'<'
-                                || inner[0] == b'\\'
-                                || inner[0].is_ascii_whitespace()
-                            {
-                                return None;
-                            }
-                        }
-                        total += len;
-                        parts += 1;
-                    }
+            if let Some(len) = text_len {
+                if parts == 0 {
+                    first_unsafe = text_unsafe;
                 }
+                total += len;
+                parts += 1;
             }
+            p = obj.end_pos();
+        } else {
+            p = j::raw_skip_value(raw, p)?;
         }
-        p = j::raw_skip_value(raw, p)?;
         p = j::raw_ws(raw, p);
         match *raw.get(p)? {
             b',' => p = j::raw_ws(raw, p + 1),
-            b']' => return Some((total + 2 * parts.saturating_sub(1), parts)),
+            b']' => {
+                return Some((
+                    p + 1,
+                    total + 2 * parts.saturating_sub(1),
+                    parts,
+                    first_unsafe,
+                ))
+            }
             _ => return None,
         }
     }
 }
-fn codex_fast_entry_size(
+type CodexFastSizeTuple = (&'static str, &'static str, Cow<'static, str>, usize);
+fn codex_fast_entry_size_payload(
     raw: &[u8],
-) -> Option<(&'static str, &'static str, Cow<'static, str>, usize)> {
-    let mut top = j::RawObject::at(raw, 0)?;
-    let mut tt: Option<&[u8]> = None;
-    let mut pl_pos: Option<usize> = None;
-    while let Some((k, v)) = top.next_field()? {
-        match k {
-            b"type" => {
-                if tt.is_some() {
-                    return None;
-                }
-                tt = Some(j::raw_plain_str(raw, v)?);
-            }
-            b"payload" => {
-                if pl_pos.is_some() {
-                    return None;
-                }
-                pl_pos = Some(v);
-            }
-            _ => {}
-        }
-        top.skip(v)?;
-    }
-    if tt != Some(b"response_item") {
-        return None;
-    }
-    let mut pl = j::RawObject::at(raw, pl_pos?)?;
+    pl_pos: usize,
+) -> Option<(usize, Option<CodexFastSizeTuple>)> {
+    let mut pl = j::RawObject::at(raw, pl_pos)?;
     let mut pt: Option<&[u8]> = None;
     let mut role: Option<&[u8]> = None;
     let mut name: Option<&[u8]> = None;
-    let mut content_pos: Option<usize> = None;
-    let mut summary_pos: Option<usize> = None;
-    let mut input_pos: Option<usize> = None;
-    let mut args_pos: Option<usize> = None;
-    let mut output_pos: Option<usize> = None;
+    let mut content_seen = false;
+    let mut content_info: Option<(usize, bool)> = None;
+    let mut summary_seen = false;
+    let mut summary_len: Option<usize> = None;
+    let mut input_seen = false;
+    let mut input_val: Option<Option<usize>> = None;
+    let mut args_seen = false;
+    let mut args_val: Option<Option<usize>> = None;
+    let mut output_seen = false;
+    let mut output_val: Option<Option<usize>> = None;
     while let Some((pk, pv)) = pl.next_field()? {
         match pk {
             b"type" => {
                 if pt.is_some() {
                     return None;
                 }
-                pt = Some(j::raw_plain_str(raw, pv)?);
+                let (end, s) = j::raw_plain_str_with_end(raw, pv)?;
+                pt = Some(s);
+                pl.set_pos(end);
+                continue;
             }
             b"role" => {
                 if role.is_some() {
                     return None;
                 }
-                role = Some(j::raw_plain_str(raw, pv)?);
+                let (end, s) = j::raw_plain_str_with_end(raw, pv)?;
+                role = Some(s);
+                pl.set_pos(end);
+                continue;
             }
             b"name" => {
                 if name.is_some() {
                     return None;
                 }
-                name = Some(j::raw_plain_str(raw, pv)?);
+                let (end, s) = j::raw_plain_str_with_end(raw, pv)?;
+                name = Some(s);
+                pl.set_pos(end);
+                continue;
             }
             b"content" => {
-                if content_pos.is_some() {
+                if content_seen {
                     return None;
                 }
-                content_pos = Some(pv);
+                content_seen = true;
+                if let Some((end, len, _, first_unsafe)) = codex_raw_join_text_info(raw, pv) {
+                    content_info = Some((len, first_unsafe));
+                    pl.set_pos(end);
+                    continue;
+                }
             }
             b"summary" => {
-                if summary_pos.is_some() {
+                if summary_seen {
                     return None;
                 }
-                summary_pos = Some(pv);
+                summary_seen = true;
+                if let Some((end, len, _, _)) = codex_raw_join_text_info(raw, pv) {
+                    summary_len = Some(len);
+                    pl.set_pos(end);
+                    continue;
+                }
             }
             b"input" => {
-                if input_pos.is_some() {
+                if input_seen {
                     return None;
                 }
-                input_pos = Some(pv);
+                input_seen = true;
+                match *raw.get(pv)? {
+                    b'"' => {
+                        let (end, len) = j::raw_json_str_len(raw, pv)?;
+                        input_val = Some(Some(len));
+                        pl.set_pos(end);
+                        continue;
+                    }
+                    b'n' if raw.get(pv..pv + 4) == Some(b"null") => {
+                        input_val = Some(Some(0));
+                        pl.set_pos(pv + 4);
+                        continue;
+                    }
+                    _ => {
+                        input_val = Some(None);
+                    }
+                }
             }
             b"arguments" => {
-                if args_pos.is_some() {
+                if args_seen {
                     return None;
                 }
-                args_pos = Some(pv);
+                args_seen = true;
+                match *raw.get(pv)? {
+                    b'"' => {
+                        let (end, len) = j::raw_json_str_len(raw, pv)?;
+                        args_val = Some(Some(len));
+                        pl.set_pos(end);
+                        continue;
+                    }
+                    b'n' if raw.get(pv..pv + 4) == Some(b"null") => {
+                        args_val = Some(Some(0));
+                        pl.set_pos(pv + 4);
+                        continue;
+                    }
+                    _ => {
+                        args_val = Some(None);
+                    }
+                }
             }
             b"output" => {
-                if output_pos.is_some() {
+                if output_seen {
                     return None;
                 }
-                output_pos = Some(pv);
+                output_seen = true;
+                match *raw.get(pv)? {
+                    b'"' => {
+                        let (end, len) = j::raw_json_str_len(raw, pv)?;
+                        output_val = Some(Some(len));
+                        pl.set_pos(end);
+                        continue;
+                    }
+                    b'n' if raw.get(pv..pv + 4) == Some(b"null") => {
+                        output_val = Some(Some(0));
+                        pl.set_pos(pv + 4);
+                        continue;
+                    }
+                    b'[' => {
+                        if let Some((end, len, parts, _)) = codex_raw_join_text_info(raw, pv) {
+                            output_val = Some((parts > 0).then_some(len));
+                            pl.set_pos(end);
+                            continue;
+                        }
+                        output_val = Some(None);
+                    }
+                    _ => {
+                        output_val = Some(None);
+                    }
+                }
             }
             _ => {}
         }
         pl.skip(pv)?;
     }
-    match pt? {
-        b"message" => {
+    let res = match pt {
+        Some(b"message") => {
             let r = role.unwrap_or(b"");
-            let reject_auto = r == b"user";
-            let bytes = match content_pos {
-                None => 0,
-                Some(cp) => codex_raw_join_text_len(raw, cp, reject_auto)?.0,
+            let bytes = if content_seen {
+                let Some((len, first_unsafe)) = content_info else {
+                    return Some((pl.end_pos(), None));
+                };
+                if r == b"user" && first_unsafe {
+                    return Some((pl.end_pos(), None));
+                }
+                len
+            } else {
+                0
             };
             match r {
                 b"user" => Some(("user", "user", Cow::Borrowed("Вы"), bytes)),
@@ -4725,40 +6246,30 @@ fn codex_fast_entry_size(
                 _ => Some(("system", "system", Cow::Borrowed("Система"), bytes)),
             }
         }
-        b"reasoning" => {
-            let bytes = match summary_pos {
-                None => 0,
-                Some(sp) => codex_raw_join_text_len(raw, sp, false)?.0,
+        Some(b"reasoning") => {
+            let bytes = if summary_seen {
+                let Some(len) = summary_len else {
+                    return Some((pl.end_pos(), None));
+                };
+                len
+            } else {
+                0
             };
             Some(("tool", "thinking", Cow::Borrowed("reasoning"), bytes))
         }
-        b"function_call_output" | b"custom_tool_call_output" => {
-            let bytes = match output_pos {
+        Some(b"function_call_output" | b"custom_tool_call_output") => {
+            let bytes = match output_val {
                 None => 0,
-                Some(op) => match *raw.get(op)? {
-                    b'"' => j::raw_json_str_len(raw, op)?.1,
-                    b'n' if raw.get(op..op + 4) == Some(b"null") => 0,
-                    b'[' => {
-                        let (len, parts) = codex_raw_join_text_len(raw, op, false)?;
-                        if parts == 0 {
-                            return None;
-                        }
-                        len
-                    }
-                    _ => return None,
-                },
+                Some(Some(len)) => len,
+                Some(None) => return Some((pl.end_pos(), None)),
             };
             Some(("tool", "tool", Cow::Borrowed("вывод"), bytes))
         }
-        b"function_call" | b"custom_tool_call" => {
-            let val_pos = input_pos.or(args_pos);
-            let bytes = match val_pos {
+        Some(b"function_call" | b"custom_tool_call") => {
+            let bytes = match input_val.or(args_val) {
                 None => 0,
-                Some(vp) => match *raw.get(vp)? {
-                    b'"' => j::raw_json_str_len(raw, vp)?.1,
-                    b'n' if raw.get(vp..vp + 4) == Some(b"null") => 0,
-                    _ => return None,
-                },
+                Some(Some(len)) => len,
+                Some(None) => return Some((pl.end_pos(), None)),
             };
             let label = match name
                 .filter(|s| !s.is_empty())
@@ -4779,7 +6290,53 @@ fn codex_fast_entry_size(
             Some(("tool", subtype, label, bytes))
         }
         _ => None,
+    };
+    Some((pl.end_pos(), res))
+}
+fn codex_fast_entry_size(raw: &[u8]) -> Option<CodexFastSizeTuple> {
+    let mut top = j::RawObject::at(raw, 0)?;
+    let mut tt: Option<&[u8]> = None;
+    let mut pl_seen = false;
+    let mut pl_pos: Option<usize> = None;
+    let mut parsed_pl: Option<Option<CodexFastSizeTuple>> = None;
+    while let Some((k, v)) = top.next_field()? {
+        match k {
+            b"type" => {
+                if tt.is_some() {
+                    return None;
+                }
+                let (end, s) = j::raw_plain_str_with_end(raw, v)?;
+                if s != b"response_item" {
+                    return None;
+                }
+                tt = Some(s);
+                top.set_pos(end);
+                continue;
+            }
+            b"payload" => {
+                if pl_seen {
+                    return None;
+                }
+                pl_seen = true;
+                if tt == Some(b"response_item") {
+                    let (end, res) = codex_fast_entry_size_payload(raw, v)?;
+                    parsed_pl = Some(res);
+                    top.set_pos(end);
+                    continue;
+                }
+                pl_pos = Some(v);
+            }
+            _ => {}
+        }
+        top.skip(v)?;
     }
+    if tt != Some(b"response_item") {
+        return None;
+    }
+    if let Some(res) = parsed_pl {
+        return res;
+    }
+    codex_fast_entry_size_payload(raw, pl_pos?)?.1
 }
 fn codex_visit_skip(raw: &[u8]) -> bool {
     codex_class_skip(raw, codex_visit_class(raw))
@@ -4908,8 +6465,9 @@ fn cut_candidate(path: &Path, dst: &mut File, ranges: &[CutRange], renumber: boo
     let mut writer = BufWriter::with_capacity(256 * 1024, dst);
     let mut offset = 0;
     let mut new_ordinal = None;
+    let mut raw = Vec::new();
     loop {
-        let mut raw = Vec::new();
+        raw.clear();
         let n = f.read_until(b'\n', &mut raw)?;
         if n == 0 {
             break;
@@ -4921,15 +6479,22 @@ fn cut_candidate(path: &Path, dst: &mut File, ranges: &[CutRange], renumber: boo
             if offset == 0 && renumber {
                 let v: Value = serde_json::from_slice(&raw)?;
                 new_ordinal = v["ordinal"].as_u64().map(|n| n + 1);
+                writer.write_all(&raw)?;
             } else if let Some(ord) = new_ordinal {
-                let mut v: Value = serde_json::from_slice(&raw)?;
-                v["ordinal"] = json!(ord);
+                if let Some(patched) = patch_ordinal_bytes(&raw, ord) {
+                    writer.write_all(&patched)?;
+                } else {
+                    let mut v: Value = serde_json::from_slice(&raw)?;
+                    v["ordinal"] = json!(ord);
+                    let ending = j::ending(&raw);
+                    let ser = serde_json::to_vec(&v)?;
+                    writer.write_all(&ser)?;
+                    writer.write_all(ending)?;
+                }
                 new_ordinal = Some(ord + 1);
-                let ending = j::ending(&raw).to_vec();
-                raw = serde_json::to_vec(&v)?;
-                raw.extend(ending);
+            } else {
+                writer.write_all(&raw)?;
             }
-            writer.write_all(&raw)?;
         }
         offset += n as u64;
     }
@@ -5079,6 +6644,7 @@ fn edit_tail_candidate(
     let mirror = info["mirror_events"] == true && !old.trim().is_empty();
     let role = j::s(&target["payload"], "role").to_string();
     let id = target["payload"]["id"].clone();
+    let target_turn_id = response_turn_id(&target);
     if j::s(&target, "type") == "session_meta" {
         if target["payload"]["base_instructions"].is_object() {
             target["payload"]["base_instructions"]["text"] = json!(text);
@@ -5180,8 +6746,22 @@ fn edit_tail_candidate(
                             } else {
                                 j::s(pl, "type") == "user_message"
                             };
-                        if relevant && deep_replace(&mut v, old, text) {
-                            if duplicates > 1 && (item_id.is_null() || item_id != id) {
+                        let id_s = id.as_str().filter(|s| !s.is_empty());
+                        let item_id_s = item_id.as_str().filter(|s| !s.is_empty());
+                        let pl_turn = j::s(pl, "turn_id");
+                        let turn_ok = turn_id_compatible(target_turn_id.as_deref(), pl_turn);
+                        let mismatched_id = role != "user"
+                            && id_s.is_some()
+                            && item_id_s.is_some()
+                            && item_id_s != id_s;
+                        let disambiguated = (!item_id.is_null() && item_id == id)
+                            || (role == "user"
+                                && target_turn_id
+                                    .as_deref()
+                                    .is_some_and(|t| !t.is_empty() && pl_turn == t));
+                        if turn_ok && !mismatched_id && relevant && deep_replace(&mut v, old, text)
+                        {
+                            if duplicates > 1 && !disambiguated {
                                 bail!("Несколько сообщений имеют одинаковый текст; безопасно определить копию не удалось")
                             };
                             row = Some(v);
@@ -5272,6 +6852,7 @@ fn edit_candidate(path: &Path, dst: &mut File, offset: u64, text: &str) -> Resul
     }
     let role = j::s(&target["payload"], "role").to_string();
     let id = target["payload"]["id"].clone();
+    let target_turn_id = response_turn_id(&target);
     if j::s(&target, "type") == "session_meta" {
         if target["payload"]["base_instructions"].is_object() {
             target["payload"]["base_instructions"]["text"] = json!(text);
@@ -5320,8 +6901,22 @@ fn edit_candidate(path: &Path, dst: &mut File, offset: u64, text: &str) -> Resul
                             } else {
                                 j::s(pl, "type") == "user_message"
                             };
-                        if relevant && deep_replace(&mut v, old, text) {
-                            if duplicates > 1 && (item_id.is_null() || item_id != id) {
+                        let id_s = id.as_str().filter(|s| !s.is_empty());
+                        let item_id_s = item_id.as_str().filter(|s| !s.is_empty());
+                        let pl_turn = j::s(pl, "turn_id");
+                        let turn_ok = turn_id_compatible(target_turn_id.as_deref(), pl_turn);
+                        let mismatched_id = role != "user"
+                            && id_s.is_some()
+                            && item_id_s.is_some()
+                            && item_id_s != id_s;
+                        let disambiguated = (!item_id.is_null() && item_id == id)
+                            || (role == "user"
+                                && target_turn_id
+                                    .as_deref()
+                                    .is_some_and(|t| !t.is_empty() && pl_turn == t));
+                        if turn_ok && !mismatched_id && relevant && deep_replace(&mut v, old, text)
+                        {
+                            if duplicates > 1 && !disambiguated {
                                 bail!("Несколько сообщений имеют одинаковый текст; безопасно определить копию не удалось")
                             };
                             row = Some(v);
@@ -5342,7 +6937,7 @@ fn edit_candidate(path: &Path, dst: &mut File, offset: u64, text: &str) -> Resul
     writer.flush()?;
     Ok(json!({"old":old,"new":text,"lines_changed":changed}))
 }
-fn attach_checked(c: &Connection, path: &Path) -> Result<()> {
+fn attach_checked(c: &Connection, path: &Path) -> Result<(Vec<String>, bool)> {
     c.execute(
         "ATTACH DATABASE ? AS saved",
         [path.to_string_lossy().as_ref()],
@@ -5351,21 +6946,19 @@ fn attach_checked(c: &Connection, path: &Path) -> Result<()> {
     if check != "ok" {
         bail!("Повреждена копия проекции")
     };
-    for table in TABLES {
-        let cols = |schema: &str| -> Result<Vec<String>> {
-            let mut q = c.prepare(&format!("PRAGMA {schema}.table_info(\"{table}\")"))?;
-            let rows = q
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows)
-        };
-        let live = cols("main")?;
-        let saved = cols("saved")?;
+    let saved_tables = discover_tables_with_column(c, "saved", "thread_id")?;
+    let mut matched = Vec::new();
+    let mut schema_matched = true;
+    for table in saved_tables {
+        let live = table_columns(c, "main", &table)?;
+        let saved = table_columns(c, "saved", &table)?;
         if live.is_empty() || live != saved || !live.iter().any(|c| c == "thread_id") {
-            bail!("Не совпадает схема таблицы {table}")
+            schema_matched = false;
+            continue;
         }
+        matched.push(table);
     }
-    Ok(())
+    Ok((matched, schema_matched))
 }
 fn block_presets_ref() -> &'static Value {
     static PRESETS: OnceLock<Value> = OnceLock::new();
@@ -6390,5 +7983,944 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn patch_ordinal_bytes_splices_in_place_and_handles_missing() {
+        let raw = br#"{"type":"response_item","ordinal":7,"payload":{"ok":true}}"#;
+        assert_eq!(
+            patch_ordinal_bytes(raw, 42).unwrap().as_ref(),
+            br#"{"type":"response_item","ordinal":42,"payload":{"ok":true}}"#
+        );
+        let unchanged = patch_ordinal_bytes(raw, 7).unwrap();
+        assert!(matches!(unchanged, Cow::Borrowed(_)));
+        assert_eq!(unchanged.as_ref(), raw);
+        let missing = br#"{"type":"response_item","payload":{"ok":true}}"#;
+        assert_eq!(patch_ordinal_bytes(missing, 1), None);
+    }
+
+    #[test]
+    fn codex_fast_skip_inner_returns_none_on_truncated_payload() {
+        let raw = br#"{"type":"response_item","payload":{"bad":"unterminated"#;
+        assert_eq!(codex_fast_skip_inner(raw), None);
+        let ok = br#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+        assert_eq!(codex_fast_skip_inner(ok), Some(false));
+    }
+
+    #[test]
+    fn apply_slim_rollback_restores_from_sessions_backup_and_undo_tempfile() {
+        let (dir, p, path, _) = fixture();
+        let original = fs::read(&path).unwrap();
+        let backup = p
+            .backup_files_for("thread-one", "slim", &[path.clone()])
+            .unwrap();
+        fs::write(&path, b"corrupted").unwrap();
+        let mut guards = vec![j::LockedFile::open(&path, true).unwrap()];
+        rollback_slim_files(
+            p.sessions(),
+            &[path.clone()],
+            &mut guards,
+            &[0],
+            Some(&backup),
+            &[],
+        );
+        drop(guards);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut undo = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        undo.write_all(&original).unwrap();
+        undo.as_file().sync_all().unwrap();
+        fs::write(&path, b"corrupted-again").unwrap();
+        let mut guards2 = vec![j::LockedFile::open(&path, true).unwrap()];
+        rollback_slim_files(
+            p.sessions(),
+            &[path.clone()],
+            &mut guards2,
+            &[0],
+            None,
+            &[(0, undo)],
+        );
+        drop(guards2);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn parallel_tool_delete_preserves_sibling_item_completed_mirror() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/28/rollout-2026-12-28-thread-par.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-par","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"Run two tools"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":2,"type":"response_item","payload":{"type":"function_call","id":"fc1","call_id":"call_a","name":"exec","arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":3,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"call_b","command":"echo b"}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"call_a","command":"echo a"}}}),
+            json!({"ordinal":5,"type":"response_item","payload":{"type":"function_call_output","id":"fco1","call_id":"call_a","output":"ok a","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":6,"type":"response_item","payload":{"type":"message","id":"a1","role":"assistant","content":[{"type":"output_text","text":"Done"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let fc1_off = lines[2].offset;
+        let fco1_off = lines[5].offset;
+        p.call(
+            "delete_batch",
+            &json!({"cid":"thread-par","keys":[format!("0:b{fc1_off}"), format!("0:b{fco1_off}")]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let remaining: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        let mirror_ids: Vec<&str> = remaining
+            .iter()
+            .filter(|v| j::s(&v["payload"], "type") == "item_completed")
+            .map(|v| j::s(&v["payload"]["item"], "id"))
+            .collect();
+        assert_eq!(mirror_ids, vec!["call_b"]);
+    }
+
+    #[test]
+    fn delete_assistant_identical_text_preserves_sibling_agent_message_mirror() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/28/rollout-2026-12-28-thread-dup-asst.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-dup-asst","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"Hi"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":2,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"asst_1","content":[{"type":"Text","text":"Done."}]}}}),
+            json!({"ordinal":3,"type":"response_item","payload":{"type":"message","id":"asst_1","role":"assistant","content":[{"type":"output_text","text":"Done."}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"asst_2","content":[{"type":"Text","text":"Done."}]}}}),
+            json!({"ordinal":5,"type":"response_item","payload":{"type":"message","id":"asst_2","role":"assistant","content":[{"type":"output_text","text":"Done."}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":6,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Done."}}),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let rev = p.revision("thread-dup-asst").unwrap();
+        p.call(
+            "delete_single",
+            &json!({"cid":"thread-dup-asst","key":format!("0:b{}", lines[3].offset),"revision":rev}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let remaining: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        let agent_mirror_ids: Vec<&str> = remaining
+            .iter()
+            .filter(|v| {
+                j::s(&v["payload"], "type") == "item_completed"
+                    && j::s(&v["payload"]["item"], "type") == "AgentMessage"
+            })
+            .map(|v| j::s(&v["payload"]["item"], "id"))
+            .collect();
+        assert_eq!(agent_mirror_ids, vec!["asst_2"]);
+        assert!(remaining.iter().any(|v| v["payload"]["id"] == "asst_2"));
+        assert!(!remaining.iter().any(|v| v["payload"]["id"] == "asst_1"));
+    }
+
+    #[test]
+    fn parallel_sibling_tool_calls_delete_only_target_mirror() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/28/rollout-2026-12-28-thread-par2.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-par2","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"Run parallel"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":2,"type":"response_item","payload":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"exec","arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":3,"type":"response_item","payload":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"exec","arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"call_a","command":"echo a"}}}),
+            json!({"ordinal":5,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"call_b","command":"echo b"}}}),
+            json!({"ordinal":6,"type":"response_item","payload":{"type":"function_call_output","id":"fco_a","call_id":"call_a","output":"ok a","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":7,"type":"response_item","payload":{"type":"function_call_output","id":"fco_b","call_id":"call_b","output":"ok b","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let rev = p.revision("thread-par2").unwrap();
+        p.call(
+            "delete_single",
+            &json!({"cid":"thread-par2","key":format!("0:b{}", lines[2].offset),"revision":rev}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let remaining: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        let mirror_ids: Vec<&str> = remaining
+            .iter()
+            .filter(|v| j::s(&v["payload"], "type") == "item_completed")
+            .map(|v| j::s(&v["payload"]["item"], "id"))
+            .collect();
+        assert_eq!(mirror_ids, vec!["call_b"]);
+        assert!(!remaining.iter().any(|v| v["payload"]["id"] == "fc_a"));
+        assert!(remaining.iter().any(|v| v["payload"]["id"] == "fc_b"));
+    }
+
+    #[test]
+    fn raw_file_meta_rejects_truncated_json() {
+        assert_eq!(raw_file_meta(b"{"), None);
+        assert_eq!(raw_file_meta(br#"{"payload":{"id":"abc""#), None);
+        assert_eq!(
+            raw_file_meta(br#"{"timestamp":"2026-01-01T00:00:00Z","payload":{"id":"t1"}}"#),
+            Some(("t1".to_owned(), "2026-01-01T00:00:00Z".to_owned()))
+        );
+    }
+
+    #[test]
+    fn clears_turn_metadata_and_versioned_projection_tables_and_survives_schema_upgrade() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/30/rollout-2026-12-30-thread-v2.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-v2","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg_u1","role":"user","content":[{"type":"input_text","text":"Hi"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":3,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"u1-uuid","content":[{"type":"text","text":"Hi"}]}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"msg_a1","content":[{"type":"Text","text":"Hello"}]}}}),
+            json!({"ordinal":5,"type":"response_item","payload":{"type":"message","id":"msg_a1","role":"assistant","content":[{"type":"output_text","text":"Hello"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":6,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Hello"}}),
+        ];
+        let raw = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&path, &raw).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let proj2 = root.join("thread_history_2.sqlite");
+        let c = Connection::open(&proj2).unwrap();
+        c.execute_batch(
+            "CREATE TABLE thread_items(thread_id TEXT, data TEXT);\
+             CREATE TABLE thread_turns(thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, rollout_ordinal INTEGER, rollout_end_byte_offset INTEGER);\
+             CREATE TABLE thread_future_cache(thread_id TEXT, val TEXT);\
+             CREATE TABLE thread_history_projection_state(thread_id TEXT, next_rollout_byte_offset INTEGER, items_revision TEXT, items_revision_byte_offset INTEGER);\
+             INSERT INTO thread_items VALUES('thread-v2','i1'),('other','keep');\
+             INSERT INTO thread_future_cache VALUES('thread-v2','fc1'),('other','keep');\
+             INSERT INTO thread_history_projection_state VALUES('thread-v2',500,'rev1',500);",
+        )
+        .unwrap();
+        drop(c);
+
+        let tm1 = root.join("turn_metadata_1.sqlite");
+        let c = Connection::open(&tm1).unwrap();
+        c.execute_batch(
+            "CREATE TABLE turns(id INTEGER PRIMARY KEY, rollout TEXT NOT NULL, turn_id TEXT NOT NULL, position INTEGER NOT NULL, final_agent_ordinal INTEGER);\
+             CREATE TABLE facts(turn INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, fact_index INTEGER NOT NULL, item_id TEXT, payload BLOB);\
+             INSERT INTO turns VALUES(1,'thread-v2','t1',6,4),(2,'other','t1',6,4);\
+             INSERT INTO facts VALUES(1,4,0,'msg_a1',X'01'),(2,4,0,'msg_other',X'02');",
+        )
+        .unwrap();
+        drop(c);
+
+        let st6 = root.join("state_6.sqlite");
+        let c = Connection::open(&st6).unwrap();
+        c.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, updated_at INTEGER, updated_at_ms INTEGER);\
+             INSERT INTO threads VALUES('thread-v2', 100, 100000);",
+        )
+        .unwrap();
+        drop(c);
+
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let rev = p.revision("thread-v2").unwrap();
+        let rep = p
+            .call(
+                "delete_single",
+                &json!({"cid":"thread-v2","key":format!("0:b{}", lines[5].offset),"revision":rev}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(rep["deleted_count"], 1);
+        validate_ordinals(&path).unwrap();
+
+        let c = Connection::open(&proj2).unwrap();
+        let items_cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM thread_items WHERE thread_id='thread-v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let future_cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM thread_future_cache WHERE thread_id='thread-v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let other_cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM thread_future_cache WHERE thread_id='other'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(items_cnt, 0);
+        assert_eq!(future_cnt, 0);
+        assert_eq!(other_cnt, 1);
+        c.execute_batch("ALTER TABLE thread_items ADD COLUMN new_col TEXT;")
+            .unwrap();
+        c.execute(
+            "INSERT INTO thread_items VALUES('thread-v2','stale','x')",
+            [],
+        )
+        .unwrap();
+        drop(c);
+
+        let c = Connection::open(&tm1).unwrap();
+        let tm_turns: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM turns WHERE rollout='thread-v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tm_facts: i64 = c
+            .query_row("SELECT COUNT(*) FROM facts WHERE turn=1", [], |r| r.get(0))
+            .unwrap();
+        let tm_other: i64 = c
+            .query_row("SELECT COUNT(*) FROM facts WHERE turn=2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tm_turns, 0);
+        assert_eq!(tm_facts, 0);
+        assert_eq!(tm_other, 1);
+        drop(c);
+
+        let c = Connection::open(&st6).unwrap();
+        let (upd, upd_ms): (i64, i64) = c
+            .query_row(
+                "SELECT updated_at, updated_at_ms FROM threads WHERE id='thread-v2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(upd > 100);
+        assert!(upd_ms > 100000);
+        drop(c);
+
+        p.call(
+            "restore",
+            &json!({"backup_dir": rep["backup"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let c = Connection::open(&proj2).unwrap();
+        let after_restore_cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM thread_items WHERE thread_id='thread-v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_restore_cnt, 0);
+    }
+
+    #[test]
+    fn delete_codex_0180_multi_mirrors_extension_async_input_and_paired_output() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/30/rollout-2026-12-30-thread-180.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-180","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"ordinal":2,"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"Work"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":3,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"u1-mirror","content":[{"type":"text","text":"Work"}]}}}),
+            json!({"ordinal":4,"type":"response_item","payload":{"type":"custom_tool_call","id":"ctc1","call_id":"call_multi","name":"exec","input":"multi","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":5,"type":"token_usage_record","payload":{}}),
+            json!({"ordinal":6,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"McpToolCall","id":"exec-m1"}}}),
+            json!({"ordinal":7,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"Extension","kind":"web.search","id":"exec-m2"}}}),
+            json!({"ordinal":8,"type":"response_item","payload":{"type":"custom_tool_call_output","id":"ctco1","call_id":"call_multi","output":"ok","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":9,"type":"event_msg","payload":{"type":"token_count","info":null}}),
+            json!({"ordinal":10,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-tail1"}}}),
+            json!({"ordinal":11,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-tail2"}}}),
+            json!({"ordinal":12,"type":"response_item","payload":{"type":"function_call","id":"fc_async","call_id":"call_async","name":"request_user_input_async","arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":13,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"call_async","content":[{"type":"Text","text":"Question?"}]}}}),
+            json!({"ordinal":14,"type":"response_item","payload":{"type":"function_call_output","id":"fco_async","call_id":"call_async","output":"yes","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":15,"type":"response_item","payload":{"type":"function_call","id":"fc_dyn","call_id":"call_dyn","name":"future_tool","arguments":"{}","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":16,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"DynamicToolCall","id":"dyn-1"}}}),
+            json!({"ordinal":17,"type":"response_item","payload":{"type":"function_call_output","id":"fco_dyn","call_id":"call_dyn","output":"done","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":18,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"msg_final","content":[{"type":"Text","text":"All set"}]}}}),
+            json!({"ordinal":19,"type":"response_item","payload":{"type":"message","id":"msg_final","role":"assistant","content":[{"type":"output_text","text":"All set"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":20,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"All set"}}),
+        ];
+        let raw = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&path, &raw).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let rev = p.revision("thread-180").unwrap();
+        p.call(
+            "delete_batch",
+            &json!({
+                "cid":"thread-180",
+                "keys":[
+                    format!("0:b{}", lines[4].offset),
+                    format!("0:b{}", lines[12].offset),
+                    format!("0:b{}", lines[17].offset)
+                ],
+                "revision":rev
+            }),
+            &OpContext::default(),
+        )
+        .unwrap();
+        validate_ordinals(&path).unwrap();
+        let remaining: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        for forbidden in [
+            "call_multi",
+            "exec-m1",
+            "exec-m2",
+            "exec-tail1",
+            "exec-tail2",
+            "call_async",
+            "call_dyn",
+            "dyn-1",
+            "fc_dyn",
+            "fco_dyn",
+        ] {
+            let txt = serde_json::to_string(&remaining).unwrap();
+            assert!(!txt.contains(forbidden), "unexpected leftover {forbidden}");
+        }
+        assert!(remaining.iter().any(|v| v["payload"]["id"] == "msg_final"));
+        assert!(remaining
+            .iter()
+            .any(|v| v["payload"]["item"]["id"] == "msg_final"));
+    }
+
+    #[test]
+    fn cut_head_and_cut_tail_preserve_codex_0180_turn_boundaries_and_preamble() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/30/rollout-2026-12-30-thread-turns.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-turns","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"ordinal":2,"type":"turn_context","payload":{"turn_id":"t1"}}),
+            json!({"ordinal":3,"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"First"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"um1","content":[{"type":"text","text":"First"}]}}}),
+            json!({"ordinal":5,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"a1","content":[{"type":"Text","text":"Reply 1"}]}}}),
+            json!({"ordinal":6,"type":"response_item","payload":{"type":"message","id":"a1","role":"assistant","content":[{"type":"output_text","text":"Reply 1"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":7,"type":"token_usage_record","payload":{}}),
+            json!({"ordinal":8,"type":"event_msg","payload":{"type":"token_count","info":null}}),
+            json!({"ordinal":9,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"Reply 1"}}),
+            json!({"ordinal":10,"type":"event_msg","payload":{"type":"thread_settings_applied","payload":{}}}),
+            json!({"ordinal":11,"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+            json!({"ordinal":12,"type":"response_item","payload":{"type":"additional_tools","role":"developer"}}),
+            json!({"ordinal":13,"type":"response_item","payload":{"type":"message","id":"dev2","role":"developer","content":[{"type":"input_text","text":"dev instructions"}]}}),
+            json!({"ordinal":14,"type":"response_item","payload":{"type":"message","id":"env2","role":"user","content":[{"type":"input_text","text":"<environment_context>win</environment_context>"}]}}),
+            json!({"ordinal":15,"type":"world_state","payload":{}}),
+            json!({"ordinal":16,"type":"turn_context","payload":{"turn_id":"t2"}}),
+            json!({"ordinal":17,"type":"response_item","payload":{"type":"message","id":"u2","role":"user","content":[{"type":"input_text","text":"Second"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t2"}}}),
+            json!({"ordinal":18,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"UserMessage","id":"um2","content":[{"type":"text","text":"Second"}]}}}),
+            json!({"ordinal":19,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"AgentMessage","id":"a2","content":[{"type":"Text","text":"Reply 2"}]}}}),
+            json!({"ordinal":20,"type":"response_item","payload":{"type":"message","id":"a2","role":"assistant","content":[{"type":"output_text","text":"Reply 2"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t2"}}}),
+            json!({"ordinal":21,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","last_agent_message":"Reply 2"}}),
+        ];
+        let raw = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&path, &raw).unwrap();
+        let original = fs::read(&path).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let u2_key = format!("0:b{}", lines[17].offset);
+
+        let pre_head = p
+            .call(
+                "preview_cut",
+                &json!({"cid":"thread-turns","key":u2_key,"mode":"head"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let rep_head = p
+            .call(
+                "apply_cut",
+                &json!({"cid":"thread-turns","key":u2_key,"mode":"head","revision":pre_head["revision"]}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        validate_ordinals(&path).unwrap();
+        let after_head: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after_head[0]["type"], "session_meta");
+        assert_eq!(after_head[1]["payload"]["type"], "task_started");
+        assert_eq!(after_head[1]["payload"]["turn_id"], "t2");
+        assert!(after_head.iter().any(|v| v["payload"]["id"] == "u2"));
+        assert!(!after_head.iter().any(|v| v["payload"]["id"] == "u1"));
+
+        p.call(
+            "restore",
+            &json!({"backup_dir":rep_head["backup"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let pre_tail = p
+            .call(
+                "preview_cut",
+                &json!({"cid":"thread-turns","key":u2_key,"mode":"tail"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        p.call(
+            "apply_cut",
+            &json!({"cid":"thread-turns","key":u2_key,"mode":"tail","revision":pre_tail["revision"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        validate_ordinals(&path).unwrap();
+        let after_tail: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(
+            after_tail.last().unwrap()["payload"]["type"],
+            "task_complete"
+        );
+        assert_eq!(after_tail.last().unwrap()["payload"]["turn_id"], "t1");
+        assert!(!after_tail.iter().any(|v| v["payload"]["id"] == "u2"));
+    }
+
+    #[test]
+    fn edit_codex_0180_user_message_updates_mismatched_uuid_mirror_and_disambiguates_by_turn_id() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let path = root.join("sessions/2026/12/30/rollout-2026-12-30-thread-edit.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"thread-edit","cwd":"/tmp/app"}}),
+            json!({"ordinal":1,"type":"response_item","payload":{"type":"message","id":"msg_u1","role":"user","content":[{"type":"input_text","text":"Repeat me"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":2,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"01a2c42f-diff-1","content":[{"type":"text","text":"Repeat me"}]}}}),
+            json!({"ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_u2","role":"user","content":[{"type":"input_text","text":"Repeat me"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t2"}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"UserMessage","id":"01a2c42f-diff-2","content":[{"type":"text","text":"Repeat me"}]}}}),
+        ];
+        let raw = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&path, &raw).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let rev = p.revision("thread-edit").unwrap();
+        p.call(
+            "apply_edit",
+            &json!({"cid":"thread-edit","key":format!("0:b{}", lines[1].offset),"revision":rev,"text":"Updated turn 1"}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        let after: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after[1]["payload"]["content"][0]["text"], "Updated turn 1");
+        assert_eq!(
+            after[2]["payload"]["item"]["content"][0]["text"],
+            "Updated turn 1"
+        );
+        assert_eq!(after[3]["payload"]["content"][0]["text"], "Repeat me");
+        assert_eq!(
+            after[4]["payload"]["item"]["content"][0]["text"],
+            "Repeat me"
+        );
+    }
+
+    #[test]
+    fn zst_rollout_supports_full_lifecycle_edit_delete_cut_slim_lock_export_backup_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let tid = "01a2c42f-9fa8-7623-9efb-c1212712db9a";
+        let zst_path = root.join(format!(
+            "sessions/2026/12/30/rollout-2026-12-30-{tid}.jsonl.zst"
+        ));
+        fs::create_dir_all(zst_path.parent().unwrap()).unwrap();
+        let big_out = "x".repeat(6 * 1024);
+        let rows = vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":tid,"cwd":"/tmp/zst-app"}}),
+            json!({"ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"ordinal":2,"type":"turn_context","payload":{"turn_id":"t1"}}),
+            json!({"ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg_u1","role":"user","content":[{"type":"input_text","text":"First zst question"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"UserMessage","id":"u1-diff","content":[{"type":"text","text":"First zst question"}]}}}),
+            json!({"ordinal":5,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"Reasoning","id":"rs_1","summary_text":["think zst"]}}}),
+            json!({"ordinal":6,"type":"response_item","payload":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think zst"}],"encrypted_content":"enc","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":7,"type":"response_item","payload":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_z1","name":"exec","input":"ls","internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":8,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"CommandExecution","id":"exec-z1"}}}),
+            json!({"ordinal":9,"type":"response_item","payload":{"type":"custom_tool_call_output","id":"ctco_1","call_id":"call_z1","output":big_out,"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":10,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","item":{"type":"AgentMessage","id":"msg_a1","content":[{"type":"Text","text":"First zst answer"}]}}}),
+            json!({"ordinal":11,"type":"response_item","payload":{"type":"message","id":"msg_a1","role":"assistant","content":[{"type":"output_text","text":"First zst answer"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t1"}}}),
+            json!({"ordinal":12,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"First zst answer"}}),
+            json!({"ordinal":13,"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+            json!({"ordinal":14,"type":"turn_context","payload":{"turn_id":"t2"}}),
+            json!({"ordinal":15,"type":"response_item","payload":{"type":"message","id":"msg_u2","role":"user","content":[{"type":"input_text","text":"Second zst question"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t2"}}}),
+            json!({"ordinal":16,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"UserMessage","id":"u2-diff","content":[{"type":"text","text":"Second zst question"}]}}}),
+            json!({"ordinal":17,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{"type":"AgentMessage","id":"msg_a2","content":[{"type":"Text","text":"Second zst answer"}]}}}),
+            json!({"ordinal":18,"type":"response_item","payload":{"type":"message","id":"msg_a2","role":"assistant","content":[{"type":"output_text","text":"Second zst answer"}],"internal_chat_message_metadata_passthrough":{"turn_id":"t2"}}}),
+            json!({"ordinal":19,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","last_agent_message":"Second zst answer"}}),
+        ];
+        let raw_plain = rows
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap() + "\n")
+            .collect::<String>();
+        let encoded = zstd::stream::encode_all(raw_plain.as_bytes(), 3).unwrap();
+        fs::write(&zst_path, &encoded).unwrap();
+        fs::write(
+            root.join("session_index.jsonl"),
+            format!("{{\"id\":\"{tid}\",\"thread_name\":\"Compressed Chat\"}}\n"),
+        )
+        .unwrap();
+
+        let read_zst_rows = |p: &Path| -> Vec<Value> {
+            let plain = zstd::stream::decode_all(File::open(p).unwrap()).unwrap();
+            plain
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_slice(l).unwrap())
+                .collect()
+        };
+
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root: root.clone(),
+            backup_root: d.path().join("backups"),
+        });
+
+        let convs = p.list().unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0]["id"], tid);
+        assert_eq!(convs[0]["title"], "Compressed Chat");
+        assert_eq!(convs[0]["writable"], true);
+        assert!(convs[0]["badge"].as_str().unwrap().contains("zst"));
+
+        let view = p
+            .call(
+                "entries",
+                &json!({"cid":tid,"include_tools":true,"limit":80}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let items: Vec<Value> = view["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| t["items"].as_array().unwrap().iter().cloned())
+            .collect();
+        let u1_key = items
+            .iter()
+            .find(|it| it["text"] == "First zst question")
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let u2_key = items
+            .iter()
+            .find(|it| it["text"] == "Second zst question")
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let a2_key = items
+            .iter()
+            .find(|it| it["text"] == "Second zst answer")
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ctc_key = items.iter().find(|it| it["label"] == "exec").unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        assert_eq!(
+            p.read_entry_text(tid, &u1_key).unwrap().as_deref(),
+            Some("First zst question")
+        );
+        let mut visited_count = 0usize;
+        p.visit_entries(tid, &mut |_| {
+            visited_count += 1;
+            true
+        })
+        .unwrap();
+        let mut sized_count = 0usize;
+        p.visit_entry_sizes(tid, &mut |_| {
+            sized_count += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(visited_count, sized_count);
+        assert!(visited_count >= 6);
+
+        let exported = p
+            .call(
+                "export_chat",
+                &json!({"cid":tid,"include_tools":true}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(exported["meta"]["directory"], "/tmp/zst-app");
+        assert_eq!(exported["meta"]["title"], "Compressed Chat");
+
+        let pre_edit = p
+            .call(
+                "edit_preview",
+                &json!({"cid":tid,"key":u1_key}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(pre_edit["text"], "First zst question");
+        let edit_rep = p
+            .call(
+                "apply_edit",
+                &json!({"cid":tid,"key":u1_key,"revision":pre_edit["revision"],"text":"Edited zst question"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let after_edit = read_zst_rows(&zst_path);
+        assert_eq!(
+            after_edit[3]["payload"]["content"][0]["text"],
+            "Edited zst question"
+        );
+        assert_eq!(
+            after_edit[4]["payload"]["item"]["content"][0]["text"],
+            "Edited zst question"
+        );
+        p.call(
+            "restore",
+            &json!({"backup_dir":edit_rep["backup"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&zst_path).unwrap(), encoded);
+
+        let rev = p.revision(tid).unwrap();
+        let del_rep = p
+            .call(
+                "delete_batch",
+                &json!({"cid":tid,"keys":[ctc_key, a2_key],"revision":rev}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(del_rep["deleted_count"], 2);
+        let after_del = read_zst_rows(&zst_path);
+        for (idx, row) in after_del.iter().enumerate() {
+            assert_eq!(row["ordinal"].as_u64(), Some(idx as u64));
+        }
+        let after_del_str = serde_json::to_string(&after_del).unwrap();
+        assert!(!after_del_str.contains("call_z1"));
+        assert!(!after_del_str.contains("exec-z1"));
+        assert!(!after_del_str.contains("msg_a2"));
+        p.call(
+            "restore",
+            &json!({"backup_dir":del_rep["backup"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&zst_path).unwrap(), encoded);
+
+        let pre_cut = p
+            .call(
+                "preview_cut",
+                &json!({"cid":tid,"key":u2_key,"mode":"head"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let cut_rep = p
+            .call(
+                "apply_cut",
+                &json!({"cid":tid,"key":u2_key,"mode":"head","revision":pre_cut["revision"]}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let after_cut = read_zst_rows(&zst_path);
+        assert_eq!(after_cut[1]["payload"]["type"], "task_started");
+        assert_eq!(after_cut[1]["payload"]["turn_id"], "t2");
+        for (idx, row) in after_cut.iter().enumerate() {
+            assert_eq!(row["ordinal"].as_u64(), Some(idx as u64));
+        }
+        p.call(
+            "restore",
+            &json!({"backup_dir":cut_rep["backup"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&zst_path).unwrap(), encoded);
+
+        let slim_pre = p
+            .call(
+                "preview_slim",
+                &json!({"cid":tid,"remove_thinking":true,"trim_heavy_tools":true,"tool_threshold_kb":4}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(slim_pre["thinking_count"], 1);
+        assert_eq!(slim_pre["heavy_tool_count"], 1);
+        let slim_rep = p
+            .call(
+                "apply_slim",
+                &json!({"cid":tid,"remove_thinking":true,"trim_heavy_tools":true,"tool_threshold_kb":4}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(slim_rep["thinking_removed"], 1);
+        assert_eq!(slim_rep["tools_trimmed"], 1);
+        let after_slim = read_zst_rows(&zst_path);
+        assert!(!after_slim
+            .iter()
+            .any(|v| v["payload"]["type"] == "reasoning"));
+        p.call(
+            "restore",
+            &json!({"backup_dir":slim_rep["backup"]}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&zst_path).unwrap(), encoded);
+
+        p.call(
+            "lock_chat",
+            &json!({"cid":tid,"message":"Blocked zst","code":"cyber_policy"}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert_eq!(p.detect_block(tid).unwrap().unwrap()["code"], "cyberPolicy");
+        p.call("unlock_chat", &json!({"cid":tid}), &OpContext::default())
+            .unwrap();
+        assert!(p.detect_block(tid).unwrap().is_none());
+
+        let del_conv = p
+            .call("delete_conv", &json!({"cid":tid}), &OpContext::default())
+            .unwrap();
+        assert!(!zst_path.exists());
+        let bdir = PathBuf::from(del_conv["backup"].as_str().unwrap());
+        let backups = p
+            .call("backups", &json!({"cid":tid}), &OpContext::default())
+            .unwrap();
+        let entry_row = &backups["groups"][0]["backups"][0];
+        assert_eq!(entry_row["inspectable"], true);
+        let bview = p
+            .call(
+                "backup_entries",
+                &json!({"backup_dir":bdir,"include_tools":false}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert!(bview["page_msgs"].as_u64().unwrap() >= 4);
+
+        let plain_twin = zst_path.with_extension("");
+        fs::write(&plain_twin, raw_plain.as_bytes()).unwrap();
+        p.call(
+            "restore",
+            &json!({"backup_dir":bdir}),
+            &OpContext::default(),
+        )
+        .unwrap();
+        assert!(zst_path.is_file());
+        assert!(!plain_twin.exists());
+    }
+
+    #[test]
+    fn all_files_deduplicates_plain_jsonl_over_zst_twin() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("codex_sandbox");
+        let dir = root.join("sessions/2026/12/30");
+        fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("rollout-2026-12-30-dup-id.jsonl");
+        let zst = dir.join("rollout-2026-12-30-dup-id.jsonl.zst");
+        let row = "{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{\"id\":\"dup-id\",\"cwd\":\"/tmp\"}}\n";
+        fs::write(&plain, row).unwrap();
+        fs::write(&zst, zstd::stream::encode_all(row.as_bytes(), 3).unwrap()).unwrap();
+        let p = CodexProvider::new(ProviderPaths {
+            id: "codex".into(),
+            name: "Codex".into(),
+            short: "CX".into(),
+            root,
+            backup_root: d.path().join("backups"),
+        });
+        let files = p.files("dup-id").unwrap();
+        assert_eq!(files, vec![plain]);
     }
 }

@@ -38,4 +38,13 @@ if (existsSync(resolve(root, 'dist/index.html'))) {
     if (name.endsWith('.js') || name.endsWith('.css')) assert.equal(read(`dist/static/${name}`), read(`static/${name}`), `Rebuild stale dist/static/${name}`);
   }
 }
+const appJs = read('static/app.js');
+assert(appJs.includes('function closeModal(id, opts = {})'), 'closeModal must accept opts');
+assert(appJs.includes('if (!opts.force && isModalPending(id)) return false;'), 'closeModal must respect opts.force');
+for (const modalId of ['cutModal', 'noticeModal', 'tasksModal', 'editModal', 'lockModal', 'slimModal']) {
+  assert(
+    appJs.includes(`closeModal("${modalId}", { force: true })`),
+    `Programmatic completion close for ${modalId} must pass { force: true }`
+  );
+}
 console.log('PASS: local fonts/assets, unique IDs, SVG symbols, desktop configurations and current dist.');

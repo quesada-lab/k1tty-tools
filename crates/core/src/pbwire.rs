@@ -64,6 +64,51 @@ pub fn encode_field(number: u32, wire_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+struct FieldRef<'a> {
+    number: u32,
+    wire_type: u8,
+    bytes: &'a [u8],
+    raw: &'a [u8],
+}
+
+fn parse_one_ref<'a>(buf: &'a [u8], offset: &mut usize) -> Result<FieldRef<'a>> {
+    let start = *offset;
+    let tag = read_varint(buf, offset)?;
+    let number = u32::try_from(tag >> 3)?;
+    ensure!(
+        number > 0 && number <= 0x1fff_ffff,
+        "Invalid protobuf field number"
+    );
+    let wire_type = (tag & 7) as u8;
+    let bytes = match wire_type {
+        0 => {
+            let _ = read_varint(buf, offset)?;
+            &[]
+        }
+        1 | 2 | 5 => {
+            let length = match wire_type {
+                1 => 8,
+                5 => 4,
+                _ => usize::try_from(read_varint(buf, offset)?)?,
+            };
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| anyhow::anyhow!("Protobuf length overflow"))?;
+            ensure!(end <= buf.len(), "Truncated protobuf field");
+            let slice = &buf[*offset..end];
+            *offset = end;
+            slice
+        }
+        _ => bail!("Unsupported protobuf wire type {wire_type}"),
+    };
+    Ok(FieldRef {
+        number,
+        wire_type,
+        bytes,
+        raw: &buf[start..*offset],
+    })
+}
+
 fn parse_one(buf: &[u8], offset: &mut usize) -> Result<Field> {
     let start = *offset;
     let tag = read_varint(buf, offset)?;
@@ -120,18 +165,28 @@ pub fn parse_fields(buf: &[u8]) -> Vec<Field> {
     fields
 }
 
-pub fn bytes_at(buf: &[u8], chain: &[u32]) -> Option<Vec<u8>> {
+fn bytes_at_ref<'a>(buf: &'a [u8], chain: &[u32]) -> Option<&'a [u8]> {
     if chain.is_empty() {
-        return Some(buf.to_vec());
+        return Some(buf);
     }
-    parse_fields(buf)
-        .into_iter()
-        .find(|f| f.number == chain[0] && f.wire_type == 2)
-        .and_then(|f| f.bytes().and_then(|b| bytes_at(b, &chain[1..])))
+    let mut offset = 0;
+    while offset < buf.len() {
+        let field = parse_one_ref(buf, &mut offset).ok()?;
+        if field.number == chain[0] && field.wire_type == 2 {
+            if let Some(found) = bytes_at_ref(field.bytes, &chain[1..]) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn bytes_at(buf: &[u8], chain: &[u32]) -> Option<Vec<u8>> {
+    bytes_at_ref(buf, chain).map(<[u8]>::to_vec)
 }
 
 pub fn string_at(buf: &[u8], chain: &[u32]) -> Option<String> {
-    bytes_at(buf, chain).map(|v| String::from_utf8_lossy(&v).into_owned())
+    bytes_at_ref(buf, chain).map(|v| String::from_utf8_lossy(v).into_owned())
 }
 
 pub fn replace_nested(
@@ -148,12 +203,13 @@ pub fn replace_nested(
         replacement: &[u8],
         all: bool,
         changed: &mut bool,
-    ) -> Vec<u8> {
+    ) -> (Vec<u8>, bool) {
         let mut out = Vec::with_capacity(buf.len());
+        let mut local_changed = false;
         let mut pos = 0;
         while pos < buf.len() {
             let start = pos;
-            let field = match parse_one(buf, &mut pos) {
+            let field = match parse_one_ref(buf, &mut pos) {
                 Ok(f) => f,
                 Err(_) => {
                     out.extend_from_slice(&buf[start..]);
@@ -164,27 +220,25 @@ pub fn replace_nested(
                 if chain.len() == 1 {
                     out.extend(encode_field(field.number, 2, replacement));
                     *changed = true;
+                    local_changed = true;
                 } else {
-                    out.extend(encode_field(
-                        field.number,
-                        2,
-                        &replace(
-                            field.bytes().unwrap_or_default(),
-                            &chain[1..],
-                            replacement,
-                            all,
-                            changed,
-                        ),
-                    ));
+                    let (nested, sub_changed) =
+                        replace(field.bytes, &chain[1..], replacement, all, changed);
+                    if sub_changed {
+                        out.extend(encode_field(field.number, 2, &nested));
+                        local_changed = true;
+                    } else {
+                        out.extend_from_slice(field.raw);
+                    }
                 }
             } else {
-                out.extend(field.raw);
+                out.extend_from_slice(field.raw);
             }
         }
-        out
+        (out, local_changed)
     }
     let mut changed = false;
-    let out = replace(buf, chain, replacement, all, &mut changed);
+    let (out, _) = replace(buf, chain, replacement, all, &mut changed);
     ensure!(
         !required || changed,
         "В шаге не найдено текстовое поле для замены"
@@ -197,7 +251,7 @@ pub fn patch_varints(buf: &[u8], updates: &BTreeMap<u32, u64>) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len());
     while pos < buf.len() {
         let start = pos;
-        let field = match parse_one(buf, &mut pos) {
+        let field = match parse_one_ref(buf, &mut pos) {
             Ok(f) => f,
             Err(_) => {
                 out.extend_from_slice(&buf[start..]);
@@ -207,7 +261,7 @@ pub fn patch_varints(buf: &[u8], updates: &BTreeMap<u32, u64>) -> Vec<u8> {
         if let Some(value) = updates.get(&field.number).filter(|_| field.wire_type == 0) {
             out.extend(encode_field(field.number, 0, &encode_varint(*value)));
         } else {
-            out.extend(field.raw);
+            out.extend_from_slice(field.raw);
         }
     }
     out
@@ -239,5 +293,21 @@ mod tests {
         assert!(edited.ends_with(&[0x82, 0xff]));
         assert!(try_parse_fields(&message).is_err());
         assert!(read_varint(&[255; 11], &mut 0).is_err());
+    }
+    #[test]
+    fn bytes_at_ref_iterates_repeated_outer_tags() {
+        let first_inner = encode_field(2, 2, b"unrelated");
+        let second_inner = encode_field(1, 2, b"target-value");
+        let mut msg = encode_field(10, 2, &first_inner);
+        msg.extend(encode_field(10, 2, &second_inner));
+        assert_eq!(
+            bytes_at_ref(&msg, &[10, 1]),
+            Some(b"target-value".as_slice())
+        );
+        assert_eq!(string_at(&msg, &[10, 1]).as_deref(), Some("target-value"));
+        let replaced = replace_nested(&msg, &[10, 1], b"updated", false, true).unwrap();
+        assert_eq!(string_at(&replaced, &[10, 2]).as_deref(), Some("unrelated"));
+        assert_eq!(string_at(&replaced, &[10, 1]).as_deref(), Some("updated"));
+        assert!(replaced.starts_with(&encode_field(10, 2, &first_inner)));
     }
 }

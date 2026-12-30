@@ -30,6 +30,12 @@
     const history = (event.altKey && ["ArrowLeft", "ArrowRight"].includes(key))
       || ["BrowserBack", "BrowserForward", "BrowserRefresh", "BrowserHome"].includes(key)
       || (key === "Backspace" && !editing);
+    if (modifier && code === "KeyS" && document.getElementById("editModal")?.classList?.contains("open")) {
+      event.preventDefault();
+      event.stopPropagation();
+      window.dispatchEvent(new CustomEvent("k1tty:save", { detail: {} }));
+      return;
+    }
     if (inspector || browserCommand || pageZoom || history || key === "F5") {
       event.preventDefault();
       event.stopPropagation();
@@ -50,7 +56,8 @@
     }
     if (modifier && !event.shiftKey && !event.altKey && code === "KeyK") {
       event.preventDefault();
-      if (!document.querySelector?.('dialog[open]')) {
+      event.stopPropagation();
+      if (!document.querySelector?.('.modal-bg.open:not(#cmdPaletteModal), dialog[open]')) {
         window.dispatchEvent(new CustomEvent("k1tty:palette", { detail: {} }));
       }
       return;
@@ -73,7 +80,13 @@
   document.addEventListener("keyup", (event) => {
     if (!event.ctrlKey && !event.metaKey) setZoomGuard(false);
   }, true);
-  window.addEventListener?.("blur", () => setZoomGuard(false));
+  window.addEventListener?.("blur", () => {
+    setZoomGuard(false);
+    document.body?.classList?.add("window-inactive");
+  });
+  window.addEventListener?.("focus", () => {
+    document.body?.classList?.remove("window-inactive");
+  });
    
   document.addEventListener("gesturestart", (event) => event.preventDefault(), { passive: false });
   document.addEventListener("gesturechange", (event) => event.preventDefault(), { passive: false });
@@ -177,6 +190,7 @@
   }).catch(dispatchError);
   nativeWindow?.onFocusChanged(({ payload }) => {
     titlebar?.classList.toggle("window-inactive", !payload);
+    document.body?.classList?.toggle("window-inactive", !payload);
     if (payload) refreshWindowState();
   }).catch(dispatchError);
   refreshWindowState();

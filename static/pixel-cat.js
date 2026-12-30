@@ -269,11 +269,15 @@
   canvas.setAttribute("aria-hidden", "true");
   let ctx = null;
 
-  let enabled = true;
+  let enabled = false;
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === "0") enabled = false;
-  } catch {}
+    if (saved === "1") enabled = true;
+    else if (saved === "0") enabled = false;
+    else enabled = !!window.K1ttyAppearance?.getSettings?.()?.cat;
+  } catch {
+    enabled = !!window.K1ttyAppearance?.getSettings?.()?.cat;
+  }
 
   const reducedMedia = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   const isReduced = () => window.K1ttyAppearance?.isReducedMotion?.() ?? !!reducedMedia?.matches;
@@ -452,8 +456,10 @@
     rafId = requestAnimationFrame(step);
   }
 
-  function stopLoop() {
+  function stopLoop(keepScrollPaused = false) {
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
+    if (scrollResumeTimer) { clearTimeout(scrollResumeTimer); scrollResumeTimer = 0; }
+    if (!keepScrollPaused) scrollPaused = false;
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
@@ -461,25 +467,8 @@
     prevTs = 0;
   }
 
-  function setEnabled(next) {
-    if (!!next === enabled) return;
-    enabled = !!next;
-    try {
-      localStorage.setItem(STORAGE_KEY, enabled ? "1" : "0");
-    } catch {}
-    canvas.classList.toggle("hidden", !enabled);
-    if (enabled) {
-      syncViewport();
-      clampPos();
-      draw("sit1");
-      place();
-      startLoop();
-    } else {
-      stopLoop();
-    }
-  }
-
-  window.addEventListener("pointermove", (ev) => {
+  let listenersAttached = false;
+  function onPointerMove(ev) {
     if (!enabled || document.hidden || windowBlurred || isReduced()) return;
     mx = ev.clientX;
     my = ev.clientY;
@@ -498,31 +487,27 @@
       if (distSq <= WAKE_DIST * WAKE_DIST && distSq >= TOO_CLOSE * TOO_CLOSE) return;
     }
     startLoop();
-  }, { passive: true });
-
-  window.addEventListener("resize", () => {
+  }
+  function onResize() {
     if (!enabled || document.hidden) return;
     syncViewport();
     clampPos();
     place();
-  }, { passive: true });
-
-  window.addEventListener("blur", () => {
+  }
+  function onBlur() {
     windowBlurred = true;
     stopLoop();
-  });
-
-  window.addEventListener("focus", () => {
+  }
+  function onFocus() {
     if (!windowBlurred) return;
     windowBlurred = false;
     if (enabled && !document.hidden && !isReduced()) startLoop();
-  });
-
-  document.addEventListener("scroll", (ev) => {
+  }
+  function onScroll(ev) {
     if (!enabled || ev.target?.id !== "feedScroll") return;
     if (!scrollPaused) {
       scrollPaused = true;
-      stopLoop();
+      stopLoop(true);
     }
     if (scrollResumeTimer) clearTimeout(scrollResumeTimer);
     scrollResumeTimer = setTimeout(() => {
@@ -530,7 +515,47 @@
       scrollPaused = false;
       if (enabled && !document.hidden && !windowBlurred && !isReduced()) startLoop();
     }, 200);
-  }, { capture: true, passive: true });
+  }
+  function attachListeners() {
+    if (listenersAttached) return;
+    listenersAttached = true;
+    windowBlurred = typeof document.hasFocus === "function" ? !document.hasFocus() : false;
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  }
+  function detachListeners() {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    windowBlurred = false;
+    window.removeEventListener?.("pointermove", onPointerMove);
+    window.removeEventListener?.("resize", onResize);
+    window.removeEventListener?.("blur", onBlur);
+    window.removeEventListener?.("focus", onFocus);
+    document.removeEventListener?.("scroll", onScroll, { capture: true });
+  }
+
+  function setEnabled(next) {
+    if (!!next === enabled) return;
+    enabled = !!next;
+    try {
+      localStorage.setItem(STORAGE_KEY, enabled ? "1" : "0");
+    } catch {}
+    canvas.classList.toggle("hidden", !enabled);
+    if (enabled) {
+      syncViewport();
+      clampPos();
+      draw("sit1");
+      place();
+      attachListeners();
+      startLoop();
+    } else {
+      detachListeners();
+      stopLoop();
+    }
+  }
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopLoop();
@@ -556,7 +581,10 @@
     clampPos();
     place();
     canvas.classList.toggle("hidden", !enabled);
-    if (enabled && !windowBlurred) startLoop();
+    if (enabled) {
+      attachListeners();
+      if (!windowBlurred) startLoop();
+    }
   }
 
   window.K1ttyCat = {

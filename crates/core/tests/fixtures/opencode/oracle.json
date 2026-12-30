@@ -551,7 +551,7 @@
         "steps_count": 11,
         "raw_count": 5,
         "raw_label": "сообщений в БД",
-        "bytes": 824,
+        "bytes": 856,
         "steps_preview": [
           {
             "key": "#1",
@@ -643,7 +643,7 @@
         "steps_count": 1,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -671,7 +671,7 @@
         "steps_count": 10,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 753,
+        "bytes": 776,
         "steps_preview": [
           {
             "key": "#2",
@@ -758,7 +758,7 @@
         "steps_count": 2,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -791,7 +791,7 @@
         "steps_count": 9,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -873,7 +873,7 @@
         "steps_count": 3,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -911,7 +911,7 @@
         "steps_count": 8,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -988,7 +988,7 @@
         "steps_count": 4,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -1031,7 +1031,7 @@
         "steps_count": 7,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -1103,7 +1103,7 @@
         "steps_count": 5,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -1151,7 +1151,7 @@
         "steps_count": 6,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -1218,7 +1218,7 @@
         "steps_count": 6,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -1271,7 +1271,7 @@
         "steps_count": 5,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -1333,7 +1333,7 @@
         "steps_count": 7,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -1391,7 +1391,7 @@
         "steps_count": 4,
         "raw_count": 4,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -1448,7 +1448,7 @@
         "steps_count": 8,
         "raw_count": 1,
         "raw_label": "сообщений в БД",
-        "bytes": 71,
+        "bytes": 80,
         "steps_preview": [
           {
             "key": "#1",
@@ -1509,9 +1509,9 @@
         "provider": "opencode",
         "mode": "tail",
         "steps_count": 3,
-        "raw_count": 4,
+        "raw_count": 3,
         "raw_label": "сообщений в БД",
-        "bytes": 753,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#2",
@@ -1563,7 +1563,7 @@
         "steps_count": 9,
         "raw_count": 2,
         "raw_label": "сообщений в БД",
-        "bytes": 688,
+        "bytes": 713,
         "steps_preview": [
           {
             "key": "#1",
@@ -1631,7 +1631,7 @@
         "steps_count": 2,
         "raw_count": 3,
         "raw_label": "сообщений в БД",
-        "bytes": 136,
+        "bytes": 143,
         "steps_preview": [
           {
             "key": "#3",
@@ -1678,7 +1678,7 @@
         "steps_count": 10,
         "raw_count": 3,
         "raw_label": "сообщений в БД",
-        "bytes": 749,
+        "bytes": 781,
         "steps_preview": [
           {
             "key": "#1",
@@ -9129,6 +9129,146 @@
           "edit",
           "del_single",
           "cut_head",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:0",
+        "msg_id": "a",
+        "part_idx": 0,
+        "seq": 2,
+        "kind": "assistant",
+        "subtype": "text",
+        "label": "OpenCode",
+        "text": "Ответ",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": null,
+        "status": null,
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:1",
+        "msg_id": "a",
+        "part_idx": 1,
+        "seq": 2,
+        "kind": "tool",
+        "subtype": "thinking",
+        "label": "Размышления",
+        "text": "Думаю",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": "reasoning",
+        "status": "ok",
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:2",
+        "msg_id": "a",
+        "part_idx": 2,
+        "seq": 2,
+        "kind": "tool",
+        "subtype": "tool_use",
+        "label": "bash",
+        "text": "$ pwd\n\n/tmp",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": "bash",
+        "status": "ok",
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:3",
+        "msg_id": "a",
+        "part_idx": 3,
+        "seq": 2,
+        "kind": "tool",
+        "subtype": "tool_use",
+        "label": "tool-output",
+        "text": "out",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": "tool-output",
+        "status": "ok",
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:4",
+        "msg_id": "a",
+        "part_idx": 4,
+        "seq": 2,
+        "kind": "tool",
+        "subtype": "tool_use",
+        "label": "tool-error",
+        "text": "error",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": "tool-error",
+        "status": "ok",
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:5",
+        "msg_id": "a",
+        "part_idx": 5,
+        "seq": 2,
+        "kind": "tool",
+        "subtype": "tool_use",
+        "label": "tool-input",
+        "text": "{\n  \"a\": 1\n}",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": "tool-input",
+        "status": "ok",
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
+          "cut_tail"
+        ]
+      },
+      {
+        "key": "p:a:6",
+        "msg_id": "a",
+        "part_idx": 6,
+        "seq": 2,
+        "kind": "tool",
+        "subtype": "tool_use",
+        "label": "tool-error-str",
+        "text": "failure",
+        "ts": "2023-11-14T22:13:21.001000+00:00",
+        "tool": "tool-error-str",
+        "status": "ok",
+        "code": "",
+        "in_db": true,
+        "actions": [
+          "edit",
+          "del_single",
           "cut_tail"
         ]
       }

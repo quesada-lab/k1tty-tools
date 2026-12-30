@@ -79,36 +79,52 @@ impl AppPaths {
         let home = dirs::home_dir().context("Не удалось определить домашнюю папку")?;
         let data_dir = env_path("K1TTY_DATA_DIR", data_dir);
         fs::create_dir_all(&data_dir)?;
-        let mut legacy_roots = Vec::new();
-        if let Some(p) = std::env::var_os("K1TTY_LEGACY_DIR") {
-            legacy_roots.push(PathBuf::from(p));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            legacy_roots.push(cwd);
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(p) = exe.parent() {
-                legacy_roots.push(p.to_owned());
+        let migration_marker = data_dir.join(".legacy_migrated");
+        if !migration_marker.exists() {
+            let mut legacy_roots = Vec::new();
+            if let Some(p) = std::env::var_os("K1TTY_LEGACY_DIR") {
+                legacy_roots.push(PathBuf::from(p));
             }
-        }
-        for root in legacy_roots {
-            if root == data_dir {
-                continue;
+            if let Ok(cwd) = std::env::current_dir() {
+                legacy_roots.push(cwd);
             }
-            for old in [root.clone(), root.join("k1tty_editor")] {
-                copy_missing(&old.join("backups"), &data_dir.join("backups"))?;
-                let settings = old.join("k1tty_settings.json");
-                if settings.is_file() && !data_dir.join("k1tty_settings.json").exists() {
-                    storage::atomic_write(
-                        &data_dir.join("k1tty_settings.json"),
-                        &fs::read(settings)?,
-                    )?;
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(p) = exe.parent() {
+                    legacy_roots.push(p.to_owned());
                 }
             }
-            copy_missing(
-                &root.join("k1tty_editor/engines/backups"),
-                &data_dir.join("backups/antigravity"),
-            )?;
+            let mut seen_legacy = BTreeSet::new();
+            let data_key = data_dir
+                .canonicalize()
+                .unwrap_or_else(|_| data_dir.clone())
+                .to_string_lossy()
+                .to_lowercase();
+            seen_legacy.insert(data_key);
+            for root in legacy_roots {
+                let norm = root
+                    .canonicalize()
+                    .unwrap_or_else(|_| root.clone())
+                    .to_string_lossy()
+                    .to_lowercase();
+                if !seen_legacy.insert(norm) {
+                    continue;
+                }
+                for old in [root.clone(), root.join("k1tty_editor")] {
+                    copy_missing(&old.join("backups"), &data_dir.join("backups"))?;
+                    let settings = old.join("k1tty_settings.json");
+                    if settings.is_file() && !data_dir.join("k1tty_settings.json").exists() {
+                        storage::atomic_write(
+                            &data_dir.join("k1tty_settings.json"),
+                            &fs::read(settings)?,
+                        )?;
+                    }
+                }
+                copy_missing(
+                    &root.join("k1tty_editor/engines/backups"),
+                    &data_dir.join("backups/antigravity"),
+                )?;
+            }
+            let _ = storage::atomic_write(&migration_marker, b"1\n");
         }
         let codex = env_path("CODEX_HOME", home.join(".codex"));
         let claude = env_path("CLAUDE_HOME", home.join(".claude"));
@@ -208,7 +224,7 @@ fn copy_missing(source: &Path, target: &Path) -> Result<()> {
 }
 
 struct CachedPack {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     filename: String,
     created: Instant,
 }
@@ -231,10 +247,17 @@ pub struct Service {
     boot_id: String,
 }
 
-struct ActiveOperation<'a>(&'a AtomicUsize);
-impl Drop for ActiveOperation<'_> {
+pub struct ActiveJobGuard<'a>(&'a AtomicUsize);
+impl Drop for ActiveJobGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ActiveJobArcGuard(Arc<Service>);
+impl Drop for ActiveJobArcGuard {
+    fn drop(&mut self) {
+        self.0.active_jobs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -297,9 +320,12 @@ impl Service {
     pub fn active_jobs(&self) -> usize {
         self.active_jobs.load(Ordering::SeqCst)
     }
-    fn active_operation(&self) -> ActiveOperation<'_> {
+    pub fn begin_active_job(&self) -> ActiveJobGuard<'_> {
         self.active_jobs.fetch_add(1, Ordering::SeqCst);
-        ActiveOperation(&self.active_jobs)
+        ActiveJobGuard(&self.active_jobs)
+    }
+    fn active_operation(&self) -> ActiveJobGuard<'_> {
+        self.begin_active_job()
     }
     pub fn provider(&self, id: &str) -> Result<Arc<dyn Provider>> {
         self.providers
@@ -496,103 +522,173 @@ impl Service {
                 let ctx = self.context();
                 let raw_hint = RawHint::new(raw_q, &query);
                 let targets = self.targets(pid)?;
-                let found: Vec<AtomicUsize> = targets.iter().map(|_| AtomicUsize::new(0)).collect();
-                let order: Vec<usize> = (0..targets.len()).collect();
                 let live = || self.global_search_gen.load(Ordering::Relaxed) == search_gen;
-                let per_provider = parallel_map(&order, |&idx| {
-                    let p = &targets[idx];
-                    let earlier_full = || {
-                        found[..idx]
-                            .iter()
-                            .map(|c| c.load(Ordering::Relaxed))
-                            .sum::<usize>()
-                            >= limit
-                    };
-                    let mut results = Vec::new();
-                    if earlier_full() || !live() {
-                        return results;
+                let conv_lists = parallel_map(&targets, |p| {
+                    if !live() {
+                        return Vec::new();
                     }
                     let id = p.paths().id.clone();
                     let Ok(convs_val) = p.call("convs", &json!({}), &ctx) else {
-                        return results;
+                        return Vec::new();
                     };
                     let Some(convs) = convs_val.as_array() else {
-                        return results;
+                        return Vec::new();
                     };
-                    for conv in convs {
-                        if results.len() >= limit || earlier_full() || !live() {
+                    convs
+                        .iter()
+                        .filter_map(|conv| {
+                            let cid = conv["id"].as_str().unwrap_or("");
+                            if cid.is_empty() {
+                                return None;
+                            }
+                            Some((
+                                p.clone(),
+                                id.clone(),
+                                cid.to_owned(),
+                                conv["title"].as_str().unwrap_or("").to_owned(),
+                                conv["mtime"].as_str().unwrap_or("").to_owned(),
+                                conv["mtime_ts"].as_f64().unwrap_or(0.0),
+                            ))
+                        })
+                        .collect()
+                });
+                if !live() {
+                    return Ok(json!({"query": raw_q, "results": []}));
+                }
+                let mut tasks: Vec<_> = conv_lists.into_iter().flatten().collect();
+                tasks.sort_by(|a, b| {
+                    b.5.total_cmp(&a.5)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let workers = thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .min(8)
+                    .min(tasks.len().max(1));
+                let next_idx = AtomicUsize::new(0);
+                let watermark = AtomicUsize::new(usize::MAX);
+                let matched_indices = Mutex::new(BTreeSet::<usize>::new());
+                let tasks_ref = tasks.as_slice();
+                let query_ref = &query;
+                let raw_hint_ref = raw_hint.as_ref();
+                let live_ref = &live;
+                let next_ref = &next_idx;
+                let watermark_ref = &watermark;
+                let matched_ref = &matched_indices;
+                let worker_fn = move || {
+                    let mut local_hits: Vec<(usize, Value)> = Vec::new();
+                    let record_match = |idx: usize| {
+                        let mut set = matched_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if set.insert(idx) && set.len() >= limit {
+                            if let Some(&nth) = set.iter().nth(limit - 1) {
+                                watermark_ref.fetch_min(nth, Ordering::AcqRel);
+                            }
+                        }
+                    };
+                    loop {
+                        if !live_ref() {
                             break;
                         }
-                        let cid = conv["id"].as_str().unwrap_or("");
-                        if cid.is_empty() {
-                            continue;
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= tasks_ref.len() || idx >= watermark_ref.load(Ordering::Acquire) {
+                            break;
                         }
-                        let title = conv["title"].as_str().unwrap_or("");
-                        let mtime = conv["mtime"].as_str().unwrap_or("");
-                        let mtime_ts = conv["mtime_ts"].as_f64().unwrap_or(0.0);
-                        let title_hit = query.matches(title);
+                        let (p, id, cid, title, mtime, mtime_ts) = &tasks_ref[idx];
+                        let title_hit = query_ref.matches(title);
+                        if title_hit {
+                            record_match(idx);
+                        }
                         let mut hit_count = 0usize;
                         let mut first_key = String::new();
                         let mut first_kind = String::new();
                         let mut first_snippet: Option<String> = None;
                         let mut aborted = false;
                         let mut visit = |entry: EntryRef<'_>| {
-                            if !live() {
+                            if !live_ref() || idx > watermark_ref.load(Ordering::Acquire) {
                                 aborted = true;
                                 return false;
                             }
                             if first_snippet.is_none() {
-                                if let Some(snip) = query.snippet(entry.text) {
+                                if let Some(snip) = query_ref.snippet(entry.text) {
                                     hit_count += 1;
+                                    if hit_count == 1 && !title_hit {
+                                        record_match(idx);
+                                    }
                                     first_key = entry.key.to_owned();
                                     first_kind = entry.kind.to_owned();
                                     first_snippet = Some(snip);
-                                } else if !entry.label.is_empty() && query.matches(entry.label) {
+                                } else if !entry.label.is_empty() && query_ref.matches(entry.label)
+                                {
                                     hit_count += 1;
+                                    if hit_count == 1 && !title_hit {
+                                        record_match(idx);
+                                    }
                                     first_key = entry.key.to_owned();
                                     first_kind = entry.kind.to_owned();
                                     first_snippet = Some(trim_chars(entry.label, 140));
                                 }
-                            } else if query.matches(entry.text)
-                                || (!entry.label.is_empty() && query.matches(entry.label))
+                            } else if query_ref.matches(entry.text)
+                                || (!entry.label.is_empty() && query_ref.matches(entry.label))
                             {
                                 hit_count += 1;
                             }
                             true
                         };
-                        let _ = visit_with_hint(p.as_ref(), cid, raw_hint.as_ref(), &mut visit);
-                        if aborted {
-                            break;
+                        let _ = visit_with_hint(p.as_ref(), cid, raw_hint_ref, &mut visit);
+                        if !live_ref() || aborted {
+                            continue;
                         }
                         if hit_count > 0 || title_hit {
                             let snippet = first_snippet.unwrap_or_else(|| trim_chars(title, 140));
-                            results.push(json!({
-                                "provider": id,
-                                "cid": cid,
-                                "title": title,
-                                "mtime": mtime,
-                                "mtime_ts": mtime_ts,
-                                "key": first_key,
-                                "kind": first_kind,
-                                "snippet": snippet,
-                                "hit_count": hit_count.max(usize::from(title_hit))
-                            }));
-                            found[idx].store(results.len(), Ordering::Relaxed);
+                            local_hits.push((
+                                idx,
+                                json!({
+                                    "provider": id,
+                                    "cid": cid,
+                                    "title": title,
+                                    "mtime": mtime,
+                                    "mtime_ts": mtime_ts,
+                                    "key": first_key,
+                                    "kind": first_kind,
+                                    "snippet": snippet,
+                                    "hit_count": hit_count.max(usize::from(title_hit))
+                                }),
+                            ));
                         }
                     }
-                    results
-                });
+                    local_hits
+                };
+                let mut indexed_results: Vec<(usize, Value)> = if tasks.is_empty() {
+                    Vec::new()
+                } else if workers <= 1 {
+                    worker_fn()
+                } else {
+                    thread::scope(|scope| {
+                        let handles: Vec<_> = (1..workers)
+                            .map(|_| {
+                                thread::Builder::new()
+                                    .stack_size(8 * 1024 * 1024)
+                                    .spawn_scoped(scope, worker_fn)
+                            })
+                            .collect();
+                        let mut merged = worker_fn();
+                        for handle in handles {
+                            if let Ok(h) = handle {
+                                let part =
+                                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                                merged.extend(part);
+                            }
+                        }
+                        merged
+                    })
+                };
                 if !live() {
                     return Ok(json!({"query": raw_q, "results": []}));
                 }
-                let mut results: Vec<Value> = per_provider.into_iter().flatten().collect();
-                results.truncate(limit);
-                results.sort_by(|a, b| {
-                    b["mtime_ts"]
-                        .as_f64()
-                        .unwrap_or(0.0)
-                        .total_cmp(&a["mtime_ts"].as_f64().unwrap_or(0.0))
-                });
+                indexed_results.sort_by_key(|(idx, _)| *idx);
+                indexed_results.truncate(limit);
+                let results: Vec<Value> = indexed_results.into_iter().map(|(_, v)| v).collect();
                 return Ok(json!({"query": raw_q, "results": results}));
             }
             "backups" => {
@@ -675,6 +771,9 @@ impl Service {
         }
         if matches!(op, "add_system_notice" | "delete_system_notices") && pid != "claude" {
             bail!("Системные уведомления доступны только для диалогов Claude.");
+        }
+        if matches!(op, "claude_tasks_info" | "save_claude_tasks") && pid != "claude" {
+            bail!("Задачи Claude доступны только для диалогов Claude.");
         }
         if matches!(op, "unlock_db" | "relock_db" | "restart_hub") {
             if !matches!(pid, "antigravity" | "antigravity_cli") {
@@ -849,14 +948,16 @@ impl Service {
                 },
             };
             if let Some(s) = sig {
-                let mut cache = self
-                    .context_stats_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cache.len() >= 64 {
-                    cache.clear();
+                if p.content_signature(cid).as_deref() == Some(s.as_str()) {
+                    let mut cache = self
+                        .context_stats_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= 64 {
+                        cache.clear();
+                    }
+                    cache.insert((pid.to_owned(), cid.to_owned()), (s, stats.clone()));
                 }
-                cache.insert((pid.to_owned(), cid.to_owned()), (s, stats.clone()));
             }
             return Ok(stats);
         }
@@ -887,6 +988,7 @@ impl Service {
                 | "lock_chat"
                 | "add_system_notice"
                 | "delete_system_notices"
+                | "save_claude_tasks"
         ) {
             if !matches!(op, "unlock_chat" | "lock_chat") {
                 confirm(&data)?;
@@ -903,7 +1005,18 @@ impl Service {
             {
                 bail!("Укажите текст системного уведомления.");
             }
-            if matches!(op, "add_system_notice" | "delete_system_notices") {
+            if op == "save_claude_tasks"
+                && !data["items"]
+                    .as_array()
+                    .map(|arr| !arr.is_empty())
+                    .unwrap_or(false)
+            {
+                bail!("Список задач не может быть пустым.");
+            }
+            if matches!(
+                op,
+                "add_system_notice" | "delete_system_notices" | "save_claude_tasks"
+            ) {
                 required(&data, "revision")?;
             }
             let target = if op == "restore" {
@@ -938,10 +1051,12 @@ impl Service {
         if op == "entries" {
             let next_view = Some((pid.into(), required(&data, "cid")?.into()));
             let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
-            if *view != next_view {
-                self.context_stats_gen.fetch_add(1, Ordering::Relaxed);
-                *view = next_view;
+            if let Some(prev) = view.as_ref() {
+                if Some(prev) != next_view.as_ref() {
+                    self.context_stats_gen.fetch_add(1, Ordering::Relaxed);
+                }
             }
+            *view = next_view;
         }
         p.call(op, &data, &self.context())
     }
@@ -996,7 +1111,9 @@ impl Service {
         };
         let service = self.clone();
         self.active_jobs.fetch_add(1, Ordering::SeqCst);
+        let active_guard = ActiveJobArcGuard(self.clone());
         thread::spawn(move || {
+            let _active_guard = active_guard;
             let started = Instant::now();
             (service.emit)(
                 json!({"type":"job","job":*shared.lock().unwrap_or_else(|e|e.into_inner())}),
@@ -1042,31 +1159,48 @@ impl Service {
                     }
                 }
             }
-            service.active_jobs.fetch_sub(1, Ordering::SeqCst);
         });
         Ok(json!({"job_id":id}))
+    }
+
+    pub fn export_pack_direct(&self, data: &Value) -> Result<(Vec<u8>, String)> {
+        let p = self.provider(required(data, "provider")?)?;
+        let cid = required(data, "cid")?;
+        valid_id(cid)?;
+        let preset = data["preset"].as_str().unwrap_or("balanced");
+        let include_tools = data["include_tools"].as_bool().unwrap_or(true);
+        let doc = {
+            let _guard = self.locks[&p.paths().id]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            converter::export_provider_chat(p.as_ref(), cid, include_tools)?
+        };
+        let (bytes, _stats, filename) =
+            converter::pack_exported_doc(&doc, p.paths(), cid, preset, include_tools)?;
+        Ok((bytes, filename))
     }
 
     pub fn export_pack(&self, data: &Value) -> Result<Value> {
         let p = self.provider(required(data, "provider")?)?;
         let cid = required(data, "cid")?;
         valid_id(cid)?;
-        let _guard = self.locks[&p.paths().id]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (bytes, stats, filename) = converter::export_to_k1tty_bytes(
-            p.as_ref(),
-            cid,
-            data["preset"].as_str().unwrap_or("balanced"),
-            data["include_tools"].as_bool().unwrap_or(true),
-        )?;
+        let preset = data["preset"].as_str().unwrap_or("balanced");
+        let include_tools = data["include_tools"].as_bool().unwrap_or(true);
+        let doc = {
+            let _guard = self.locks[&p.paths().id]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            converter::export_provider_chat(p.as_ref(), cid, include_tools)?
+        };
+        let (bytes, stats, filename) =
+            converter::pack_exported_doc(&doc, p.paths(), cid, preset, include_tools)?;
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut cache = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut cache);
         cache.insert(
             token.clone(),
             CachedPack {
-                bytes,
+                bytes: Arc::new(bytes),
                 filename: filename.clone(),
                 created: Instant::now(),
             },
@@ -1076,11 +1210,14 @@ impl Service {
 
     pub fn save_export(&self, token: &str, path: &Path) -> Result<()> {
         let _active = self.active_operation();
-        let cache = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
-        let data = cache
-            .get(token)
-            .context("Экспорт устарел. Экспортируйте диалог ещё раз.")?;
-        storage::atomic_write(path, &data.bytes)
+        let bytes = {
+            let cache = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .get(token)
+                .map(|v| Arc::clone(&v.bytes))
+                .context("Экспорт устарел. Экспортируйте диалог ещё раз.")?
+        };
+        storage::atomic_write(path, &bytes)
     }
 
     pub fn export_filename(&self, token: &str) -> Result<String> {
@@ -1106,7 +1243,7 @@ impl Service {
         cache.insert(
             token.clone(),
             CachedPack {
-                bytes,
+                bytes: Arc::new(bytes),
                 filename: String::new(),
                 created: Instant::now(),
             },
@@ -1124,14 +1261,19 @@ impl Service {
         let _active = self.active_operation();
         let p = self.provider(target)?;
         p.assert_writable(None)?;
+        let bytes = {
+            let cache = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .get(token)
+                .map(|v| Arc::clone(&v.bytes))
+                .context("Файл импорта устарел. Выберите его ещё раз.")?
+        };
+        let doc = pack::unpack_chat(&bytes)?;
+        drop(bytes);
         let _guard = self.locks[target].lock().unwrap_or_else(|e| e.into_inner());
         p.assert_writable(None)?;
-        let cache = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-        let item = cache
-            .get(token)
-            .context("Файл импорта устарел. Выберите его ещё раз.")?;
-        let result = converter::import_k1tty_bytes(
-            &item.bytes,
+        let result = converter::import_unpacked_doc(
+            &doc,
             p.as_ref(),
             title.filter(|s| !s.trim().is_empty()),
             include_tools,
@@ -1142,10 +1284,17 @@ impl Service {
         Ok(json!({"ok":true,"result":result}))
     }
 
+    pub fn evict_upload(&self, token: &str) {
+        self.uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+    }
+
     pub fn start_watcher(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         thread::spawn(move || {
-            let mut previous = process::ProcessMap::new();
+            let mut previous = process::snapshot();
             let mut previous_lock = None;
             let mut previous_view: Option<(String, String)> = None;
             let mut tick: u64 = 0;
@@ -1155,21 +1304,44 @@ impl Service {
                 let Some(service) = weak.upgrade() else {
                     break;
                 };
+                if service.active_jobs() > 0 {
+                    continue;
+                }
                 let current = process::snapshot_force(true);
                 let procs_changed = current != previous;
                 if procs_changed {
                     let mut states = Map::new();
+                    let mut deferred = false;
                     for (id, p) in &service.providers {
                         if current.get(id) != previous.get(id) {
+                            let Some(lock) = service.locks.get(id) else {
+                                continue;
+                            };
+                            let Ok(_guard) = lock.try_lock() else {
+                                deferred = true;
+                                continue;
+                            };
                             if let Ok(s) = p.call("state", &json!({}), &service.context()) {
                                 states.insert(id.clone(), s);
+                                match current.get(id) {
+                                    Some(val) => {
+                                        previous.insert(id.clone(), val.clone());
+                                    }
+                                    None => {
+                                        previous.remove(id);
+                                    }
+                                }
+                            } else {
+                                deferred = true;
                             }
                         }
                     }
                     if !states.is_empty() {
                         (service.emit)(json!({"type":"procs","providers":states}));
                     }
-                    previous = current;
+                    if !deferred {
+                        previous = current;
+                    }
                 }
                 if service.active_jobs() > 0 {
                     continue;
@@ -1315,12 +1487,28 @@ fn context_stats_scan(
     if aborted || !is_live() {
         return Ok(None);
     }
+    let missing_keys: Vec<&str> = top5
+        .iter()
+        .filter(|row| row.preview.is_none())
+        .map(|row| row.key.as_str())
+        .collect();
+    let fetched = if missing_keys.is_empty() {
+        HashMap::new()
+    } else {
+        match p.read_entry_texts(cid, &missing_keys) {
+            Ok(map) => map,
+            Err(_) => return Ok(None),
+        }
+    };
+    if !is_live() {
+        return Ok(None);
+    }
     let mut heaviest = Vec::with_capacity(top5.len());
     for row in top5 {
         let preview = match row.preview {
             Some(preview) => preview,
-            None => match p.read_entry_text(cid, &row.key) {
-                Ok(Some(text)) if text.len() == row.bytes => collapse_preview(&text, 110),
+            None => match fetched.get(&row.key) {
+                Some(text) if text.len() == row.bytes => collapse_preview(text, 110),
                 _ => return Ok(None),
             },
         };
@@ -1976,5 +2164,98 @@ mod tests {
         assert!(deep.ends_with('…'));
         assert!(deep.contains("TAIL_NEEDLE_XYZ"));
         assert!(deep.chars().count() < 160);
+    }
+
+    #[test]
+    fn search_all_watermark_keeps_newest_limit_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::isolated(dir.path());
+        let proj = paths
+            .providers
+            .iter()
+            .find(|p| p.id == "claude")
+            .unwrap()
+            .root
+            .join("projects")
+            .join("watermark-proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let pad_text = "filler content without target ".repeat(200);
+        for i in 0u64..16 {
+            let cid = format!("sess-{i:02}");
+            let session = proj.join(format!("{cid}.jsonl"));
+            let mut lines = Vec::new();
+            if i >= 12 {
+                for j in 0..80 {
+                    let row = json!({
+                        "type": "user",
+                        "uuid": format!("u-{i}-{j}"),
+                        "parentUuid": Value::Null,
+                        "timestamp": "2026-04-01T10:00:00Z",
+                        "message": {"role": "user", "content": pad_text}
+                    });
+                    lines.push(serde_json::to_string(&row).unwrap());
+                }
+            }
+            let needle_row = json!({
+                "type": "assistant",
+                "uuid": format!("hit-{i}"),
+                "parentUuid": Value::Null,
+                "timestamp": "2026-04-01T10:05:00Z",
+                "message": {"role": "assistant", "content": format!("Contains watermark_needle_99 in {cid}")}
+            });
+            lines.push(serde_json::to_string(&needle_row).unwrap());
+            let body = lines.join("\n") + "\n";
+            fs::write(&session, body).unwrap();
+            let f = fs::File::options().write(true).open(&session).unwrap();
+            f.set_modified(base + Duration::from_secs(i * 60)).unwrap();
+        }
+
+        let svc = Service::new(paths, Arc::new(|_| {})).unwrap();
+        for _ in 0..5 {
+            let res = svc
+                .rpc(
+                    "search_all",
+                    Some("claude"),
+                    json!({"query": "watermark_needle_99", "limit": 4}),
+                )
+                .unwrap();
+            let ids: Vec<&str> = res["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["cid"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, vec!["sess-15", "sess-14", "sess-13", "sess-12"]);
+        }
+    }
+
+    #[test]
+    fn evict_upload_frees_token_and_arc_guard_releases_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::new(AppPaths::isolated(dir.path()), Arc::new(|_| {})).unwrap();
+        let doc = json!({
+            "meta": {"source_provider": "claude", "title": "Evict Test", "directory": ""},
+            "entries": [
+                {"kind": "user", "text": "hello", "ts": "2026-04-01T10:00:00Z"},
+                {"kind": "assistant", "text": "world", "ts": "2026-04-01T10:00:01Z"}
+            ]
+        });
+        let (packed, _) = pack::pack_chat(&doc, "fast", true).unwrap();
+        let inspected = svc.inspect_pack(packed).unwrap();
+        let token = inspected["token"].as_str().unwrap().to_owned();
+        svc.import_pack(&token, "claude", None, true).unwrap();
+        svc.evict_upload(&token);
+        assert!(svc.import_pack(&token, "codex", None, true).is_err());
+
+        svc.active_jobs.fetch_add(1, Ordering::SeqCst);
+        let guard = ActiveJobArcGuard(svc.clone());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = guard;
+            panic!("simulated emit panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(svc.active_jobs(), 0);
     }
 }

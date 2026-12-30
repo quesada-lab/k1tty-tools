@@ -62,7 +62,15 @@ pub(super) fn clean_tool_name(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("Tool: "))
         .unwrap_or(trimmed)
         .trim();
-    if stripped.is_empty() {
+    let low = stripped.to_lowercase();
+    if stripped.is_empty()
+        || low == "вывод"
+        || low == "tool_result"
+        || low.starts_with("toolu_")
+        || low.starts_with("call_")
+        || low.starts_with("fc_")
+        || low.starts_with("ctc_")
+    {
         "tool".to_owned()
     } else {
         stripped.to_owned()
@@ -145,8 +153,7 @@ pub(super) fn classify_tool(
                 | "exec_command"
                 | "run_command"
                 | "terminal"
-        ) && !trimmed.is_empty()
-        {
+        ) {
             if let Some(map) = obj {
                 if let Some(cmd) = pick_str(map, &["command", "CommandLine", "cmd"]) {
                     return CanonicalTool::Shell {
@@ -155,10 +162,6 @@ pub(super) fn classify_tool(
                     };
                 }
             }
-            return CanonicalTool::Shell {
-                command: trimmed.to_owned(),
-                description: None,
-            };
         }
         return CanonicalTool::Generic {
             name: raw_name.to_owned(),
@@ -484,5 +487,67 @@ pub(super) fn shell_quote(arg: &str) -> String {
         arg.to_owned()
     } else {
         format!("\"{}\"", arg.replace('"', "\\\""))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_shell_output_does_not_stuff_stdout_into_command() {
+        let huge_stdout = "output line\n".repeat(4000);
+        match classify_tool("bash", &huge_stdout, true) {
+            CanonicalTool::Generic { name, args } => {
+                assert_eq!(name, "bash");
+                assert_eq!(args, json!({}));
+            }
+            other => panic!("expected Generic, got {other:?}"),
+        }
+        match classify_tool(
+            "run_command",
+            "{\"status\":\"ok\",\"stdout\":\"hello\"}",
+            true,
+        ) {
+            CanonicalTool::Generic { name, args } => {
+                assert_eq!(name, "run_command");
+                assert_eq!(args, json!({}));
+            }
+            other => panic!("expected Generic for json without command key, got {other:?}"),
+        }
+        match classify_tool(
+            "bash",
+            "{\"command\":\"ls -la\",\"description\":\"list\"}",
+            true,
+        ) {
+            CanonicalTool::Shell {
+                command,
+                description,
+            } => {
+                assert_eq!(command, "ls -la");
+                assert_eq!(description.as_deref(), Some("list"));
+            }
+            other => panic!("expected Shell for explicit command json, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clean_tool_name_normalizes_opaque_ids_and_output_labels() {
+        for raw in [
+            "toolu_01abc",
+            "call_123xyz",
+            "fc_999",
+            "ctc_abc",
+            "вывод",
+            "Вывод",
+            "tool_result",
+            "TOOL_RESULT",
+            "Вывод инструмента: toolu_01abc",
+            "   ",
+        ] {
+            assert_eq!(clean_tool_name(raw), "tool", "raw={raw}");
+        }
+        assert_eq!(clean_tool_name("Инструмент: read_file"), "read_file");
+        assert_eq!(clean_tool_name("Команда: bash"), "bash");
     }
 }

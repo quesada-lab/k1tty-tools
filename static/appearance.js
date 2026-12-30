@@ -759,6 +759,7 @@
     const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
     input.style.setProperty("--range-pct", pct.toFixed(2) + "%");
   }
+  let lastSegKey = "";
   function syncControls(force = false) {
     if (!dialog || (!force && !dialog.open)) return;
     const p = palette();
@@ -800,7 +801,13 @@
       drawPicker();
     }
     syncSaveNote();
-    if (dialog.open) raf(() => syncAllSegs(false));
+    const segKey = `${language}|${settings.primaryStyle}|${settings.density}|${settings.readingWidth}|${settings.motion}`;
+    if (dialog.open && (force || segKey !== lastSegKey)) {
+      lastSegKey = segKey;
+      raf(() => syncAllSegs(false));
+    } else if (force) {
+      lastSegKey = segKey;
+    }
   }
   function radio(name, value, text) { return `<label class="appearance-choice"><input type="radio" name="appearance-${name}" data-pref="${name}" value="${value}"><span data-appearance-text="${text || value}"></span></label>`; }
   function seg(content, extra = "") { return `<div class="appearance-options${extra ? " " + extra : ""}" data-seg-group><span class="appearance-seg-thumb" aria-hidden="true"></span>${content}</div>`; }
@@ -854,7 +861,7 @@
     const channels = rgb(value);
     picker.querySelectorAll("[data-picker-channel]").forEach((input, index) => { if (document.activeElement !== input && input.value !== String(channels[index])) input.value = String(channels[index]); });
     picker.querySelectorAll("[data-picker-swatch]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.pickerSwatch === value)));
-    picker.querySelector("[data-picker-previous]").title = t("previousColor") + " · " + previous.toUpperCase();
+    picker.querySelector("[data-picker-previous]").title = t("previousColor") + " · " + (pickerState.previousEmpty ? t("tintNone") : previous.toUpperCase());
   }
   function previewPicker(value, retainHsv = false) {
     if (!pickerState) return;
@@ -905,7 +912,8 @@
     if (![...colorKeys, "accent", "surfaceTint"].includes(key)) return;
     const p = palette();
     const value = key === "surfaceTint" ? (settings.surfaceTint || p.accent) : p[key];
-    pickerState = { key, value, previous: value, hsv: toHsv(value), opener: button };
+    const previousEmpty = key === "surfaceTint" && !settings.surfaceTint;
+    pickerState = { key, value, previous: value, previousEmpty, hsv: toHsv(value), opener: button };
     button.setAttribute("aria-expanded", "true");
     picker.hidden = false;
     picker.querySelectorAll("[aria-invalid]").forEach(input => input.removeAttribute("aria-invalid"));
@@ -1154,7 +1162,18 @@
       if (event.target.closest("[data-picker-close]")) { closePicker(); return; }
       const swatch = event.target.closest("[data-picker-swatch]");
       if (swatch) { previewPicker(swatch.dataset.pickerSwatch); settlePreview(); }
-      else if (event.target.closest("[data-picker-previous]")) { previewPicker(pickerState.previous); settlePreview(); }
+      else if (event.target.closest("[data-picker-previous]")) {
+        if (pickerState.previousEmpty) {
+          settlePreview();
+          pickerState.value = pickerState.previous;
+          pickerState.hsv = toHsv(pickerState.previous);
+          update({ surfaceTint: "", customColors: {} });
+          drawPicker();
+        } else {
+          previewPicker(pickerState.previous);
+          settlePreview();
+        }
+      }
     });
     dialog.addEventListener("close", () => {
       dialog.classList.remove("is-closing");
@@ -1168,6 +1187,7 @@
     if (shellInitialized) return;
     shellInitialized = true;
     labelButton();
+    syncCatDecor();
     document.getElementById("appearanceBtn")?.addEventListener("click", () => open());
     if (typeof MutationObserver !== "undefined") {
       new MutationObserver(() => setLanguage(root.lang)).observe(root, { attributes: true, attributeFilter: ["lang"] });

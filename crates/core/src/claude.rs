@@ -16,24 +16,32 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::UNIX_EPOCH,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const PAGE_BYTE_BUDGET: usize = 2 * 1024 * 1024;
 const PARTIAL_TAIL_MIN_FILE: u64 = 8 * 1024 * 1024;
 const PARTIAL_TAIL_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const TAIL_IN_MEM_LIMIT: u64 = 32 * 1024 * 1024;
+const DESKTOP_DIRS_TTL: Duration = Duration::from_secs(5);
 
 type DesktopCacheEntry = (u64, u128, Option<(String, String, String, Option<String>)>);
+type StringMap = HashMap<String, String>;
+type FileSigMap = HashMap<PathBuf, (u64, u128)>;
+type CustomTitleCacheEntry = (u64, u128, Option<String>);
+type ProjectScan = (Vec<(PathBuf, u64, u128, f64)>, FileSigMap, FileSigMap);
+type ClaudeBackupProbe = (PathBuf, Value, bool, Option<PathBuf>, u64);
 
 pub struct ClaudeProvider {
     paths: ProviderPaths,
     path_cache: Mutex<HashMap<String, PathBuf>>,
-    title_cache: Mutex<HashMap<PathBuf, (u64, u128, String, String)>>,
-    history_cache: Mutex<Option<(u64, u128, HashMap<String, String>)>>,
+    title_cache: Mutex<HashMap<PathBuf, (u64, u128, Option<String>, String)>>,
+    history_cache: Mutex<Option<(u64, u128, Arc<StringMap>)>>,
     desktop_cache: Mutex<HashMap<PathBuf, DesktopCacheEntry>>,
+    desktop_dirs_cache: Mutex<Option<(Instant, Vec<PathBuf>)>>,
     subagent_meta_cache: Mutex<HashMap<PathBuf, (u64, u128, String, String)>>,
+    custom_title_cache: Mutex<HashMap<PathBuf, CustomTitleCacheEntry>>,
 }
 impl ClaudeProvider {
     pub fn new(paths: ProviderPaths) -> Self {
@@ -43,7 +51,9 @@ impl ClaudeProvider {
             title_cache: Mutex::new(HashMap::new()),
             history_cache: Mutex::new(None),
             desktop_cache: Mutex::new(HashMap::new()),
+            desktop_dirs_cache: Mutex::new(None),
             subagent_meta_cache: Mutex::new(HashMap::new()),
+            custom_title_cache: Mutex::new(HashMap::new()),
         }
     }
     fn invalidate_paths(&self, cid: Option<&str>) {
@@ -52,6 +62,10 @@ impl ClaudeProvider {
             cache.remove(cid);
         } else {
             cache.clear();
+            *self
+                .desktop_dirs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     fn projects(&self) -> PathBuf {
@@ -70,11 +84,11 @@ impl ClaudeProvider {
             .to_lowercase();
         n == "sandbox" || n == "claude_sandbox" || n.contains("test")
     }
-    fn scan_projects(&self) -> (Vec<PathBuf>, HashSet<PathBuf>, HashSet<PathBuf>) {
+    fn scan_projects(&self) -> ProjectScan {
         let projects = self.projects();
         let mut files = Vec::new();
-        let mut custom_titles = HashSet::new();
-        let mut subagent_metas = HashSet::new();
+        let mut custom_titles = HashMap::new();
+        let mut subagent_metas = HashMap::new();
         for entry in walkdir::WalkDir::new(&projects)
             .follow_links(false)
             .into_iter()
@@ -83,27 +97,71 @@ impl ClaudeProvider {
             if !entry.file_type().is_file() {
                 continue;
             }
-            let p = entry.into_path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            let Some(name) = entry.file_name().to_str() else {
                 continue;
             };
             if name == "custom-title.json" {
-                custom_titles.insert(p);
+                let sig = entry
+                    .metadata()
+                    .ok()
+                    .map(|m| {
+                        let nanos = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        (m.len(), nanos)
+                    })
+                    .unwrap_or((0, 0));
+                custom_titles.insert(entry.into_path(), sig);
             } else if name.ends_with(".meta.json") {
-                subagent_metas.insert(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                let sig = entry
+                    .metadata()
+                    .ok()
+                    .map(|m| {
+                        let nanos = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        (m.len(), nanos)
+                    })
+                    .unwrap_or((0, 0));
+                subagent_metas.insert(entry.into_path(), sig);
+            } else if name.ends_with(".jsonl")
                 && !name.starts_with('.')
                 && !name.contains(".tmp.")
-                && !(name == "journal.jsonl" && subagent_info(&projects, &p).is_some())
+                && !(name == "journal.jsonl" && subagent_info(&projects, entry.path()).is_some())
             {
-                files.push(p);
+                let (file_len, mtime_nanos, ts) = entry
+                    .metadata()
+                    .ok()
+                    .map(|m| {
+                        let dur = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                        (
+                            m.len(),
+                            dur.map(|d| d.as_nanos()).unwrap_or(0),
+                            dur.map(|d| d.as_secs_f64()).unwrap_or(0.),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0.));
+                files.push((entry.into_path(), file_len, mtime_nanos, ts));
             }
         }
-        files.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
         (files, custom_titles, subagent_metas)
     }
     fn files(&self) -> Vec<PathBuf> {
-        self.scan_projects().0
+        self.scan_projects()
+            .0
+            .into_iter()
+            .map(|(p, _, _, _)| p)
+            .collect()
     }
     fn session(&self, cid: &str) -> Result<PathBuf> {
         j::valid_id(cid)?;
@@ -162,7 +220,18 @@ impl ClaudeProvider {
         }
         Ok(None)
     }
-    fn desktop_session_files(&self) -> Vec<PathBuf> {
+    fn desktop_session_dirs(&self) -> Vec<PathBuf> {
+        {
+            let guard = self
+                .desktop_dirs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((at, dirs)) = guard.as_ref() {
+                if at.elapsed() < DESKTOP_DIRS_TTL && dirs.iter().all(|d| d.is_dir()) {
+                    return dirs.clone();
+                }
+            }
+        }
         let mut roots = Vec::new();
         if self.test_mode() {
             let local_test = self.paths.root.join("claude-code-sessions");
@@ -179,13 +248,81 @@ impl ClaudeProvider {
                 home.join(".config").join("Claude"),
             ]);
         }
-        let mut out = Vec::new();
+        let mut discovered = Vec::new();
         for root in roots {
             if !root.is_dir() {
                 continue;
             }
+            if root.file_name().and_then(|n| n.to_str()) == Some("claude-code-sessions") {
+                if !discovered.contains(&root) {
+                    discovered.push(root);
+                }
+                continue;
+            }
             let direct = root.join("claude-code-sessions");
-            let walk_root = if direct.is_dir() { direct } else { root };
+            if direct.is_dir() {
+                if !discovered.contains(&direct) {
+                    discovered.push(direct);
+                }
+                continue;
+            }
+            let mut it = walkdir::WalkDir::new(&root)
+                .max_depth(4)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if !e.file_type().is_dir() {
+                        return false;
+                    }
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let name = e.file_name().to_str().unwrap_or("");
+                    !matches!(
+                        name,
+                        "Cache"
+                            | "Code Cache"
+                            | "GPUCache"
+                            | "DawnGraphiteCache"
+                            | "DawnWebGPUCache"
+                            | "IndexedDB"
+                            | "Local Storage"
+                            | "Session Storage"
+                            | "Service Worker"
+                            | "blob_storage"
+                            | "Dictionaries"
+                            | "Logs"
+                            | "logs"
+                            | "Crashpad"
+                            | "WebStorage"
+                            | "Shared Dictionary"
+                            | "Network"
+                            | "node_modules"
+                            | ".git"
+                    )
+                });
+            while let Some(Ok(entry)) = it.next() {
+                if entry.file_type().is_dir() && entry.file_name() == "claude-code-sessions" {
+                    let p = entry.into_path();
+                    if !discovered.contains(&p) {
+                        discovered.push(p);
+                    }
+                    it.skip_current_dir();
+                }
+            }
+        }
+        *self
+            .desktop_dirs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), discovered.clone()));
+        discovered
+    }
+    fn desktop_session_files(&self) -> Vec<(PathBuf, u64, u128)> {
+        let mut out = Vec::new();
+        for walk_root in self.desktop_session_dirs() {
+            if !walk_root.is_dir() {
+                continue;
+            }
             for entry in walkdir::WalkDir::new(&walk_root)
                 .max_depth(5)
                 .follow_links(false)
@@ -228,19 +365,72 @@ impl ClaudeProvider {
                 {
                     continue;
                 }
-                out.push(path.to_path_buf());
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let len = meta.len();
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.push((path.to_path_buf(), len, mtime_nanos));
             }
         }
         out
+    }
+    fn parse_desktop_session_cached(
+        &self,
+        path: &Path,
+        len: u64,
+        mtime_nanos: u128,
+    ) -> Option<(String, String, String, Option<String>)> {
+        let cached = self
+            .desktop_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .filter(|(l, m, _)| *l == len && *m == mtime_nanos)
+            .map(|(_, _, val)| val.clone());
+        if let Some(val) = cached {
+            return val;
+        }
+        let val = j::load_json(path).ok().and_then(|v| {
+            let cli = j::s(&v, "cliSessionId").trim().to_owned();
+            if cli.is_empty() {
+                return None;
+            }
+            let local = j::s(&v, "sessionId").trim().to_owned();
+            let title = j::s(&v, "title")
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let parent_local = Some(j::s(&v, "displayParentSessionId").trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    Some(j::s(&v["spawnedFrom"], "sessionId").trim()).filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned);
+            Some((local, cli, title, parent_local))
+        });
+        self.desktop_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), (len, mtime_nanos, val.clone()));
+        val
     }
     fn find_desktop_sessions(&self, cid: &str) -> Vec<PathBuf> {
         if self.test_mode() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for path in self.desktop_session_files() {
-            if let Ok(v) = j::load_json(&path) {
-                if j::s(&v, "cliSessionId") == cid {
+        for (path, len, mtime_nanos) in self.desktop_session_files() {
+            if let Some((_, cli, _, _)) = self.parse_desktop_session_cached(&path, len, mtime_nanos)
+            {
+                if cli == cid {
                     out.push(path);
                 }
             }
@@ -250,55 +440,10 @@ impl ClaudeProvider {
     fn load_desktop_tree(&self) -> HashMap<String, (String, Option<String>)> {
         let mut local_to_cli = HashMap::<String, String>::new();
         let mut raw = Vec::<(String, String, Option<String>)>::new();
-        for path in self.desktop_session_files() {
-            let Ok(meta) = path.metadata() else {
-                continue;
-            };
-            let len = meta.len();
-            let mtime_nanos = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let cached = self
-                .desktop_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&path)
-                .filter(|(l, m, _)| *l == len && *m == mtime_nanos)
-                .map(|(_, _, val)| val.clone());
-            let parsed = if let Some(val) = cached {
-                val
-            } else {
-                let val = j::load_json(&path).ok().and_then(|v| {
-                    let cli = j::s(&v, "cliSessionId").trim().to_owned();
-                    if cli.is_empty() {
-                        return None;
-                    }
-                    let local = j::s(&v, "sessionId").trim().to_owned();
-                    let title = j::s(&v, "title")
-                        .trim()
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_owned();
-                    let parent_local = Some(j::s(&v, "displayParentSessionId").trim())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            Some(j::s(&v["spawnedFrom"], "sessionId").trim())
-                                .filter(|s| !s.is_empty())
-                        })
-                        .map(str::to_owned);
-                    Some((local, cli, title, parent_local))
-                });
-                self.desktop_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(path, (len, mtime_nanos, val.clone()));
-                val
-            };
-            if let Some((local, cli, title, parent_local)) = parsed {
+        for (path, len, mtime_nanos) in self.desktop_session_files() {
+            if let Some((local, cli, title, parent_local)) =
+                self.parse_desktop_session_cached(&path, len, mtime_nanos)
+            {
                 if !local.is_empty() {
                     local_to_cli.insert(local, cli.clone());
                 }
@@ -325,6 +470,10 @@ impl ClaudeProvider {
                     obj.insert("lastActivityAt".into(), json!(now_ms));
                     if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
                         let _ = crate::storage::atomic_write(&p, &bytes);
+                        self.desktop_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&p);
                     }
                 }
             }
@@ -343,13 +492,13 @@ impl ClaudeProvider {
         }
         warns
     }
-    fn cached_history_titles(&self) -> Result<HashMap<String, String>> {
+    fn cached_history_titles(&self) -> Result<Arc<HashMap<String, String>>> {
         let hist = self.history();
         let Ok(meta) = hist.metadata() else {
-            return Ok(HashMap::new());
+            return Ok(Arc::new(HashMap::new()));
         };
         if !meta.is_file() {
-            return Ok(HashMap::new());
+            return Ok(Arc::new(HashMap::new()));
         }
         let len = meta.len();
         let mtime_nanos = meta
@@ -365,7 +514,7 @@ impl ClaudeProvider {
             .as_ref()
         {
             if *l == len && *m == mtime_nanos {
-                return Ok(map.clone());
+                return Ok(Arc::clone(map));
             }
         }
         #[derive(serde::Deserialize)]
@@ -401,9 +550,38 @@ impl ClaudeProvider {
                 }
             }
         }
+        let titles = Arc::new(titles);
         *self.history_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((len, mtime_nanos, titles.clone()));
+            Some((len, mtime_nanos, Arc::clone(&titles)));
         Ok(titles)
+    }
+    fn cached_subagent_meta_with_sig(
+        &self,
+        path: &Path,
+        meta_path: &Path,
+        len: u64,
+        mtime_nanos: u128,
+    ) -> (String, String) {
+        if let Some(pair) = self
+            .subagent_meta_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(meta_path)
+            .and_then(|(l, m, d, t)| {
+                (*l == len && *m == mtime_nanos).then(|| (d.clone(), t.clone()))
+            })
+        {
+            return pair;
+        }
+        let pair = subagent_meta(path);
+        self.subagent_meta_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                meta_path.to_path_buf(),
+                (len, mtime_nanos, pair.0.clone(), pair.1.clone()),
+            );
+        pair
     }
     fn cached_subagent_meta(&self, path: &Path) -> (String, String) {
         let meta_path = path.with_extension("meta.json");
@@ -417,29 +595,36 @@ impl ClaudeProvider {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        if let Some(pair) = self
-            .subagent_meta_cache
+        self.cached_subagent_meta_with_sig(path, &meta_path, len, mtime_nanos)
+    }
+    fn cached_custom_title_with_sig(
+        &self,
+        path: &Path,
+        len: u64,
+        mtime_nanos: u128,
+    ) -> Option<String> {
+        if let Some(cached) = self
+            .custom_title_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&meta_path)
-            .and_then(|(l, m, d, t)| {
-                (*l == len && *m == mtime_nanos).then(|| (d.clone(), t.clone()))
-            })
+            .get(path)
+            .filter(|(l, m, _)| *l == len && *m == mtime_nanos)
+            .map(|(_, _, t)| t.clone())
         {
-            return pair;
+            return cached;
         }
-        let pair = subagent_meta(path);
-        self.subagent_meta_cache
+        let val = j::load_json(path)
+            .ok()
+            .map(|v| j::s(&v, "customTitle").to_string())
+            .filter(|t| !t.is_empty());
+        self.custom_title_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                meta_path,
-                (len, mtime_nanos, pair.0.clone(), pair.1.clone()),
-            );
-        pair
+            .insert(path.to_path_buf(), (len, mtime_nanos, val.clone()));
+        val
     }
     fn list(&self) -> Result<Vec<Value>> {
-        let (titles_res, (files, custom_titles, subagent_metas), desktop_tree) =
+        let (titles_res, (scanned, custom_titles, subagent_metas), desktop_tree) =
             std::thread::scope(|s| {
                 let h_titles = s.spawn(|| self.cached_history_titles());
                 let h_scan = s.spawn(|| self.scan_projects());
@@ -452,82 +637,96 @@ impl ClaudeProvider {
             });
         let titles = titles_res?;
         let projects = self.projects();
-        {
-            let mut cache = self.path_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for p in &files {
-                cache.insert(session_cid(&projects, p), p.clone());
+        let mut files = Vec::with_capacity(scanned.len());
+        let mut stats = Vec::with_capacity(scanned.len());
+        let mut cids = Vec::with_capacity(scanned.len());
+        let mut fresh_cache = HashMap::with_capacity(scanned.len());
+        for (p, file_len, mtime_nanos, ts) in scanned {
+            let cid = session_cid(&projects, &p);
+            fresh_cache.insert(cid.clone(), p.clone());
+            files.push(p);
+            stats.push((file_len, mtime_nanos, ts));
+            cids.push(cid);
+        }
+        *self.path_cache.lock().unwrap_or_else(|e| e.into_inner()) = fresh_cache;
+        let mut sub_infos: Vec<Option<(String, String)>> = Vec::with_capacity(files.len());
+        let mut known_titles: Vec<Option<String>> = Vec::with_capacity(files.len());
+        let mut known_meta: Vec<Option<(String, String)>> = Vec::with_capacity(files.len());
+        for (idx, p) in files.iter().enumerate() {
+            let info = subagent_info(&projects, p);
+            if info.is_some() {
+                let meta_path = p.with_extension("meta.json");
+                let pair = if let Some(&(len, nanos)) = subagent_metas.get(&meta_path) {
+                    self.cached_subagent_meta_with_sig(p, &meta_path, len, nanos)
+                } else {
+                    (String::new(), String::new())
+                };
+                let kt = (!pair.0.is_empty()).then(|| j::truncate(&pair.0, 100));
+                known_meta.push(Some(pair));
+                known_titles.push(kt);
+            } else {
+                let cid = &cids[idx];
+                let custom = p.parent().unwrap().join(cid).join("custom-title.json");
+                let custom_title = custom_titles.get(&custom).and_then(|&(len, nanos)| {
+                    self.cached_custom_title_with_sig(&custom, len, nanos)
+                });
+                let desktop_title = desktop_tree
+                    .get(cid)
+                    .map(|(t, _)| t.as_str())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| j::truncate(t, 100));
+                let kt = custom_title
+                    .or(desktop_title)
+                    .or_else(|| titles.get(cid).cloned());
+                known_meta.push(None);
+                known_titles.push(kt);
             }
+            sub_infos.push(info);
         }
-        let file_stats: Vec<Result<(u64, u128, f64)>> = if files.len() >= 16 {
-            j::parallel_for_each(&files, |p| {
-                let meta = p.metadata()?;
-                let file_len = meta.len();
-                let mtime_dur = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                let mtime_nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
-                let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
-                Ok((file_len, mtime_nanos, ts))
-            })
-        } else {
-            files
-                .iter()
-                .map(|p| {
-                    let meta = p.metadata()?;
-                    let file_len = meta.len();
-                    let mtime_dur = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                    let mtime_nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
-                    let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
-                    Ok((file_len, mtime_nanos, ts))
-                })
-                .collect()
-        };
-        let mut stats = Vec::with_capacity(files.len());
-        for res in file_stats {
-            stats.push(res?);
-        }
-        let mut title_pairs: Vec<Option<(String, String)>> = vec![None; files.len()];
-        let mut misses: Vec<usize> = Vec::new();
+        let mut title_pairs: Vec<Option<(Option<String>, String)>> = vec![None; files.len()];
+        let mut misses: Vec<(usize, bool)> = Vec::new();
         {
             let cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
             for (idx, p) in files.iter().enumerate() {
                 let (file_len, mtime_nanos, _) = stats[idx];
+                let need_title = known_titles[idx].is_none();
                 if let Some((l, m, t, c)) = cache.get(p) {
-                    if *l == file_len && *m == mtime_nanos {
+                    if *l == file_len && *m == mtime_nanos && (!need_title || t.is_some()) {
                         title_pairs[idx] = Some((t.clone(), c.clone()));
                         continue;
                     }
                 }
-                misses.push(idx);
+                misses.push((idx, need_title));
             }
         }
         if !misses.is_empty() {
             let extracted = if misses.len() >= 8 {
-                j::parallel_for_each(&misses, |&idx| (idx, extract_title(&files[idx])))
+                j::parallel_for_each(&misses, |&(idx, need_title)| {
+                    (idx, need_title, extract_title(&files[idx], need_title))
+                })
             } else {
                 misses
                     .iter()
-                    .map(|&idx| (idx, extract_title(&files[idx])))
+                    .map(|&(idx, need_title)| {
+                        (idx, need_title, extract_title(&files[idx], need_title))
+                    })
                     .collect()
             };
             let mut cache = self.title_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (idx, pair) in extracted {
+            for (idx, need_title, pair) in extracted {
                 let (file_len, mtime_nanos, _) = stats[idx];
+                let cached_title = need_title.then_some(pair.0);
                 cache.insert(
                     files[idx].clone(),
-                    (file_len, mtime_nanos, pair.0.clone(), pair.1.clone()),
+                    (file_len, mtime_nanos, cached_title.clone(), pair.1.clone()),
                 );
-                title_pairs[idx] = Some(pair);
+                title_pairs[idx] = Some((cached_title, pair.1));
             }
         }
         let mut main_indices = Vec::new();
         let mut sub_indices = Vec::new();
-        for (idx, p) in files.iter().enumerate() {
-            if let Some(info) = subagent_info(&projects, p) {
+        for (idx, info) in sub_infos.into_iter().enumerate() {
+            if let Some(info) = info {
                 sub_indices.push((idx, info));
             } else {
                 main_indices.push(idx);
@@ -544,31 +743,16 @@ impl ClaudeProvider {
             let p = &files[idx];
             let (file_len, _, ts) = stats[idx];
             let (file_title, cwd) = title_pairs[idx].take().unwrap_or_default();
-            let cid = session_cid(&projects, p);
+            let cid = cids[idx].clone();
             let slug = p
                 .parent()
                 .unwrap_or(Path::new(""))
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            let custom = p.parent().unwrap().join(&cid).join("custom-title.json");
-            let custom_title = if custom_titles.contains(&custom) {
-                j::load_json(&custom)
-                    .ok()
-                    .map(|v| j::s(&v, "customTitle").to_string())
-                    .filter(|t| !t.is_empty())
-            } else {
-                None
-            };
-            let desktop_title = desktop_tree
-                .get(&cid)
-                .map(|(t, _)| t.as_str())
-                .filter(|t| !t.is_empty())
-                .map(|t| j::truncate(t, 100));
-            let title = custom_title
-                .or(desktop_title)
-                .or_else(|| titles.get(&cid).cloned())
-                .or_else(|| (!file_title.is_empty()).then_some(file_title))
+            let title = known_titles[idx]
+                .take()
+                .or_else(|| file_title.filter(|t| !t.is_empty()))
                 .unwrap_or_else(|| format!("Сессия {}", j::truncate(&cid, 8)));
             parent_titles.insert(cid.clone(), title.clone());
             let project = if !cwd.is_empty() {
@@ -617,22 +801,17 @@ impl ClaudeProvider {
             let p = &files[idx];
             let (file_len, _, ts) = stats[idx];
             let (file_title, cwd) = title_pairs[idx].take().unwrap_or_default();
-            let cid = session_cid(&projects, p);
+            let cid = cids[idx].clone();
             let stem = p
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let meta_path = p.with_extension("meta.json");
-            let (meta_desc, agent_type) = if subagent_metas.contains(&meta_path) {
-                self.cached_subagent_meta(p)
-            } else {
-                (String::new(), String::new())
-            };
+            let (meta_desc, agent_type) = known_meta[idx].take().unwrap_or_default();
             let title = if !meta_desc.is_empty() {
                 j::truncate(&meta_desc, 100)
-            } else if !file_title.is_empty() {
-                file_title
+            } else if let Some(ft) = file_title.filter(|t| !t.is_empty()) {
+                ft
             } else {
                 format!("Субагент {}", j::truncate(&stem, 14))
             };
@@ -682,7 +861,7 @@ impl ClaudeProvider {
                 if !meta_desc.is_empty() {
                     return j::truncate(&meta_desc, 100);
                 }
-                let (file_title, _) = extract_title(&p);
+                let (file_title, _) = extract_title(&p, true);
                 if !file_title.is_empty() {
                     return file_title;
                 }
@@ -713,7 +892,7 @@ impl ClaudeProvider {
                     }
                 }
             }
-            let (file_title, _) = extract_title(&p);
+            let (file_title, _) = extract_title(&p, true);
             if !file_title.is_empty() {
                 return file_title;
             }
@@ -1032,11 +1211,21 @@ impl ClaudeProvider {
         if sub.is_dir() {
             copy_tree(&sub, &bdir.join("session-data"))?;
         }
+        if subagent_info(&self.projects(), path).is_some() {
+            let side_meta = path.with_extension("meta.json");
+            if side_meta.is_file() {
+                j::copy_checked(&side_meta, &bdir.join("subagent.meta.json"))?;
+            }
+        }
         let mut history_lines = None;
         if self.history().is_file() {
+            let cid_bytes = cid.as_bytes();
             let saved: Vec<_> = j::read_lines(&self.history())?
                 .into_iter()
-                .filter(|l| l.obj().is_ok_and(|v| j::s(&v, "sessionId") == cid))
+                .filter(|l| {
+                    contains_bytes(&l.raw, cid_bytes)
+                        && l.obj().is_ok_and(|v| j::s(&v, "sessionId") == cid)
+                })
                 .map(|l| {
                     String::from_utf8_lossy(&l.raw)
                         .trim_end_matches(['\r', '\n'])
@@ -1057,8 +1246,8 @@ impl ClaudeProvider {
             }));
         }
         drop(guard);
-        let (sha, line_count, file_size, moved) =
-            j::move_into_backup(path, &bdir.join(&file_name))?;
+        let backup_dst = bdir.join(&file_name);
+        let (sha, line_count, file_size, moved) = j::move_into_backup(path, &backup_dst)?;
         let mut meta = json!({"tid":cid,"tag":"delete_conv","created":bdir.file_name().unwrap().to_string_lossy(),"file_name":file_name,"project_slug":proj_slug,"relative_path":rel_path,"sha256":sha,"lines":line_count,"size":file_size});
         if moved {
             meta["moved"] = json!(true);
@@ -1069,7 +1258,12 @@ impl ClaudeProvider {
         if !desktop_saved.is_empty() {
             meta["desktop_sessions"] = json!(desktop_saved);
         }
-        j::save_json(&bdir.join("backup.meta.json"), &meta)?;
+        if let Err(err) = j::save_json(&bdir.join("backup.meta.json"), &meta) {
+            if moved {
+                let _ = fs::rename(&backup_dst, path);
+            }
+            return Err(err);
+        }
         Ok((bdir, moved))
     }
     fn backup_path(&self, path: &Path, cid: &str, tag: &str) -> Result<PathBuf> {
@@ -1286,8 +1480,11 @@ impl ClaudeProvider {
                     kind == "safety_classifier" || !text.trim().is_empty(),
                     "Введите текст уведомления."
                 );
+                let sub = subagent_info(&self.projects(), &path);
+                let is_sub = sub.is_some();
+                let real_session_id = sub.map(|(p, _)| p).unwrap_or_else(|| cid.to_string());
                 let (row, ending, needs_leading_nl) =
-                    make_system_notice_streaming(cid, &path, kind, text)?;
+                    make_system_notice_streaming(&real_session_id, &path, kind, text, is_sub)?;
                 let file_len = path.metadata()?.len();
                 let mut payload = Vec::new();
                 if needs_leading_nl {
@@ -1307,7 +1504,6 @@ impl ClaudeProvider {
                     None
                 };
                 ctx.phase("write");
-                Self::check_revision_path(&path, revision)?;
                 if let Err(error) = locked.append_bytes(&payload) {
                     let _ = locked.truncate_at(file_len);
                     return Err(error).with_context(|| {
@@ -1335,7 +1531,6 @@ impl ClaudeProvider {
                 let mut retained = HashSet::new();
                 let mut target_offsets = HashSet::new();
                 let mut first_notice_off: Option<u64> = None;
-                let mut pre_notice_has_refs = false;
                 let mut reader = BufReader::with_capacity(256 * 1024, File::open(&path)?);
                 let mut raw = Vec::new();
                 let mut off = 0u64;
@@ -1383,19 +1578,9 @@ impl ClaudeProvider {
                             }
                         }
                     } else if contains_bytes(&raw, b"\"uuid\"") {
-                        if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
-                            let id = j::s(&value, "uuid");
-                            if !id.is_empty() {
-                                retained.insert(id.to_owned());
-                            }
+                        if let Some(id) = extract_retained_uuid(&raw) {
+                            retained.insert(id);
                         }
-                    }
-                    if first_notice_off.is_none()
-                        && (contains_bytes(&raw, b"parentUuid")
-                            || contains_bytes(&raw, b"logicalParentUuid")
-                            || contains_bytes(&raw, b"leafUuid"))
-                    {
-                        pre_notice_has_refs = true;
                     }
                 }
                 if deleted_keys.is_empty() {
@@ -1409,13 +1594,17 @@ impl ClaudeProvider {
                 logical_removed.retain(|id, _| !retained.contains(id));
                 deleted_uuids.retain(|id| !retained.contains(id));
                 validate_removed_maps(&removed, &logical_removed)?;
-                let start_off = if pre_notice_has_refs
-                    && (!removed.is_empty() || !logical_removed.is_empty())
-                {
-                    0
-                } else {
-                    first_notice_off.unwrap_or(0)
-                };
+                let mut start_off = first_notice_off.unwrap_or(0);
+                if start_off > 0 && (!removed.is_empty() || !logical_removed.is_empty()) {
+                    let needles: Vec<&[u8]> = removed
+                        .keys()
+                        .chain(logical_removed.keys())
+                        .map(String::as_bytes)
+                        .collect();
+                    if head_references_any(&path, start_off, &needles) {
+                        start_off = 0;
+                    }
+                }
                 let file_len = path.metadata()?.len();
                 let tail_len = file_len.saturating_sub(start_off);
                 let mut tmp_file: Option<File> = None;
@@ -1453,7 +1642,6 @@ impl ClaudeProvider {
                     None
                 };
                 ctx.phase("write");
-                Self::check_revision_path(&path, revision)?;
                 let write_res = if let Some((_, ref new_tail)) = in_mem_tail {
                     locked.replace_tail_bytes(start_off, new_tail)
                 } else if let Some(ref mut tmp) = tmp_file {
@@ -1487,6 +1675,294 @@ impl ClaudeProvider {
             _ => bail!("Неизвестная операция уведомлений Claude: {op}"),
         }
     }
+    fn claude_tasks_info(&self, data: &Value) -> Result<Value> {
+        let cid = j::required(data, "cid")?;
+        let path = self.session(cid)?;
+        let revision = Self::revision_path(&path)?;
+        let is_sub = subagent_info(&self.projects(), &path).is_some();
+        let state = read_claude_tasks(&path, is_sub)?;
+        Self::check_revision_path(&path, &revision)?;
+        let lock = if path.metadata()?.permissions().readonly() {
+            Some("Файл сессии доступен только для чтения.".to_owned())
+        } else {
+            self.probe_lock_path(&path)?
+        };
+        Ok(json!({
+            "provider": "claude",
+            "cid": cid,
+            "revision": revision,
+            "items": state.items,
+            "has_plan": state.has_plan,
+            "can_update_latest": state.last_plan_offset.is_some(),
+            "source": state.source,
+            "writable": lock.is_none(),
+            "lock_reason": lock.unwrap_or_default()
+        }))
+    }
+    fn save_claude_tasks(&self, data: &Value, ctx: &OpContext) -> Result<Value> {
+        let cid = j::required(data, "cid")?;
+        let revision = j::required(data, "revision")?;
+        let raw_items = data["items"]
+            .as_array()
+            .context("Список задач должен быть массивом.")?;
+        ensure!(!raw_items.is_empty(), "Список задач не может быть пустым.");
+        ensure!(raw_items.len() <= 200, "Максимум 200 задач в списке.");
+        let mut items = Vec::with_capacity(raw_items.len());
+        for raw in raw_items {
+            let content = raw["content"].as_str().unwrap_or("").trim();
+            ensure!(!content.is_empty(), "Текст задачи не может быть пустым.");
+            let status = normalize_task_status(raw["status"].as_str().unwrap_or("pending"));
+            items.push(ClaudeTaskItem {
+                content: content.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+        let requested_mode = data["mode"].as_str().unwrap_or("append");
+        ensure!(
+            matches!(requested_mode, "append" | "update_latest"),
+            "Недопустимый режим сохранения задач: {requested_mode}"
+        );
+        self.assert_writable(Some(cid))?;
+        let path = self.session(cid)?;
+        ensure!(
+            !path.metadata()?.permissions().readonly(),
+            "Файл сессии доступен только для чтения: {}",
+            path.display()
+        );
+        let mut locked = j::LockedFile::open(&path, false)?;
+        Self::check_revision_path(&path, revision)?;
+        let is_sub = subagent_info(&self.projects(), &path).is_some();
+        let state = read_claude_tasks(&path, is_sub)?;
+        let items_json: Vec<Value> = items
+            .iter()
+            .map(|it| json!({"content": it.content, "status": it.status}))
+            .collect();
+        let file_len = path.metadata()?.len();
+        let (mode, backup) = if requested_mode == "update_latest" {
+            if let Some(off) = state.last_plan_offset {
+                let tail_len = file_len.saturating_sub(off);
+                let step_text = format!("Plan shown ({} steps).", items.len());
+                let mut tool_id = state.last_plan_tool_id.clone();
+                let mut in_mem_tail: Option<(Vec<u8>, Vec<u8>)> = None;
+                let mut tmp_file: Option<File> = None;
+                if tail_len <= PARTIAL_TAIL_MAX_BYTES {
+                    let mut f = File::open(&path)?;
+                    f.seek(SeekFrom::Start(off))?;
+                    let mut old_tail = Vec::with_capacity(tail_len as usize);
+                    f.read_to_end(&mut old_tail)?;
+                    let mut new_tail = Vec::with_capacity(old_tail.len() + 256);
+                    rewrite_plan_tail(
+                        std::io::Cursor::new(&old_tail),
+                        &mut new_tail,
+                        off,
+                        &items_json,
+                        &mut tool_id,
+                        &step_text,
+                    )?;
+                    in_mem_tail = Some((old_tail, new_tail));
+                } else {
+                    let mut f = File::open(&path)?;
+                    f.seek(SeekFrom::Start(off))?;
+                    let reader = BufReader::with_capacity(256 * 1024, f);
+                    let mut writer = BufWriter::with_capacity(256 * 1024, tempfile::tempfile()?);
+                    rewrite_plan_tail(
+                        reader,
+                        &mut writer,
+                        off,
+                        &items_json,
+                        &mut tool_id,
+                        &step_text,
+                    )?;
+                    writer.flush()?;
+                    tmp_file = Some(writer.into_inner().map_err(|e| e.into_error())?);
+                }
+                let backup = if ctx.auto_backup {
+                    ctx.phase("backup");
+                    let cached = in_mem_tail.as_ref().map(|(old, _)| old.as_slice());
+                    Some(self.backup_for_tail(
+                        &path,
+                        cid,
+                        "save_claude_tasks",
+                        off,
+                        file_len,
+                        cached,
+                    )?)
+                } else {
+                    None
+                };
+                ctx.phase("write");
+                let write_res = if let Some((_, ref new_tail)) = in_mem_tail {
+                    locked.replace_tail_bytes(off, new_tail)
+                } else if let Some(ref mut tmp) = tmp_file {
+                    locked.replace_tail_from_file(off, tmp).map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = write_res {
+                    if let Some((ref old_tail, _)) = in_mem_tail {
+                        let _ = locked.replace_tail_bytes(off, old_tail);
+                    } else {
+                        restore_locked_backup(&mut locked, &path, backup.as_ref());
+                    }
+                    return Err(error).with_context(|| {
+                        format!("Не удалось обновить план Claude: {}", path.display())
+                    });
+                }
+                drop(locked);
+                self.touch_desktop_sessions(cid);
+                ("update_latest", backup)
+            } else {
+                let backup = self.append_claude_plan_locked(
+                    &path,
+                    &mut locked,
+                    cid,
+                    file_len,
+                    state.has_plan,
+                    &items_json,
+                    ctx,
+                )?;
+                drop(locked);
+                self.touch_desktop_sessions(cid);
+                ("append", backup)
+            }
+        } else {
+            let backup = self.append_claude_plan_locked(
+                &path,
+                &mut locked,
+                cid,
+                file_len,
+                state.has_plan,
+                &items_json,
+                ctx,
+            )?;
+            drop(locked);
+            self.touch_desktop_sessions(cid);
+            ("append", backup)
+        };
+        let new_revision = Self::revision_path(&path)?;
+        ctx.phase("done");
+        Ok(json!({
+            "provider": "claude",
+            "cid": cid,
+            "revision": new_revision,
+            "mode": mode,
+            "count": items.len(),
+            "backup": backup,
+            "warns": []
+        }))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn append_claude_plan_locked(
+        &self,
+        path: &Path,
+        locked: &mut j::LockedFile,
+        cid: &str,
+        file_len: u64,
+        has_plan: bool,
+        items_json: &[Value],
+        ctx: &OpContext,
+    ) -> Result<Option<PathBuf>> {
+        let sub = subagent_info(&self.projects(), path);
+        let is_sub = sub.is_some();
+        let real_session_id = sub.map(|(p, _)| p).unwrap_or_else(|| cid.to_string());
+        let meta = collect_plan_tail_meta(path, is_sub)?;
+        let assistant_uuid = uuid::Uuid::new_v4().to_string();
+        let user_uuid = uuid::Uuid::new_v4().to_string();
+        let tool_use_id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+        let scope = if has_plan {
+            "continuation"
+        } else {
+            "first_task"
+        };
+        let ts = j::now();
+        let step_text = format!("Plan shown ({} steps).", items_json.len());
+        let plan_input = json!({"items": items_json, "scope": scope});
+
+        let mut assistant = Value::Object(meta.common.clone());
+        assistant["uuid"] = json!(assistant_uuid);
+        assistant["parentUuid"] = meta.parent.clone();
+        assistant["sessionId"] = json!(real_session_id);
+        assistant["timestamp"] = json!(ts);
+        assistant["isSidechain"] = json!(is_sub);
+        if let Some(ref aid) = meta.agent_id {
+            assistant["agentId"] = aid.clone();
+        }
+        assistant["type"] = json!("assistant");
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": tool_use_id,
+                "name": "mcp__ccd_turn__update_plan",
+                "input": plan_input
+            }]
+        });
+        if let Some(ref model) = meta.model {
+            assistant_msg["model"] = json!(model);
+        }
+        assistant["message"] = assistant_msg;
+        let mut wire_inputs = serde_json::Map::new();
+        wire_inputs.insert(tool_use_id.clone(), plan_input);
+        assistant["wireToolInputs"] = Value::Object(wire_inputs);
+
+        let mut user = Value::Object(meta.common);
+        user["uuid"] = json!(user_uuid);
+        user["parentUuid"] = json!(assistant_uuid);
+        user["sessionId"] = json!(real_session_id);
+        user["timestamp"] = json!(ts);
+        user["isSidechain"] = json!(is_sub);
+        if let Some(aid) = meta.agent_id {
+            user["agentId"] = aid;
+        }
+        user["type"] = json!("user");
+        user["sourceToolAssistantUUID"] = json!(assistant_uuid);
+        user["message"] = json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": [{
+                    "type": "text",
+                    "text": step_text
+                }]
+            }]
+        });
+        user["toolUseResult"] = json!([{
+            "type": "text",
+            "text": step_text
+        }]);
+
+        let mut payload = Vec::new();
+        if meta.needs_leading_nl {
+            payload.extend_from_slice(&meta.ending);
+        }
+        serde_json::to_writer(&mut payload, &assistant)?;
+        payload.extend_from_slice(&meta.ending);
+        serde_json::to_writer(&mut payload, &user)?;
+        payload.extend_from_slice(&meta.ending);
+
+        let backup = if ctx.auto_backup {
+            ctx.phase("backup");
+            Some(self.backup_for_tail(
+                path,
+                cid,
+                "save_claude_tasks",
+                file_len,
+                file_len,
+                Some(&[]),
+            )?)
+        } else {
+            None
+        };
+        ctx.phase("write");
+        if let Err(error) = locked.append_bytes(&payload) {
+            let _ = locked.truncate_at(file_len);
+            return Err(error).with_context(|| {
+                format!("Не удалось сохранить задачи Claude: {}", path.display())
+            });
+        }
+        Ok(backup)
+    }
     fn delete_batch(&self, data: &Value, ctx: &OpContext) -> Result<Value> {
         let cid = j::required(data, "cid")?;
         let raw_keys: Vec<String> = data["keys"]
@@ -1519,6 +1995,22 @@ impl ClaudeProvider {
             }
         }
         let file_len = path.metadata()?.len();
+        if !target_offsets.is_empty() {
+            let mut check_file = File::open(&path)?;
+            for &off in &target_offsets {
+                if off >= file_len {
+                    bail!("Ключ b{off} устарел (не граница строки).");
+                }
+                if off > 0 {
+                    check_file.seek(SeekFrom::Start(off - 1))?;
+                    let mut prev = [0u8; 1];
+                    check_file.read_exact(&mut prev)?;
+                    if prev[0] != b'\n' {
+                        bail!("Ключ b{off} устарел (не граница строки).");
+                    }
+                }
+            }
+        }
         if !target_uuids.is_empty() {
             let uuid_needles: Vec<&[u8]> = target_uuids.iter().map(String::as_bytes).collect();
             let mut reader = BufReader::with_capacity(256 * 1024, File::open(&path)?);
@@ -1600,11 +2092,8 @@ impl ClaudeProvider {
                         }
                     }
                 } else if contains_bytes(line_raw, b"\"uuid\"") {
-                    if let Ok(val) = serde_json::from_slice::<Value>(line_raw) {
-                        let id = j::s(&val, "uuid");
-                        if !id.is_empty() {
-                            retained.insert(id.to_owned());
-                        }
+                    if let Some(id) = extract_retained_uuid(line_raw) {
+                        retained.insert(id);
                     }
                 }
             }
@@ -1650,11 +2139,8 @@ impl ClaudeProvider {
                         }
                     }
                 } else if contains_bytes(&raw, b"\"uuid\"") {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-                        let id = j::s(&val, "uuid");
-                        if !id.is_empty() {
-                            retained.insert(id.to_owned());
-                        }
+                    if let Some(id) = extract_retained_uuid(&raw) {
+                        retained.insert(id);
                     }
                 }
             }
@@ -1665,7 +2151,6 @@ impl ClaudeProvider {
         removed.retain(|id, _| !retained.contains(id));
         logical_removed.retain(|id, _| !retained.contains(id));
         deleted_uuids.retain(|id| !retained.contains(id));
-        validate_removed_maps(&removed, &logical_removed)?;
 
         let mut start_off = min_off;
         if start_off > 0 && (!removed.is_empty() || !logical_removed.is_empty()) {
@@ -1673,8 +2158,28 @@ impl ClaudeProvider {
             if head_references_any(&path, start_off, &needles) {
                 start_off = 0;
                 preloaded_tail = None;
+                let mut head_reader = BufReader::with_capacity(256 * 1024, File::open(&path)?);
+                let mut head_raw = Vec::new();
+                let mut head_off = 0u64;
+                while head_off < min_off {
+                    head_raw.clear();
+                    let n = head_reader.read_until(b'\n', &mut head_raw)?;
+                    if n == 0 {
+                        break;
+                    }
+                    head_off += n as u64;
+                    if contains_bytes(&head_raw, b"\"uuid\"") {
+                        if let Some(id) = extract_retained_uuid(&head_raw) {
+                            retained.insert(id);
+                        }
+                    }
+                }
+                removed.retain(|id, _| !retained.contains(id));
+                logical_removed.retain(|id, _| !retained.contains(id));
+                deleted_uuids.retain(|id| !retained.contains(id));
             }
         }
+        validate_removed_maps(&removed, &logical_removed)?;
 
         let bdir = if ctx.auto_backup {
             ctx.phase("backup");
@@ -1868,6 +2373,66 @@ impl ClaudeProvider {
                 } else {
                     None
                 };
+                if let Some(id) = uuid.as_str().filter(|s| !s.is_empty()) {
+                    let id_bytes = id.as_bytes();
+                    let mut dup_retained = false;
+                    if let Some(ref tail) = cached_tail {
+                        let mut pos = 0usize;
+                        while pos < tail.len() {
+                            let end = tail[pos..]
+                                .iter()
+                                .position(|&b| b == b'\n')
+                                .map(|p| pos + p + 1)
+                                .unwrap_or(tail.len());
+                            let line_off = start_off + pos as u64;
+                            let line_raw = &tail[pos..end];
+                            pos = end;
+                            if line_off == off {
+                                continue;
+                            }
+                            if contains_bytes(line_raw, id_bytes)
+                                && contains_bytes(line_raw, b"\"uuid\"")
+                                && extract_retained_uuid(line_raw).as_deref() == Some(id)
+                            {
+                                dup_retained = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let mut f = File::open(&path)?;
+                        f.seek(SeekFrom::Start(start_off))?;
+                        let mut reader = BufReader::with_capacity(256 * 1024, f);
+                        let mut raw = Vec::new();
+                        let mut cur_off = start_off;
+                        loop {
+                            raw.clear();
+                            let n = reader.read_until(b'\n', &mut raw)?;
+                            if n == 0 {
+                                break;
+                            }
+                            let line_off = cur_off;
+                            cur_off += n as u64;
+                            if line_off == off {
+                                continue;
+                            }
+                            if contains_bytes(&raw, id_bytes)
+                                && contains_bytes(&raw, b"\"uuid\"")
+                                && extract_retained_uuid(&raw).as_deref() == Some(id)
+                            {
+                                dup_retained = true;
+                                break;
+                            }
+                        }
+                    }
+                    if dup_retained {
+                        removed.remove(id);
+                        logical_removed.remove(id);
+                        if cached_tail.is_none() && start_off == 0 && off > 0 {
+                            start_off = off;
+                        }
+                    }
+                }
+                validate_removed_maps(&removed, &logical_removed)?;
                 let bdir = if ctx.auto_backup {
                     ctx.phase("backup");
                     Some(self.backup_for_tail(
@@ -2042,17 +2607,25 @@ impl ClaudeProvider {
                 fs::remove_dir_all(sub)?;
             }
             if self.history().is_file() {
+                let cid_bytes = cid.as_bytes();
                 let lines = j::read_lines(&self.history())?;
                 let kept: Vec<_> = lines
                     .into_iter()
-                    .filter(|l| !l.obj().is_ok_and(|v| j::s(&v, "sessionId") == cid))
+                    .filter(|l| {
+                        !(contains_bytes(&l.raw, cid_bytes)
+                            && l.obj().is_ok_and(|v| j::s(&v, "sessionId") == cid))
+                    })
                     .collect();
                 j::atomic_write(&self.history(), &j::write_lines(&kept))?;
             }
         }
         if !self.test_mode() {
             for p in self.find_desktop_sessions(cid) {
-                let _ = fs::remove_file(p);
+                let _ = fs::remove_file(&p);
+                self.desktop_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&p);
             }
         }
         ctx.phase("done");
@@ -2062,11 +2635,10 @@ impl ClaudeProvider {
     }
     fn backup_file(&self, bdir: &Path, meta: &Value) -> Option<PathBuf> {
         let name = j::s(meta, "file_name");
-        if !name.is_empty() {
-            if let Ok(p) = j::safe_join(bdir, name) {
-                if p.is_file() {
-                    return Some(p);
-                }
+        if !name.is_empty() && j::valid_id(name).is_ok() {
+            let p = bdir.join(name);
+            if p.is_file() {
+                return Some(p);
             }
         }
         j::paths(bdir, "jsonl").into_iter().next()
@@ -2096,7 +2668,7 @@ impl ClaudeProvider {
             }
         }
         if let Some(src) = src {
-            let (t, _) = extract_title(src);
+            let (t, _) = extract_title(src, true);
             if !t.is_empty() {
                 return t;
             }
@@ -2111,41 +2683,86 @@ impl ClaudeProvider {
         let roots = if cid.is_empty() {
             j::dirs(&self.paths.backup_root)
         } else {
-            vec![self.paths.backup_root.join(cid)]
+            let single = self.paths.backup_root.join(cid);
+            if single.is_dir() {
+                vec![single]
+            } else {
+                Vec::new()
+            }
         };
-        let title_map: HashMap<String, String> = self
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                let id = j::s(&v, "id");
-                let title = j::s(&v, "title");
-                (!id.is_empty() && !title.is_empty()).then(|| (id.to_owned(), title.to_owned()))
+        if roots.is_empty() {
+            return Ok(
+                json!({"groups":[],"root":self.paths.backup_root,"total_count":0,"total_bytes":0}),
+            );
+        }
+        let title_map: Option<HashMap<String, String>> = if cid.is_empty() {
+            Some(
+                self.list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|v| {
+                        let id = j::s(&v, "id");
+                        let title = j::s(&v, "title");
+                        (!id.is_empty() && !title.is_empty())
+                            .then(|| (id.to_owned(), title.to_owned()))
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let group_ids: Vec<String> = roots
+            .iter()
+            .map(|dir| {
+                dir.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
             })
             .collect();
+        let mut flat: Vec<(usize, PathBuf)> = Vec::new();
+        for (gi, dir) in roots.iter().enumerate() {
+            for bdir in j::dirs(dir) {
+                flat.push((gi, bdir));
+            }
+        }
+        let probed = j::parallel_for_each(&flat, |&(gi, ref bdir)| {
+            let Ok(meta) = j::load_json(&bdir.join("backup.meta.json")) else {
+                return None;
+            };
+            let is_partial = meta["partial_tail"] == true;
+            let src = self.backup_file(bdir, &meta);
+            let sz = crate::storage::cached_backup_size(bdir);
+            Some((gi, bdir.clone(), meta, is_partial, src, sz))
+        });
+        let mut per_group: Vec<Vec<ClaudeBackupProbe>> = vec![Vec::new(); roots.len()];
+        for (gi, bdir, meta, is_partial, src, sz) in probed.into_iter().flatten() {
+            per_group[gi].push((bdir, meta, is_partial, src, sz));
+        }
         let mut groups = Vec::new();
         let mut count = 0;
         let mut size = 0;
-        for dir in roots {
-            let id = dir.file_name().unwrap_or_default().to_string_lossy();
-            let mut backups = Vec::new();
+        for (gi, items) in per_group.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let id = &group_ids[gi];
+            let mut backups = Vec::with_capacity(items.len());
             let mut title = String::new();
-            for bdir in j::dirs(&dir) {
-                let Ok(meta) = j::load_json(&bdir.join("backup.meta.json")) else {
-                    continue;
-                };
-                let src = self.backup_file(&bdir, &meta);
+            for (bdir, meta, is_partial, src, sz) in items {
                 if title.is_empty() {
-                    title = self.backup_title(&bdir, &id, src.as_deref(), Some(&title_map));
+                    title = self.backup_title(
+                        &bdir,
+                        id,
+                        (!is_partial).then_some(src.as_deref()).flatten(),
+                        title_map.as_ref(),
+                    );
                 }
-                let sz = crate::storage::cached_backup_size(&bdir);
                 count += 1;
                 size += sz;
-                backups.push(json!({"provider":"claude","cid":id,"dir":bdir,"name":bdir.file_name().unwrap_or_default().to_string_lossy(),"size":sz,"meta":meta,"restorable":true,"inspectable":src.is_some(),"reason":""}));
+                backups.push(json!({"provider":"claude","cid":id,"dir":bdir,"name":bdir.file_name().unwrap_or_default().to_string_lossy(),"size":sz,"meta":meta,"restorable":true,"inspectable":!is_partial && src.is_some(),"reason":""}));
             }
-            if !backups.is_empty() {
-                groups.push(json!({"provider":"claude","cid":id,"title":title,"backups":backups}));
-            }
+            groups.push(json!({"provider":"claude","cid":id,"title":title,"backups":backups}));
         }
         Ok(
             json!({"groups":groups,"root":self.paths.backup_root,"total_count":count,"total_bytes":size}),
@@ -2157,6 +2774,9 @@ impl ClaudeProvider {
             Path::new(j::required(data, "backup_dir")?),
         )?;
         let meta = j::load_json(&bdir.join("backup.meta.json")).unwrap_or(json!({}));
+        if meta["partial_tail"] == true {
+            bail!("В этой частичной резервной копии нет полного файла сессии для просмотра.");
+        }
         let src = self
             .backup_file(&bdir, &meta)
             .context("Файл JSONL отсутствует в резервной копии Claude.")?;
@@ -2196,7 +2816,8 @@ impl ClaudeProvider {
         } else {
             self.session(cid)?
         };
-        if target.file_stem().and_then(|n| n.to_str()) != Some(cid) {
+        let target_cid = session_cid(&self.projects(), &target);
+        if target_cid != cid && target.file_stem().and_then(|n| n.to_str()) != Some(cid) {
             bail!("Резервная копия относится к другой сессии.")
         };
         if meta["partial_tail"] == true {
@@ -2206,6 +2827,11 @@ impl ClaudeProvider {
             let original_size = meta["original_size"]
                 .as_u64()
                 .context("Отсутствует original_size в резервной копии")?;
+            let src_len = src.metadata()?.len();
+            ensure!(
+                tail_offset.checked_add(src_len) == Some(original_size),
+                "Размер восстановленного файла не совпадает с исходным."
+            );
             let expected_tail_sha = j::s(&meta, "tail_sha256");
             if expected_tail_sha.is_empty() || j::hash_file(&src)? != expected_tail_sha {
                 bail!("Контрольная сумма хвостовой резервной копии не совпадает")
@@ -2227,7 +2853,7 @@ impl ClaudeProvider {
             }
             let mut src_file = File::open(&src)?;
             let written = locked.replace_tail_from_file(tail_offset, &mut src_file)?;
-            if tail_offset + written != original_size {
+            if tail_offset.checked_add(written) != Some(original_size) {
                 bail!("Размер восстановленного файла не совпадает с исходным.");
             }
             self.invalidate_paths(None);
@@ -2268,6 +2894,12 @@ impl ClaudeProvider {
                 &bdir.join("session-data"),
                 &target.parent().unwrap().join(cid),
             )?;
+        }
+        if subagent_info(&self.projects(), &target).is_some() {
+            let saved_meta = bdir.join("subagent.meta.json");
+            if saved_meta.is_file() {
+                j::copy_checked(&saved_meta, &target.with_extension("meta.json"))?;
+            }
         }
         if let Some(saved) = meta["history_lines"].as_array() {
             let mut raw = fs::read_to_string(self.history()).unwrap_or_default();
@@ -2323,9 +2955,10 @@ impl ClaudeProvider {
         static REMINDER_RE: OnceLock<Regex> = OnceLock::new();
         let cid = j::required(data, "cid")?;
         let p = self.session(cid)?;
-        let (_, cwd) = extract_title(&p);
+        let (_, cwd) = extract_title(&p, false);
         let remove = REMINDER_RE
             .get_or_init(|| Regex::new(r"<system-reminder>[\s\S]*?</system-reminder>\s*").unwrap());
+        let include_tools = data["include_tools"] != false;
         let mut entries = Vec::new();
         let mut reader = BufReader::with_capacity(256 * 1024, File::open(&p)?);
         let mut raw = Vec::new();
@@ -2335,6 +2968,17 @@ impl ClaudeProvider {
             let n = reader.read_until(b'\n', &mut raw)?;
             if n == 0 {
                 break;
+            }
+            if !claude_raw_may_be_entry(&raw) {
+                offset += n as u64;
+                continue;
+            }
+            if !include_tools
+                && !claude_raw_may_be_dialogue(&raw)
+                && !contains_bytes(&raw, b"compact_boundary")
+            {
+                offset += n as u64;
+                continue;
             }
             if let Ok(obj) = serde_json::from_slice::<Value>(&raw) {
                 if let Some(it) = history_item(&obj, offset) {
@@ -2373,7 +3017,7 @@ impl ClaudeProvider {
             &j::strip_long_prefix(&cwd),
             p.metadata()?.len(),
             entries,
-            data["include_tools"] != false,
+            include_tools,
         ))
     }
     fn preview_slim(&self, data: &Value) -> Result<Value> {
@@ -2465,7 +3109,9 @@ impl ClaudeProvider {
         }
         let mut locked = j::LockedFile::open(&path, false)?;
         let original_len = path.metadata()?.len();
-        let mut relinks: HashMap<String, Value> = HashMap::new();
+        let mut removed: HashMap<String, Value> = HashMap::new();
+        let mut logical_removed: HashMap<String, Value> = HashMap::new();
+        let mut retained: HashSet<String> = HashSet::new();
         let mut thinking_removed = 0usize;
         let mut tools_trimmed = 0usize;
         let mut tmp1 = tempfile::tempfile()?;
@@ -2485,11 +3131,21 @@ impl ClaudeProvider {
                         || contains_bytes(&raw, b"\"redacted_thinking\"")))
                     || (trim_heavy_tools && contains_bytes(&raw, b"\"tool_result\""));
                 if !may_hit {
+                    if contains_bytes(&raw, b"\"uuid\"") {
+                        if let Some(id) = extract_retained_uuid(&raw) {
+                            retained.insert(id);
+                        }
+                    }
                     writer.write_all(&raw)?;
                     new_len += raw.len() as u64;
                     continue;
                 }
                 let Ok(mut obj) = serde_json::from_slice::<Value>(&raw) else {
+                    if contains_bytes(&raw, b"\"uuid\"") {
+                        if let Some(id) = extract_retained_uuid(&raw) {
+                            retained.insert(id);
+                        }
+                    }
                     writer.write_all(&raw)?;
                     new_len += raw.len() as u64;
                     continue;
@@ -2545,15 +3201,34 @@ impl ClaudeProvider {
                 }
                 if drop_line {
                     if let Some(id) = obj["uuid"].as_str().filter(|s| !s.is_empty()) {
-                        relinks.insert(id.to_owned(), obj["parentUuid"].clone());
+                        removed.insert(
+                            id.to_owned(),
+                            obj.get("parentUuid")
+                                .or_else(|| obj.get("logicalParentUuid"))
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
+                        logical_removed.insert(
+                            id.to_owned(),
+                            obj.get("logicalParentUuid")
+                                .or_else(|| obj.get("parentUuid"))
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        );
                     }
                 } else if modified {
+                    if let Some(id) = obj["uuid"].as_str().filter(|s| !s.is_empty()) {
+                        retained.insert(id.to_owned());
+                    }
                     let end = j::ending(&raw);
                     let mut out_line = serde_json::to_vec(&obj)?;
                     out_line.extend_from_slice(end);
                     writer.write_all(&out_line)?;
                     new_len += out_line.len() as u64;
                 } else {
+                    if let Some(id) = obj["uuid"].as_str().filter(|s| !s.is_empty()) {
+                        retained.insert(id.to_owned());
+                    }
                     writer.write_all(&raw)?;
                     new_len += raw.len() as u64;
                 }
@@ -2573,7 +3248,10 @@ impl ClaudeProvider {
                 "warns": []
             }));
         }
-        let mut final_tmp = if relinks.is_empty() {
+        removed.retain(|id, _| !retained.contains(id));
+        logical_removed.retain(|id, _| !retained.contains(id));
+        validate_removed_maps(&removed, &logical_removed)?;
+        let mut final_tmp = if removed.is_empty() && logical_removed.is_empty() {
             tmp1
         } else {
             tmp1.seek(SeekFrom::Start(0))?;
@@ -2589,37 +3267,13 @@ impl ClaudeProvider {
                     if n == 0 {
                         break;
                     }
-                    if contains_bytes(&raw, b"parentUuid") {
-                        if let Ok(mut row) = serde_json::from_slice::<Value>(&raw) {
-                            let mut changed_parent = false;
-                            if let Some(mut cur) = row.get("parentUuid").cloned() {
-                                let mut hops = 0;
-                                while hops < 32 {
-                                    let Some(cur_id) = cur.as_str() else {
-                                        break;
-                                    };
-                                    if let Some(next_parent) = relinks.get(cur_id) {
-                                        cur = next_parent.clone();
-                                        changed_parent = true;
-                                        hops += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if changed_parent {
-                                    row["parentUuid"] = cur;
-                                    let end = j::ending(&raw);
-                                    let mut out_line = serde_json::to_vec(&row)?;
-                                    out_line.extend_from_slice(end);
-                                    writer.write_all(&out_line)?;
-                                    new_len += out_line.len() as u64;
-                                    continue;
-                                }
-                            }
-                        }
+                    if let Some(updated) = relink_line_bytes(&raw, &removed, &logical_removed)? {
+                        writer.write_all(&updated)?;
+                        new_len += updated.len() as u64;
+                    } else {
+                        writer.write_all(&raw)?;
+                        new_len += raw.len() as u64;
                     }
-                    writer.write_all(&raw)?;
-                    new_len += raw.len() as u64;
                 }
                 writer.flush()?;
             }
@@ -2655,7 +3309,7 @@ impl ClaudeProvider {
         }))
     }
 }
-const CLAUDE_FIXED_TEXTS: [&str; 32] = [
+const CLAUDE_FIXED_TEXTS: [&str; 37] = [
     "Conversation compacted",
     "Результат инструмента",
     "Уведомление безопасности (Safety Classifier)",
@@ -2678,6 +3332,7 @@ const CLAUDE_FIXED_TEXTS: [&str; 32] = [
     "Ошибка API Claude",
     "Вы",
     "Claude",
+    "Tool",
     "Размышления (thinking)",
     "Компакция",
     "Информация Claude",
@@ -2688,10 +3343,7 @@ const CLAUDE_FIXED_TEXTS: [&str; 32] = [
     "Инструмент",
     "Ошибка",
     "Прочее",
-];
-const CLAUDE_LABEL_PARTS: [&str; 5] = [
     "Вывод (",
-    ")",
     "Команда: ",
     "Отчёт субагента (",
     "Сообщение агента (",
@@ -2943,15 +3595,15 @@ enum ClaudeFastSize {
     },
 }
 
-fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, usize)> {
+fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, usize, usize)> {
     match *raw.get(pos)? {
         b'"' => {
-            let (_, len) = j::raw_json_str_len(raw, pos)?;
-            Some((len, 1))
+            let (end, len) = j::raw_json_str_len(raw, pos)?;
+            Some((end, len, 1))
         }
         b'n' => {
             if raw.get(pos..pos + 4) == Some(b"null") {
-                Some((0, 0))
+                Some((pos + 4, 0, 0))
             } else {
                 None
             }
@@ -2961,7 +3613,7 @@ fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, 
             let mut bytes = 0usize;
             let mut parts = 0usize;
             if *raw.get(p)? == b']' {
-                return Some((0, 0));
+                return Some((p + 1, 0, 0));
             }
             loop {
                 match *raw.get(p)? {
@@ -2973,17 +3625,21 @@ fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, 
                     }
                     b'{' => {
                         let mut obj = j::RawObject::at(raw, p)?;
+                        let mut seen_text = false;
                         let mut text_len = None;
                         while let Some((k, v)) = obj.next_field()? {
                             if k == b"text" {
-                                if text_len.is_some() {
+                                if seen_text {
                                     return None;
                                 }
+                                seen_text = true;
                                 if raw.get(v) == Some(&b'"') {
-                                    let (_, len) = j::raw_json_str_len(raw, v)?;
+                                    let (end, len) = j::raw_json_str_len(raw, v)?;
                                     if len > 0 {
                                         text_len = Some(len);
                                     }
+                                    obj.set_pos(end);
+                                    continue;
                                 }
                             }
                             obj.skip(v)?;
@@ -2992,7 +3648,7 @@ fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, 
                             bytes += len;
                             parts += 1;
                         }
-                        p = j::raw_skip_value(raw, p)?;
+                        p = obj.end_pos();
                     }
                     _ => {
                         p = j::raw_skip_value(raw, p)?;
@@ -3001,7 +3657,7 @@ fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, 
                 p = j::raw_ws(raw, p);
                 match *raw.get(p)? {
                     b',' => p = j::raw_ws(raw, p + 1),
-                    b']' => return Some((bytes, parts)),
+                    b']' => return Some((p + 1, bytes, parts)),
                     _ => return None,
                 }
             }
@@ -3010,30 +3666,43 @@ fn claude_raw_tool_result_content_len(raw: &[u8], pos: usize) -> Option<(usize, 
     }
 }
 
-fn claude_raw_user_str_safe(raw: &[u8], pos: usize, check_trim: bool) -> Option<usize> {
+fn claude_raw_user_str_info(
+    raw: &[u8],
+    pos: usize,
+    check_trim: bool,
+) -> Option<(usize, Option<usize>)> {
     let (end, len) = j::raw_json_str_len(raw, pos)?;
     let inner = raw.get(pos + 1..end - 1)?;
     if inner.is_empty() {
-        return Some(0);
+        return Some((end, Some(0)));
     }
     let first = inner[0];
     if first == b'\\' || first == b'<' || first.is_ascii_whitespace() {
-        return None;
+        return Some((end, None));
     }
     if inner.starts_with(b"Your response above") {
-        return None;
+        return Some((end, None));
     }
     if check_trim {
         let last = *inner.last()?;
         if last == b'\\' || last.is_ascii_whitespace() {
-            return None;
+            return Some((end, None));
+        }
+        if inner.len() >= 2
+            && inner[inner.len() - 2] == b'\\'
+            && matches!(inner[inner.len() - 1], b'n' | b'r' | b't' | b'f' | b'b')
+        {
+            return Some((end, None));
+        }
+        if inner.len() >= 6 && &inner[inner.len() - 6..inner.len() - 4] == b"\\u" {
+            return Some((end, None));
         }
         if first >= 0x80 {
             let s = std::str::from_utf8(inner.get(..inner.len().min(4))?).ok();
             if s.and_then(|s| s.chars().next())
                 .is_none_or(char::is_whitespace)
             {
-                return None;
+                return Some((end, None));
             }
         }
         if last >= 0x80 {
@@ -3046,17 +3715,376 @@ fn claude_raw_user_str_safe(raw: &[u8], pos: usize, check_trim: bool) -> Option<
             if s.and_then(|s| s.chars().next_back())
                 .is_none_or(char::is_whitespace)
             {
-                return None;
+                return Some((end, None));
             }
         }
     }
-    Some(len)
+    Some((end, Some(len)))
+}
+
+#[cfg(test)]
+fn claude_raw_user_str_safe(raw: &[u8], pos: usize, check_trim: bool) -> Option<usize> {
+    claude_raw_user_str_info(raw, pos, check_trim).and_then(|(_, len)| len)
+}
+
+fn claude_fast_parse_assistant_msg(raw: &[u8], mp: usize) -> Option<(usize, ClaudeFastSize)> {
+    let mut msg = j::RawObject::at(raw, mp)?;
+    let mut seen_content = false;
+    let mut found: Option<ClaudeFastSize> = None;
+    while let Some((k, v)) = msg.next_field()? {
+        if k == b"content" {
+            if seen_content {
+                return None;
+            }
+            seen_content = true;
+            match *raw.get(v)? {
+                b'"' => {
+                    let (end, bytes) = j::raw_json_str_len(raw, v)?;
+                    found = Some(ClaudeFastSize::Entry {
+                        kind: "assistant",
+                        subtype: "reply",
+                        label: Cow::Borrowed("Claude"),
+                        bytes,
+                    });
+                    msg.set_pos(end);
+                    continue;
+                }
+                b'[' => {
+                    let mut p = j::raw_ws(raw, v + 1);
+                    if *raw.get(p)? == b']' {
+                        found = Some(ClaudeFastSize::Skip);
+                        msg.set_pos(p + 1);
+                        continue;
+                    }
+                    loop {
+                        if found.is_none() && *raw.get(p)? == b'{' {
+                            let mut blk = j::RawObject::at(raw, p)?;
+                            let mut bt: Option<&[u8]> = None;
+                            let mut seen_text = false;
+                            let mut text_val: Option<Option<usize>> = None;
+                            let mut seen_think = false;
+                            let mut think_val: Option<Option<usize>> = None;
+                            let mut name_str: Option<&[u8]> = None;
+                            let mut seen_input = false;
+                            let mut cmd_val: Option<usize> = None;
+                            while let Some((bk, bv)) = blk.next_field()? {
+                                match bk {
+                                    b"type" => {
+                                        if bt.is_some() {
+                                            return None;
+                                        }
+                                        let (end, s) = j::raw_plain_str_with_end(raw, bv)?;
+                                        bt = Some(s);
+                                        blk.set_pos(end);
+                                        continue;
+                                    }
+                                    b"text" => {
+                                        if seen_text {
+                                            return None;
+                                        }
+                                        seen_text = true;
+                                        if raw.get(bv) == Some(&b'"') {
+                                            let (end, len) = j::raw_json_str_len(raw, bv)?;
+                                            text_val = Some(Some(len));
+                                            blk.set_pos(end);
+                                            continue;
+                                        } else if raw.get(bv..bv + 4) == Some(b"null") {
+                                            text_val = Some(Some(0));
+                                            blk.set_pos(bv + 4);
+                                            continue;
+                                        } else {
+                                            text_val = Some(None);
+                                        }
+                                    }
+                                    b"thinking" => {
+                                        if seen_think {
+                                            return None;
+                                        }
+                                        seen_think = true;
+                                        if raw.get(bv) == Some(&b'"') {
+                                            let (end, len) = j::raw_json_str_len(raw, bv)?;
+                                            think_val = Some(Some(len));
+                                            blk.set_pos(end);
+                                            continue;
+                                        } else if raw.get(bv..bv + 4) == Some(b"null") {
+                                            think_val = Some(Some(0));
+                                            blk.set_pos(bv + 4);
+                                            continue;
+                                        } else {
+                                            think_val = Some(None);
+                                        }
+                                    }
+                                    b"name" => {
+                                        if name_str.is_some() {
+                                            return None;
+                                        }
+                                        let (end, s) = j::raw_plain_str_with_end(raw, bv)?;
+                                        name_str = Some(s);
+                                        blk.set_pos(end);
+                                        continue;
+                                    }
+                                    b"input" => {
+                                        if seen_input {
+                                            return None;
+                                        }
+                                        seen_input = true;
+                                        if raw.get(bv) == Some(&b'{') {
+                                            let mut inp = j::RawObject::at(raw, bv)?;
+                                            let mut seen_cmd = false;
+                                            while let Some((ik, iv)) = inp.next_field()? {
+                                                if ik == b"command" {
+                                                    if seen_cmd {
+                                                        return None;
+                                                    }
+                                                    seen_cmd = true;
+                                                    if raw.get(iv) == Some(&b'"') {
+                                                        let (end, len) =
+                                                            j::raw_json_str_len(raw, iv)?;
+                                                        cmd_val = Some(len);
+                                                        inp.set_pos(end);
+                                                        continue;
+                                                    }
+                                                }
+                                                inp.skip(iv)?;
+                                            }
+                                            blk.set_pos(inp.end_pos());
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                blk.skip(bv)?;
+                            }
+                            match bt {
+                                Some(b"text") => {
+                                    let bytes = match text_val {
+                                        None => 0,
+                                        Some(Some(b)) => b,
+                                        Some(None) => return None,
+                                    };
+                                    found = Some(ClaudeFastSize::Entry {
+                                        kind: "assistant",
+                                        subtype: "reply",
+                                        label: Cow::Borrowed("Claude"),
+                                        bytes,
+                                    });
+                                }
+                                Some(b"thinking") => {
+                                    let bytes = match think_val {
+                                        None => 0,
+                                        Some(Some(b)) => b,
+                                        Some(None) => return None,
+                                    };
+                                    found = Some(ClaudeFastSize::Entry {
+                                        kind: "tool",
+                                        subtype: "thinking",
+                                        label: Cow::Borrowed("Размышления (thinking)"),
+                                        bytes,
+                                    });
+                                }
+                                Some(b"tool_use") => {
+                                    let bytes = cmd_val?;
+                                    let name = name_str
+                                        .and_then(|s| std::str::from_utf8(s).ok())
+                                        .unwrap_or("Tool");
+                                    found = Some(ClaudeFastSize::Entry {
+                                        kind: "tool",
+                                        subtype: "tool_use",
+                                        label: Cow::Owned(format!("Команда: {name}")),
+                                        bytes,
+                                    });
+                                }
+                                _ => {}
+                            }
+                            p = blk.end_pos();
+                        } else {
+                            p = j::raw_skip_value(raw, p)?;
+                        }
+                        p = j::raw_ws(raw, p);
+                        match *raw.get(p)? {
+                            b',' => p = j::raw_ws(raw, p + 1),
+                            b']' => {
+                                msg.set_pos(p + 1);
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    found = Some(ClaudeFastSize::Skip);
+                }
+            }
+        }
+        msg.skip(v)?;
+    }
+    Some((msg.end_pos(), found.unwrap_or(ClaudeFastSize::Skip)))
+}
+
+enum ClaudeUserMsgFast<'a> {
+    ToolResult {
+        tool_id: Option<&'a [u8]>,
+        bytes: usize,
+    },
+    PlainText(Option<usize>),
+    Fallback,
+}
+
+fn claude_fast_parse_user_msg(raw: &[u8], mp: usize) -> Option<(usize, ClaudeUserMsgFast<'_>)> {
+    let mut msg = j::RawObject::at(raw, mp)?;
+    let mut seen_content = false;
+    let mut res = ClaudeUserMsgFast::Fallback;
+    while let Some((k, v)) = msg.next_field()? {
+        if k == b"content" {
+            if seen_content {
+                return None;
+            }
+            seen_content = true;
+            match *raw.get(v)? {
+                b'"' => {
+                    let (end, safe_len) = claude_raw_user_str_info(raw, v, false)?;
+                    res = ClaudeUserMsgFast::PlainText(safe_len);
+                    msg.set_pos(end);
+                    continue;
+                }
+                b'[' => {
+                    let mut p = j::raw_ws(raw, v + 1);
+                    if *raw.get(p)? == b']' {
+                        res = ClaudeUserMsgFast::PlainText(Some(0));
+                        msg.set_pos(p + 1);
+                        continue;
+                    }
+                    let mut found_tool_result = false;
+                    let mut tool_id: Option<&[u8]> = None;
+                    let mut tr_bytes = 0usize;
+                    let mut tr_parts = 0usize;
+                    let mut text_blocks = 0usize;
+                    let mut single_text_len: Option<usize> = None;
+                    let mut text_safe = true;
+                    loop {
+                        if *raw.get(p)? == b'{' {
+                            let mut blk = j::RawObject::at(raw, p)?;
+                            let mut bt: Option<&[u8]> = None;
+                            let mut tid: Option<&[u8]> = None;
+                            let mut bcontent_seen = false;
+                            let mut bcontent_res: Option<(usize, usize)> = None;
+                            let mut btext_seen = false;
+                            let mut btext_len: Option<usize> = None;
+                            while let Some((bk, bv)) = blk.next_field()? {
+                                match bk {
+                                    b"type" => {
+                                        if bt.is_some() {
+                                            return None;
+                                        }
+                                        let (end, s) = j::raw_plain_str_with_end(raw, bv)?;
+                                        bt = Some(s);
+                                        blk.set_pos(end);
+                                        continue;
+                                    }
+                                    b"tool_use_id" => {
+                                        if tid.is_some() {
+                                            return None;
+                                        }
+                                        let (end, s) = j::raw_plain_str_with_end(raw, bv)?;
+                                        tid = Some(s);
+                                        blk.set_pos(end);
+                                        continue;
+                                    }
+                                    b"content" => {
+                                        if bcontent_seen {
+                                            return None;
+                                        }
+                                        bcontent_seen = true;
+                                        if let Some((end, b, pts)) =
+                                            claude_raw_tool_result_content_len(raw, bv)
+                                        {
+                                            bcontent_res = Some((b, pts));
+                                            blk.set_pos(end);
+                                            continue;
+                                        }
+                                    }
+                                    b"text" => {
+                                        if btext_seen {
+                                            return None;
+                                        }
+                                        btext_seen = true;
+                                        if raw.get(bv) == Some(&b'"') {
+                                            let (end, safe_len) =
+                                                claude_raw_user_str_info(raw, bv, true)?;
+                                            btext_len = safe_len;
+                                            blk.set_pos(end);
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                blk.skip(bv)?;
+                            }
+                            if bt == Some(b"tool_result") {
+                                found_tool_result = true;
+                                if let Some(id) = tid.filter(|s| !s.is_empty()) {
+                                    tool_id = Some(id);
+                                }
+                                if bcontent_seen {
+                                    let (b, pts) = bcontent_res?;
+                                    tr_bytes += b;
+                                    tr_parts += pts;
+                                }
+                            } else if bt == Some(b"text") && text_safe {
+                                text_blocks += 1;
+                                if text_blocks == 1 {
+                                    single_text_len = btext_len;
+                                    if single_text_len.is_none() {
+                                        text_safe = false;
+                                    }
+                                } else {
+                                    text_safe = false;
+                                }
+                            }
+                            p = blk.end_pos();
+                        } else {
+                            p = j::raw_skip_value(raw, p)?;
+                        }
+                        p = j::raw_ws(raw, p);
+                        match *raw.get(p)? {
+                            b',' => p = j::raw_ws(raw, p + 1),
+                            b']' => {
+                                msg.set_pos(p + 1);
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    res = if found_tool_result {
+                        ClaudeUserMsgFast::ToolResult {
+                            tool_id,
+                            bytes: tr_bytes + tr_parts.saturating_sub(1),
+                        }
+                    } else if text_safe && text_blocks == 1 {
+                        ClaudeUserMsgFast::PlainText(single_text_len)
+                    } else {
+                        ClaudeUserMsgFast::Fallback
+                    };
+                    continue;
+                }
+                _ => {
+                    res = ClaudeUserMsgFast::Fallback;
+                }
+            }
+        }
+        msg.skip(v)?;
+    }
+    Some((msg.end_pos(), res))
 }
 
 fn claude_fast_entry_size(raw: &[u8]) -> Option<ClaudeFastSize> {
     let mut top = j::RawObject::at(raw, 0)?;
     let mut typ: Option<&[u8]> = None;
+    let mut msg_seen = false;
     let mut msg_pos: Option<usize> = None;
+    let mut parsed_asst: Option<ClaudeFastSize> = None;
+    let mut parsed_user: Option<ClaudeUserMsgFast<'_>> = None;
     let mut has_user_flag = false;
     while let Some((k, v)) = top.next_field()? {
         match k {
@@ -3064,11 +4092,29 @@ fn claude_fast_entry_size(raw: &[u8]) -> Option<ClaudeFastSize> {
                 if typ.is_some() {
                     return None;
                 }
-                typ = Some(j::raw_plain_str(raw, v)?);
+                let (end, s) = j::raw_plain_str_with_end(raw, v)?;
+                if s != b"user" && s != b"assistant" {
+                    return None;
+                }
+                typ = Some(s);
+                top.set_pos(end);
+                continue;
             }
             b"message" => {
-                if msg_pos.is_some() {
+                if msg_seen {
                     return None;
+                }
+                msg_seen = true;
+                if typ == Some(b"assistant") {
+                    let (end, entry) = claude_fast_parse_assistant_msg(raw, v)?;
+                    parsed_asst = Some(entry);
+                    top.set_pos(end);
+                    continue;
+                } else if typ == Some(b"user") {
+                    let (end, umsg) = claude_fast_parse_user_msg(raw, v)?;
+                    parsed_user = Some(umsg);
+                    top.set_pos(end);
+                    continue;
                 }
                 msg_pos = Some(v);
             }
@@ -3088,290 +4134,42 @@ fn claude_fast_entry_size(raw: &[u8]) -> Option<ClaudeFastSize> {
         }
         top.skip(v)?;
     }
-    let t = typ?;
-    if t != b"user" && t != b"assistant" {
-        return None;
-    }
-    let mp = msg_pos?;
-    let mut msg = j::RawObject::at(raw, mp)?;
-    let mut content_pos: Option<usize> = None;
-    while let Some((k, v)) = msg.next_field()? {
-        if k == b"content" {
-            if content_pos.is_some() {
-                return None;
+    match typ? {
+        b"assistant" => {
+            if let Some(entry) = parsed_asst {
+                return Some(entry);
             }
-            content_pos = Some(v);
+            let (_, entry) = claude_fast_parse_assistant_msg(raw, msg_pos?)?;
+            Some(entry)
         }
-        msg.skip(v)?;
-    }
-    let Some(cp) = content_pos else {
-        return if t == b"assistant" {
-            Some(ClaudeFastSize::Skip)
-        } else {
-            None
-        };
-    };
-    if t == b"assistant" {
-        match *raw.get(cp)? {
-            b'"' => {
-                let (_, bytes) = j::raw_json_str_len(raw, cp)?;
-                return Some(ClaudeFastSize::Entry {
-                    kind: "assistant",
-                    subtype: "reply",
-                    label: Cow::Borrowed("Claude"),
-                    bytes,
-                });
-            }
-            b'[' => {
-                let mut p = j::raw_ws(raw, cp + 1);
-                if *raw.get(p)? == b']' {
-                    return Some(ClaudeFastSize::Skip);
+        b"user" => {
+            let umsg = match parsed_user {
+                Some(u) => u,
+                None => claude_fast_parse_user_msg(raw, msg_pos?)?.1,
+            };
+            match umsg {
+                ClaudeUserMsgFast::ToolResult { tool_id, bytes } => {
+                    let label = match tool_id.and_then(|s| std::str::from_utf8(s).ok()) {
+                        Some(id) => Cow::Owned(format!("Вывод ({id})")),
+                        None => Cow::Borrowed("Результат инструмента"),
+                    };
+                    Some(ClaudeFastSize::Entry {
+                        kind: "tool",
+                        subtype: "tool_result",
+                        label,
+                        bytes,
+                    })
                 }
-                loop {
-                    if *raw.get(p)? == b'{' {
-                        let mut blk = j::RawObject::at(raw, p)?;
-                        let mut bt: Option<&[u8]> = None;
-                        let mut text_pos: Option<usize> = None;
-                        let mut think_pos: Option<usize> = None;
-                        let mut name_str: Option<&[u8]> = None;
-                        let mut input_pos: Option<usize> = None;
-                        while let Some((bk, bv)) = blk.next_field()? {
-                            match bk {
-                                b"type" => {
-                                    if bt.is_some() {
-                                        return None;
-                                    }
-                                    bt = Some(j::raw_plain_str(raw, bv)?);
-                                }
-                                b"text" => {
-                                    if text_pos.is_some() {
-                                        return None;
-                                    }
-                                    text_pos = Some(bv);
-                                }
-                                b"thinking" => {
-                                    if think_pos.is_some() {
-                                        return None;
-                                    }
-                                    think_pos = Some(bv);
-                                }
-                                b"name" => {
-                                    if name_str.is_some() {
-                                        return None;
-                                    }
-                                    name_str = Some(j::raw_plain_str(raw, bv)?);
-                                }
-                                b"input" => {
-                                    if input_pos.is_some() {
-                                        return None;
-                                    }
-                                    input_pos = Some(bv);
-                                }
-                                _ => {}
-                            }
-                            blk.skip(bv)?;
-                        }
-                        match bt {
-                            Some(b"text") => {
-                                let bytes = match text_pos {
-                                    None => 0,
-                                    Some(tp) if raw.get(tp) == Some(&b'"') => {
-                                        j::raw_json_str_len(raw, tp)?.1
-                                    }
-                                    Some(tp) if raw.get(tp..tp + 4) == Some(b"null") => 0,
-                                    _ => return None,
-                                };
-                                return Some(ClaudeFastSize::Entry {
-                                    kind: "assistant",
-                                    subtype: "reply",
-                                    label: Cow::Borrowed("Claude"),
-                                    bytes,
-                                });
-                            }
-                            Some(b"thinking") => {
-                                let bytes = match think_pos {
-                                    None => 0,
-                                    Some(tp) if raw.get(tp) == Some(&b'"') => {
-                                        j::raw_json_str_len(raw, tp)?.1
-                                    }
-                                    Some(tp) if raw.get(tp..tp + 4) == Some(b"null") => 0,
-                                    _ => return None,
-                                };
-                                return Some(ClaudeFastSize::Entry {
-                                    kind: "tool",
-                                    subtype: "thinking",
-                                    label: Cow::Borrowed("Размышления (thinking)"),
-                                    bytes,
-                                });
-                            }
-                            Some(b"tool_use") => {
-                                let ip = input_pos?;
-                                let mut inp = j::RawObject::at(raw, ip)?;
-                                let mut cmd_pos: Option<usize> = None;
-                                while let Some((ik, iv)) = inp.next_field()? {
-                                    if ik == b"command" {
-                                        if cmd_pos.is_some() {
-                                            return None;
-                                        }
-                                        cmd_pos = Some(iv);
-                                    }
-                                    inp.skip(iv)?;
-                                }
-                                let cmdp = cmd_pos?;
-                                if raw.get(cmdp) != Some(&b'"') {
-                                    return None;
-                                }
-                                let (_, bytes) = j::raw_json_str_len(raw, cmdp)?;
-                                let name = name_str
-                                    .and_then(|s| std::str::from_utf8(s).ok())
-                                    .unwrap_or("Tool");
-                                return Some(ClaudeFastSize::Entry {
-                                    kind: "tool",
-                                    subtype: "tool_use",
-                                    label: Cow::Owned(format!("Команда: {name}")),
-                                    bytes,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                    p = j::raw_skip_value(raw, p)?;
-                    p = j::raw_ws(raw, p);
-                    match *raw.get(p)? {
-                        b',' => p = j::raw_ws(raw, p + 1),
-                        b']' => return Some(ClaudeFastSize::Skip),
-                        _ => return None,
-                    }
-                }
-            }
-            _ => return Some(ClaudeFastSize::Skip),
-        }
-    }
-    match *raw.get(cp)? {
-        b'"' if !has_user_flag => {
-            let bytes = claude_raw_user_str_safe(raw, cp, false)?;
-            Some(ClaudeFastSize::Entry {
-                kind: "user",
-                subtype: "prompt",
-                label: Cow::Borrowed("Вы"),
-                bytes,
-            })
-        }
-        b'[' => {
-            let mut p = j::raw_ws(raw, cp + 1);
-            if *raw.get(p)? == b']' {
-                return if has_user_flag {
-                    None
-                } else {
+                ClaudeUserMsgFast::PlainText(Some(bytes)) if !has_user_flag => {
                     Some(ClaudeFastSize::Entry {
                         kind: "user",
                         subtype: "prompt",
                         label: Cow::Borrowed("Вы"),
-                        bytes: 0,
-                    })
-                };
-            }
-            let mut found_tool_result = false;
-            let mut tool_id: Option<&[u8]> = None;
-            let mut tr_bytes = 0usize;
-            let mut tr_parts = 0usize;
-            let mut text_blocks = 0usize;
-            let mut single_text_len: Option<usize> = None;
-            let mut text_safe = !has_user_flag;
-            loop {
-                if *raw.get(p)? == b'{' {
-                    let mut blk = j::RawObject::at(raw, p)?;
-                    let mut bt: Option<&[u8]> = None;
-                    let mut tid: Option<&[u8]> = None;
-                    let mut bcontent: Option<usize> = None;
-                    let mut btext: Option<usize> = None;
-                    while let Some((bk, bv)) = blk.next_field()? {
-                        match bk {
-                            b"type" => {
-                                if bt.is_some() {
-                                    return None;
-                                }
-                                bt = Some(j::raw_plain_str(raw, bv)?);
-                            }
-                            b"tool_use_id" => {
-                                if tid.is_some() {
-                                    return None;
-                                }
-                                tid = Some(j::raw_plain_str(raw, bv)?);
-                            }
-                            b"content" => {
-                                if bcontent.is_some() {
-                                    return None;
-                                }
-                                bcontent = Some(bv);
-                            }
-                            b"text" => {
-                                if btext.is_some() {
-                                    return None;
-                                }
-                                btext = Some(bv);
-                            }
-                            _ => {}
-                        }
-                        blk.skip(bv)?;
-                    }
-                    if bt == Some(b"tool_result") {
-                        found_tool_result = true;
-                        if let Some(id) = tid.filter(|s| !s.is_empty()) {
-                            tool_id = Some(id);
-                        }
-                        if let Some(bc) = bcontent {
-                            let (b, pts) = claude_raw_tool_result_content_len(raw, bc)?;
-                            tr_bytes += b;
-                            tr_parts += pts;
-                        }
-                    } else if bt == Some(b"text") && text_safe {
-                        text_blocks += 1;
-                        if text_blocks == 1 {
-                            if let Some(tp) = btext {
-                                single_text_len = claude_raw_user_str_safe(raw, tp, true);
-                                if single_text_len.is_none() {
-                                    text_safe = false;
-                                }
-                            } else {
-                                text_safe = false;
-                            }
-                        } else {
-                            text_safe = false;
-                        }
-                    }
-                }
-                p = j::raw_skip_value(raw, p)?;
-                p = j::raw_ws(raw, p);
-                match *raw.get(p)? {
-                    b',' => p = j::raw_ws(raw, p + 1),
-                    b']' => break,
-                    _ => return None,
-                }
-            }
-            if found_tool_result {
-                let label = match tool_id.and_then(|s| std::str::from_utf8(s).ok()) {
-                    Some(id) => Cow::Owned(format!("Вывод ({id})")),
-                    None => Cow::Borrowed("Результат инструмента"),
-                };
-                return Some(ClaudeFastSize::Entry {
-                    kind: "tool",
-                    subtype: "tool_result",
-                    label,
-                    bytes: tr_bytes + tr_parts.saturating_sub(1),
-                });
-            }
-            if text_safe && text_blocks == 1 {
-                if let Some(bytes) = single_text_len {
-                    return Some(ClaudeFastSize::Entry {
-                        kind: "user",
-                        subtype: "prompt",
-                        label: Cow::Borrowed("Вы"),
                         bytes,
-                    });
+                    })
                 }
+                _ => None,
             }
-            None
         }
         _ => None,
     }
@@ -3391,7 +4189,7 @@ impl Provider for ClaudeProvider {
         f: &mut dyn FnMut(EntryRef<'_>) -> bool,
     ) -> Result<()> {
         let active = !CLAUDE_FIXED_TEXTS.iter().any(|t| (hint.text_may_match)(t))
-            && !CLAUDE_LABEL_PARTS.iter().any(|t| hint.shares_char(t));
+            && !hint.shares_char("()#");
         self.visit_lines(cid, &mut |offset, raw| {
             if active && !(hint.raw_may_match)(raw) {
                 return true;
@@ -3511,6 +4309,10 @@ impl Provider for ClaudeProvider {
             .ok()
             .and_then(|p| j::content_signature(&p))
     }
+    fn after_external_import(&self, _cid: &str, _ctx: &OpContext) -> Result<()> {
+        self.invalidate_paths(None);
+        Ok(())
+    }
     fn call(&self, op: &str, data: &Value, ctx: &OpContext) -> Result<Value> {
         match op {
             "state" => {
@@ -3548,6 +4350,8 @@ impl Provider for ClaudeProvider {
             "add_system_notice" | "delete_system_notices" => {
                 self.system_notices_operation(op, data, ctx)
             }
+            "claude_tasks_info" => self.claude_tasks_info(data),
+            "save_claude_tasks" => self.save_claude_tasks(data, ctx),
             "apply_edit" | "apply_cut" | "delete_single" => self.mutate(op, data, ctx),
             "delete_batch" => self.delete_batch(data, ctx),
             "delete_conv" => self.delete_conv(data, ctx),
@@ -3833,18 +4637,121 @@ fn head_references_any(path: &Path, limit: u64, needles: &[&[u8]]) -> bool {
     if limit == 0 || needles.is_empty() {
         return false;
     }
+    let active_needles: Vec<&[u8]> = needles
+        .iter()
+        .copied()
+        .filter(|needle| !needle.is_empty())
+        .collect();
+    if active_needles.is_empty() {
+        return false;
+    }
     let Ok(mut f) = File::open(path) else {
         return true;
     };
-    let take = limit.min(64 * 1024) as usize;
-    let mut buf = vec![0u8; take];
-    let Ok(n) = f.read(&mut buf) else {
+    let max_len = active_needles.iter().map(|n| n.len()).max().unwrap_or(0);
+    let overlap = max_len.saturating_sub(1);
+    let chunk_size = 256 * 1024usize;
+    let mut buf = vec![0u8; chunk_size + overlap];
+    let mut carry = 0usize;
+    let mut remaining = limit;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk_size as u64) as usize;
+        let Ok(n) = f.read(&mut buf[carry..carry + to_read]) else {
+            return true;
+        };
+        if n == 0 {
+            break;
+        }
+        remaining -= n as u64;
+        let total = carry + n;
+        let slice = &buf[..total];
+        if active_needles
+            .iter()
+            .any(|needle| contains_bytes(slice, needle))
+        {
+            return true;
+        }
+        if overlap > 0 && remaining > 0 {
+            let keep = total.min(overlap);
+            buf.copy_within(total - keep..total, 0);
+            carry = keep;
+        } else {
+            carry = 0;
+        }
+    }
+    false
+}
+
+fn extract_retained_uuid(raw: &[u8]) -> Option<String> {
+    if let Some(mut obj) = j::RawObject::at(raw, 0) {
+        loop {
+            let (k, v) = match obj.next_field() {
+                Some(Some(pair)) => pair,
+                Some(None) => return None,
+                None => break,
+            };
+            if k == b"uuid" {
+                if let Some(s) = j::raw_plain_str(raw, v) {
+                    if s.is_empty() {
+                        return None;
+                    }
+                    if let Ok(text) = std::str::from_utf8(s) {
+                        return Some(text.to_owned());
+                    }
+                }
+                break;
+            }
+            if obj.skip(v).is_none() {
+                break;
+            }
+        }
+    }
+    let val = serde_json::from_slice::<Value>(raw).ok()?;
+    let id = j::s(&val, "uuid");
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn raw_any_ref_hits(
+    raw: &[u8],
+    removed: &HashMap<String, Value>,
+    logical_removed: &HashMap<String, Value>,
+) -> bool {
+    let Some(mut obj) = j::RawObject::at(raw, 0) else {
         return true;
     };
-    let slice = &buf[..n];
-    needles
-        .iter()
-        .any(|needle| !needle.is_empty() && contains_bytes(slice, needle))
+    loop {
+        let (k, v) = match obj.next_field() {
+            Some(Some(pair)) => pair,
+            Some(None) => break,
+            None => return true,
+        };
+        if matches!(k, b"parentUuid" | b"logicalParentUuid" | b"leafUuid") {
+            if raw.get(v..v + 4) != Some(b"null") {
+                let Some(s) = j::raw_plain_str(raw, v) else {
+                    return true;
+                };
+                let Ok(text) = std::str::from_utf8(s) else {
+                    return true;
+                };
+                let map = if k == b"logicalParentUuid" {
+                    logical_removed
+                } else {
+                    removed
+                };
+                if map.contains_key(text) {
+                    return true;
+                }
+            }
+            if obj.skip(v).is_none() {
+                return true;
+            }
+            continue;
+        }
+        if obj.skip(v).is_none() {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_removed_maps(
@@ -3870,6 +4777,9 @@ fn relink_line_bytes(
             && !contains_bytes(raw, b"logicalParentUuid")
             && !contains_bytes(raw, b"leafUuid"))
     {
+        return Ok(None);
+    }
+    if !raw_any_ref_hits(raw, removed, logical_removed) {
         return Ok(None);
     }
     let Ok(mut value) = serde_json::from_slice::<Value>(raw) else {
@@ -4131,42 +5041,71 @@ fn claude_head_skip_non_dialogue(head: &[u8]) -> bool {
 }
 
 fn make_system_notice_streaming(
-    cid: &str,
+    session_id: &str,
     path: &Path,
     kind: &str,
     text: &str,
+    is_sub: bool,
 ) -> Result<(Value, Vec<u8>, bool)> {
+    const NOTICE_META_KEYS: [(&str, &[u8]); 5] = [
+        ("cwd", b"\"cwd\""),
+        ("version", b"\"version\""),
+        ("gitBranch", b"\"gitBranch\""),
+        ("entrypoint", b"\"entrypoint\""),
+        ("userType", b"\"userType\""),
+    ];
     let mut common = serde_json::Map::new();
     let mut parent = Value::Null;
-    j::reverse_lines(File::open(path)?, None, |_, raw| {
-        if !claude_raw_may_be_entry(raw) {
-            return Ok(true);
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-            return Ok(true);
-        };
-        if value["isSidechain"] == true {
-            return Ok(true);
-        }
-        if !matches!(j::s(&value, "type"), "user" | "assistant" | "system") {
-            return Ok(true);
-        }
-        for key in ["cwd", "version", "gitBranch", "entrypoint", "userType"] {
-            if !common.contains_key(key) {
-                if let Some(val) = value.get(key).filter(|v| !v.is_null()) {
-                    common.insert(key.to_owned(), val.clone());
+    let mut agent_id: Option<Value> = None;
+    j::reverse_lines_filtered(
+        File::open(path)?,
+        None,
+        claude_head_skip_non_entry,
+        |_, raw| {
+            if !claude_raw_may_be_entry(raw) {
+                return Ok(true);
+            }
+            if !parent.is_null() {
+                let want_common = NOTICE_META_KEYS
+                    .iter()
+                    .any(|(k, needle)| !common.contains_key(*k) && contains_bytes(raw, needle));
+                let want_agent =
+                    is_sub && agent_id.is_none() && contains_bytes(raw, b"\"agentId\"");
+                if !want_common && !want_agent {
+                    return Ok(true);
                 }
             }
-        }
-        if parent.is_null()
-            && !j::s(&value, "uuid").is_empty()
-            && (value.get("parentUuid").is_some()
-                || matches!(j::s(&value, "type"), "user" | "assistant"))
-        {
-            parent = value["uuid"].clone();
-        }
-        Ok(parent.is_null() || common.len() < 5)
-    })?;
+            let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+                return Ok(true);
+            };
+            if !is_sub && value["isSidechain"] == true {
+                return Ok(true);
+            }
+            if !matches!(j::s(&value, "type"), "user" | "assistant" | "system") {
+                return Ok(true);
+            }
+            for (key, _) in NOTICE_META_KEYS {
+                if !common.contains_key(key) {
+                    if let Some(val) = value.get(key).filter(|v| !v.is_null()) {
+                        common.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+            if is_sub && agent_id.is_none() {
+                if let Some(aid) = value.get("agentId").filter(|v| !v.is_null()) {
+                    agent_id = Some(aid.clone());
+                }
+            }
+            if parent.is_null()
+                && !j::s(&value, "uuid").is_empty()
+                && (value.get("parentUuid").is_some()
+                    || matches!(j::s(&value, "type"), "user" | "assistant"))
+            {
+                parent = value["uuid"].clone();
+            }
+            Ok(parent.is_null() || common.len() < 5 || (is_sub && agent_id.is_none()))
+        },
+    )?;
     let mut ending = b"\n".to_vec();
     let mut needs_leading_nl = false;
     let mut f = File::open(path)?;
@@ -4186,9 +5125,12 @@ fn make_system_notice_streaming(
     let mut row = Value::Object(common);
     row["uuid"] = json!(uuid::Uuid::new_v4().to_string());
     row["parentUuid"] = parent;
-    row["sessionId"] = json!(cid);
+    row["sessionId"] = json!(session_id);
     row["timestamp"] = json!(j::now());
-    row["isSidechain"] = json!(false);
+    row["isSidechain"] = json!(is_sub);
+    if let Some(aid) = agent_id {
+        row["agentId"] = aid;
+    }
     row["type"] = json!("system");
     row["subtype"] = json!("informational");
     row["isMeta"] = json!(false);
@@ -4200,6 +5142,508 @@ fn make_system_notice_streaming(
         row["content"] = json!(text);
     }
     Ok((row, ending, needs_leading_nl))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct ClaudeTaskItem {
+    content: String,
+    status: String,
+}
+
+enum PlanOp {
+    Replace {
+        items: Vec<ClaudeTaskItem>,
+        tool_use_id: Option<String>,
+        source: &'static str,
+    },
+    Advance,
+    Patch {
+        done: Vec<usize>,
+        start: Option<usize>,
+    },
+}
+
+struct ClaudeTasksState {
+    items: Vec<ClaudeTaskItem>,
+    has_plan: bool,
+    last_plan_offset: Option<u64>,
+    last_plan_tool_id: Option<String>,
+    source: &'static str,
+}
+
+struct PlanTailMeta {
+    common: serde_json::Map<String, Value>,
+    parent: Value,
+    model: Option<String>,
+    agent_id: Option<Value>,
+    ending: Vec<u8>,
+    needs_leading_nl: bool,
+}
+
+fn normalize_task_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "finished" => "completed",
+        "in_progress" | "in-progress" | "active" | "running" | "working" => "in_progress",
+        _ => "pending",
+    }
+}
+
+fn parse_plan_items(arr: &[Value]) -> Vec<ClaudeTaskItem> {
+    let mut items = Vec::with_capacity(arr.len());
+    for item in arr {
+        let content = item["content"]
+            .as_str()
+            .or_else(|| item["title"].as_str())
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() {
+            continue;
+        }
+        let status = normalize_task_status(item["status"].as_str().unwrap_or("pending"));
+        items.push(ClaudeTaskItem {
+            content: content.to_owned(),
+            status: status.to_owned(),
+        });
+    }
+    items
+}
+
+fn extract_plan_items_from_tool_use(block: &Value) -> Option<PlanOp> {
+    if block["type"].as_str() != Some("tool_use") {
+        return None;
+    }
+    let input = block.get("input")?;
+    let tool_use_id = block["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match block["name"].as_str()? {
+        "mcp__ccd_turn__update_plan" => {
+            if let Some(arr) = input.get("items").and_then(Value::as_array) {
+                return Some(PlanOp::Replace {
+                    items: parse_plan_items(arr),
+                    tool_use_id,
+                    source: "update_plan",
+                });
+            }
+            if input["advance"].as_bool() == Some(true) {
+                return Some(PlanOp::Advance);
+            }
+            if input.get("done").is_some() || input.get("start").is_some() {
+                let mut done = Vec::new();
+                if let Some(arr) = input.get("done").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(idx) = v
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|&n| n > 0)
+                        {
+                            done.push(idx);
+                        }
+                    }
+                } else if let Some(idx) = input
+                    .get("done")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                {
+                    done.push(idx);
+                }
+                let start = input
+                    .get("start")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0);
+                if !done.is_empty() || start.is_some() {
+                    return Some(PlanOp::Patch { done, start });
+                }
+            }
+            None
+        }
+        "TodoWrite" => {
+            let arr = input.get("todos").and_then(Value::as_array)?;
+            Some(PlanOp::Replace {
+                items: parse_plan_items(arr),
+                tool_use_id,
+                source: "todo_write",
+            })
+        }
+        _ => None,
+    }
+}
+
+fn claude_head_skip_non_assistant(head: &[u8]) -> bool {
+    let Some(mut obj) = j::RawObject::at(head, 0) else {
+        return false;
+    };
+    while let Some(Some((k, v))) = obj.next_field() {
+        if k == b"type" {
+            let Some(t) = j::raw_plain_str(head, v) else {
+                return false;
+            };
+            return t != b"assistant";
+        }
+        if obj.skip(v).is_none() {
+            break;
+        }
+    }
+    false
+}
+
+fn read_claude_tasks(path: &Path, is_sub: bool) -> Result<ClaudeTasksState> {
+    let mut ops = Vec::<PlanOp>::new();
+    let mut items = Vec::<ClaudeTaskItem>::new();
+    let mut has_plan = false;
+    let mut last_plan_offset = None;
+    let mut last_plan_tool_id = None;
+    let mut source: &'static str = "none";
+    j::reverse_lines_filtered(
+        File::open(path)?,
+        None,
+        claude_head_skip_non_assistant,
+        |off, raw| {
+            if !(contains_bytes(raw, b"mcp__ccd_turn__update_plan")
+                || contains_bytes(raw, b"\"TodoWrite\""))
+            {
+                return Ok(true);
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+                return Ok(true);
+            };
+            if value["type"].as_str() != Some("assistant")
+                || (!is_sub && value["isSidechain"] == true)
+            {
+                return Ok(true);
+            }
+            let Some(blocks) = value["message"]["content"].as_array() else {
+                return Ok(true);
+            };
+            for block in blocks.iter().rev() {
+                let Some(op) = extract_plan_items_from_tool_use(block) else {
+                    continue;
+                };
+                match op {
+                    PlanOp::Replace {
+                        items: base,
+                        tool_use_id,
+                        source: src,
+                    } => {
+                        items = base;
+                        has_plan = true;
+                        source = src;
+                        if ops.is_empty() && src == "update_plan" {
+                            last_plan_offset = Some(off);
+                            last_plan_tool_id = tool_use_id;
+                        }
+                        return Ok(false);
+                    }
+                    other => ops.push(other),
+                }
+            }
+            Ok(true)
+        },
+    )?;
+    for op in ops.into_iter().rev() {
+        match op {
+            PlanOp::Replace { .. } => {}
+            PlanOp::Advance => {
+                if let Some(i) = items.iter().position(|it| it.status == "in_progress") {
+                    items[i].status = "completed".to_owned();
+                    if let Some(next) = items[i + 1..].iter_mut().find(|it| it.status == "pending")
+                    {
+                        next.status = "in_progress".to_owned();
+                    }
+                } else if let Some(next) = items.iter_mut().find(|it| it.status == "pending") {
+                    next.status = "in_progress".to_owned();
+                }
+            }
+            PlanOp::Patch { done, start } => {
+                for idx in done {
+                    if idx >= 1 && idx <= items.len() {
+                        items[idx - 1].status = "completed".to_owned();
+                    }
+                }
+                if let Some(idx) = start {
+                    if idx >= 1 && idx <= items.len() {
+                        items[idx - 1].status = "in_progress".to_owned();
+                    }
+                }
+            }
+        }
+    }
+    Ok(ClaudeTasksState {
+        items,
+        has_plan,
+        last_plan_offset,
+        last_plan_tool_id,
+        source,
+    })
+}
+
+fn collect_plan_tail_meta(path: &Path, is_sub: bool) -> Result<PlanTailMeta> {
+    const PLAN_META_KEYS: [(&str, &[u8]); 6] = [
+        ("cwd", b"\"cwd\""),
+        ("version", b"\"version\""),
+        ("gitBranch", b"\"gitBranch\""),
+        ("slug", b"\"slug\""),
+        ("entrypoint", b"\"entrypoint\""),
+        ("userType", b"\"userType\""),
+    ];
+    let mut common = serde_json::Map::new();
+    let mut parent = Value::Null;
+    let mut model: Option<String> = None;
+    let mut agent_id: Option<Value> = None;
+    j::reverse_lines_filtered(
+        File::open(path)?,
+        None,
+        claude_head_skip_non_entry,
+        |_, raw| {
+            if !claude_raw_may_be_entry(raw) {
+                return Ok(true);
+            }
+            if !parent.is_null() {
+                let want_common = PLAN_META_KEYS
+                    .iter()
+                    .any(|(k, needle)| !common.contains_key(*k) && contains_bytes(raw, needle));
+                let want_model = model.is_none() && contains_bytes(raw, b"\"model\"");
+                let want_agent =
+                    is_sub && agent_id.is_none() && contains_bytes(raw, b"\"agentId\"");
+                if !want_common && !want_model && !want_agent {
+                    return Ok(true);
+                }
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+                return Ok(true);
+            };
+            if !is_sub && value["isSidechain"] == true {
+                return Ok(true);
+            }
+            if !matches!(j::s(&value, "type"), "user" | "assistant" | "system") {
+                return Ok(true);
+            }
+            for (key, _) in PLAN_META_KEYS {
+                if !common.contains_key(key) {
+                    if let Some(val) = value.get(key).filter(|v| !v.is_null()) {
+                        common.insert(key.to_owned(), val.clone());
+                    }
+                }
+            }
+            if is_sub && agent_id.is_none() {
+                if let Some(aid) = value.get("agentId").filter(|v| !v.is_null()) {
+                    agent_id = Some(aid.clone());
+                }
+            }
+            if model.is_none() {
+                if let Some(m) = value["message"]["model"]
+                    .as_str()
+                    .or_else(|| value["model"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    model = Some(m.to_owned());
+                }
+            }
+            if parent.is_null()
+                && !j::s(&value, "uuid").is_empty()
+                && (value.get("parentUuid").is_some()
+                    || matches!(j::s(&value, "type"), "user" | "assistant"))
+            {
+                parent = value["uuid"].clone();
+            }
+            Ok(parent.is_null()
+                || model.is_none()
+                || common.len() < 6
+                || (is_sub && agent_id.is_none()))
+        },
+    )?;
+    let mut ending = b"\n".to_vec();
+    let mut needs_leading_nl = false;
+    let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if file_len > 0 {
+        let mut first_line = Vec::new();
+        let _ = BufReader::new(&mut f).read_until(b'\n', &mut first_line);
+        let e = j::ending(&first_line);
+        if !e.is_empty() {
+            ending = e.to_vec();
+        }
+        f.seek(SeekFrom::End(-1))?;
+        let mut last_byte = [0u8; 1];
+        f.read_exact(&mut last_byte)?;
+        needs_leading_nl = last_byte[0] != b'\n';
+    }
+    Ok(PlanTailMeta {
+        common,
+        parent,
+        model,
+        agent_id,
+        ending,
+        needs_leading_nl,
+    })
+}
+
+fn update_plan_result_text_array(arr: &mut [Value], step_text: &str) -> bool {
+    let mut preferred_idx = None;
+    let mut fallback_idx = None;
+    for (idx, el) in arr.iter().enumerate() {
+        if !(el.get("type").is_none() || el["type"].as_str() == Some("text")) {
+            continue;
+        }
+        let Some(text_val) = el.get("text") else {
+            continue;
+        };
+        let trimmed = text_val.as_str().map(str::trim_start).unwrap_or("");
+        if trimmed.starts_with("<system-reminder>") {
+            continue;
+        }
+        if trimmed.starts_with("Plan shown") {
+            preferred_idx = Some(idx);
+            break;
+        }
+        if fallback_idx.is_none() {
+            fallback_idx = Some(idx);
+        }
+    }
+    if let Some(idx) = preferred_idx.or(fallback_idx) {
+        arr[idx]["text"] = json!(step_text);
+        return true;
+    }
+    false
+}
+
+fn rewrite_plan_tail<R: BufRead, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    start_off: u64,
+    items_json: &[Value],
+    tool_id: &mut Option<String>,
+    step_text: &str,
+) -> Result<()> {
+    let mut line = Vec::new();
+    let mut pos = start_off;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let is_plan_line = pos == start_off;
+        pos += n as u64;
+        let ending = j::ending(&line);
+        let body = &line[..line.len() - ending.len()];
+        if is_plan_line {
+            let mut value: Value = serde_json::from_slice(body)
+                .context("Не удалось разобрать строку плана Claude.")?;
+            let mut updated = false;
+            if let Some(blocks) = value
+                .get_mut("message")
+                .and_then(|m| m.get_mut("content"))
+                .and_then(Value::as_array_mut)
+            {
+                for block in blocks.iter_mut().rev() {
+                    if block["type"].as_str() != Some("tool_use")
+                        || block["name"].as_str() != Some("mcp__ccd_turn__update_plan")
+                    {
+                        continue;
+                    }
+                    let id_matches = match tool_id.as_deref() {
+                        Some(tid) => block["id"].as_str() == Some(tid),
+                        None => true,
+                    };
+                    if !id_matches {
+                        continue;
+                    }
+                    if block["input"]
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    if tool_id.is_none() {
+                        *tool_id = block["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                    block["input"]["items"] = Value::Array(items_json.to_vec());
+                    updated = true;
+                    break;
+                }
+            }
+            if let Some(tid) = tool_id.as_deref() {
+                if let Some(wire_input) = value
+                    .get_mut("wireToolInputs")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|m| m.get_mut(tid))
+                    .and_then(Value::as_object_mut)
+                {
+                    if wire_input.contains_key("items") {
+                        wire_input.insert("items".to_owned(), Value::Array(items_json.to_vec()));
+                    }
+                }
+            }
+            ensure!(updated, "Блок плана update_plan не найден для обновления.");
+            serde_json::to_writer(&mut *writer, &value)?;
+            writer.write_all(ending)?;
+        } else if let Some(tid) = tool_id.as_deref() {
+            if contains_bytes(body, tid.as_bytes()) {
+                if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
+                    let mut matched_result = false;
+                    let mut changed = false;
+                    if let Some(blocks) = value
+                        .get_mut("message")
+                        .and_then(|m| m.get_mut("content"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        for block in blocks.iter_mut() {
+                            if block["type"].as_str() == Some("tool_result")
+                                && block["tool_use_id"].as_str() == Some(tid)
+                            {
+                                matched_result = true;
+                                match block.get_mut("content") {
+                                    Some(Value::Array(arr)) => {
+                                        if update_plan_result_text_array(arr, step_text) {
+                                            changed = true;
+                                        }
+                                    }
+                                    Some(Value::String(_)) => {
+                                        block["content"] = json!(step_text);
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if matched_result {
+                        match value.get_mut("toolUseResult") {
+                            Some(Value::Array(arr)) => {
+                                if update_plan_result_text_array(arr, step_text) {
+                                    changed = true;
+                                }
+                            }
+                            Some(Value::Object(obj)) => {
+                                if obj.contains_key("text") {
+                                    obj.insert("text".to_owned(), json!(step_text));
+                                    changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if changed {
+                        serde_json::to_writer(&mut *writer, &value)?;
+                        writer.write_all(ending)?;
+                        continue;
+                    }
+                }
+            }
+            writer.write_all(&line)?;
+        } else {
+            writer.write_all(&line)?;
+        }
+    }
+    Ok(())
 }
 
 fn subagent_info(projects_root: &Path, path: &Path) -> Option<(String, String)> {
@@ -4255,10 +5699,10 @@ fn decode_slug(slug: &str) -> String {
         slug.replace('-', "/")
     }
 }
-fn extract_title(path: &Path) -> (String, String) {
+fn extract_title(path: &Path, need_title: bool) -> (String, String) {
     let (mut title, mut cwd) = (String::new(), String::new());
     if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(16 * 1024, file);
         let mut raw = Vec::new();
         for _ in 0..41 {
             raw.clear();
@@ -4269,32 +5713,67 @@ fn extract_title(path: &Path) -> (String, String) {
                 break;
             }
             let mut is_non_user = false;
+            let mut is_user = false;
+            let mut clean_eof = false;
             if let Some(mut obj) = j::RawObject::at(&raw, 0) {
-                while let Some(Some((k, v))) = obj.next_field() {
+                loop {
+                    let (k, v) = match obj.next_field() {
+                        Some(Some(pair)) => pair,
+                        Some(None) => {
+                            clean_eof = true;
+                            break;
+                        }
+                        None => break,
+                    };
                     if k == b"cwd" && cwd.is_empty() {
-                        if let Some(s) = j::raw_plain_str(&raw, v) {
+                        if let Some((end, s)) = j::raw_plain_str_with_end(&raw, v) {
                             if let Ok(text) = std::str::from_utf8(s) {
                                 cwd = text.to_owned();
                             }
+                            obj.set_pos(end);
+                            if !cwd.is_empty() && (!need_title || is_non_user || !title.is_empty())
+                            {
+                                break;
+                            }
+                            continue;
+                        } else if let Some((end, _)) = j::raw_string_end(&raw, v) {
+                            if let Ok(text) = serde_json::from_slice::<String>(&raw[v..end]) {
+                                cwd = text;
+                            }
+                            obj.set_pos(end);
+                            if !cwd.is_empty() && (!need_title || is_non_user || !title.is_empty())
+                            {
+                                break;
+                            }
+                            continue;
                         }
-                    } else if k == b"type" {
-                        if let Some(t) = j::raw_plain_str(&raw, v) {
-                            if t != b"user" {
+                    } else if k == b"type" && need_title {
+                        if let Some((end, t)) = j::raw_plain_str_with_end(&raw, v) {
+                            if t == b"user" {
+                                is_user = true;
+                            } else {
                                 is_non_user = true;
                             }
+                            obj.set_pos(end);
+                            if !cwd.is_empty() && (is_non_user || !title.is_empty()) {
+                                break;
+                            }
+                            continue;
+                        } else {
+                            is_user = true;
                         }
                     }
-                    if (!cwd.is_empty() && (is_non_user || !title.is_empty()))
+                    if (!cwd.is_empty() && (!need_title || is_non_user || !title.is_empty()))
                         || obj.skip(v).is_none()
                     {
                         break;
                     }
                 }
             }
-            if !title.is_empty() && !cwd.is_empty() {
+            if !cwd.is_empty() && (!need_title || !title.is_empty()) {
                 break;
             }
-            if is_non_user && !cwd.is_empty() {
+            if !need_title || (is_non_user && !cwd.is_empty()) || (clean_eof && !is_user) {
                 continue;
             }
             if !cwd.is_empty() && claude_head_skip_non_dialogue(&raw) {
@@ -5112,6 +6591,9 @@ fn claude_raw_may_be_dialogue_fast(raw: &[u8]) -> Option<bool> {
 }
 
 fn claude_raw_may_be_dialogue(raw: &[u8]) -> bool {
+    if let Some(hit) = claude_raw_may_be_dialogue_fast(raw) {
+        return hit;
+    }
     if contains_bytes(raw, b"\"queued_command\"")
         && (contains_bytes(raw, b"\"humanTurn\":true")
             || contains_bytes(raw, b"\"humanTurn\": true")
@@ -5119,15 +6601,6 @@ fn claude_raw_may_be_dialogue(raw: &[u8]) -> bool {
             || contains_bytes(raw, b"\"kind\": \"human\""))
     {
         return true;
-    }
-    if !contains_bytes(raw, b"\"text\"") && !contains_bytes(raw, b"\"user\"") {
-        return false;
-    }
-    if raw.len() < 1024 {
-        return true;
-    }
-    if let Some(hit) = claude_raw_may_be_dialogue_fast(raw) {
-        return hit;
     }
     let Ok(probe) = serde_json::from_slice::<ClaudeKindProbe>(raw) else {
         return false;
@@ -6460,5 +7933,737 @@ mod tests {
                 &OpContext::default(),
             )
             .is_err());
+    }
+
+    #[test]
+    fn dialogue_fast_path_accepts_assistant_plain_string() {
+        let raw = br#"{"type":"assistant","message":{"role":"assistant","content":"hello world"}}"#;
+        assert!(claude_raw_may_be_dialogue(raw));
+        let non_dialogue = br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}"#;
+        assert!(!claude_raw_may_be_dialogue(non_dialogue));
+    }
+
+    #[test]
+    fn user_str_safe_rejects_escaped_trailing_whitespace() {
+        assert_eq!(claude_raw_user_str_safe(br#""hello\n""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello\r""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello\t""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello\f""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello\b""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello\u0020""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello\u00a0""#, 0, true), None);
+        assert_eq!(claude_raw_user_str_safe(br#""hello""#, 0, true), Some(5));
+        assert_eq!(claude_raw_user_str_safe(br#""hello\n""#, 0, false), Some(6));
+    }
+
+    #[test]
+    fn claude_tasks_info_replays_update_plan_and_saves_append_and_update_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude_tasks");
+        let p = root.join("projects/-tmp-proj/tasks-session.jsonl");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let rows = vec![
+            json!({"type":"user","uuid":"u1","parentUuid":null,"cwd":"/tmp/proj","version":"1.2.3","gitBranch":"main","slug":"demo","entrypoint":"desktop","userType":"external","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"start"}}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","cwd":"/tmp/proj","version":"1.2.3","gitBranch":"main","slug":"demo","entrypoint":"desktop","userType":"external","message":{"model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"todo1","name":"TodoWrite","input":{"todos":[{"content":"Old step","status":"pending"}]}}]}}),
+            json!({"type":"assistant","uuid":"a2","parentUuid":"a1","cwd":"/tmp/proj","version":"1.2.3","gitBranch":"main","slug":"demo","entrypoint":"desktop","userType":"external","message":{"model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"plan1","name":"mcp__ccd_turn__update_plan","input":{"items":[{"content":"Step A","status":"pending"},{"content":"Step B","status":"pending"},{"content":"Step C","status":"pending"}],"scope":"first_task"}}]},"wireToolInputs":{"plan1":{"items":[{"content":"Step A","status":"pending"},{"content":"Step B","status":"pending"},{"content":"Step C","status":"pending"}],"scope":"first_task"}}}),
+            json!({"type":"user","uuid":"u2","parentUuid":"a2","sourceToolAssistantUUID":"a2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"plan1","content":[{"type":"text","text":"Plan shown (3 steps)."}]}]},"toolUseResult":[{"type":"text","text":"Plan shown (3 steps)."}]}),
+            json!({"type":"assistant","uuid":"a3","parentUuid":"u2","message":{"model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"plan2","name":"mcp__ccd_turn__update_plan","input":{"done":[1],"start":2}}]}}),
+            json!({"type":"assistant","uuid":"a4","parentUuid":"a3","message":{"model":"claude-sonnet-4-5","role":"assistant","content":[{"type":"tool_use","id":"plan3","name":"mcp__ccd_turn__update_plan","input":{"advance":true}}]}}),
+        ];
+        let raw = rows
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap() + "\r\n")
+            .collect::<String>();
+        fs::write(&p, raw).unwrap();
+        let original = fs::read(&p).unwrap();
+
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root: root.clone(),
+            backup_root: dir.path().join("backups"),
+        });
+
+        let info = provider
+            .call(
+                "claude_tasks_info",
+                &json!({"cid":"tasks-session"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(info["has_plan"], true);
+        assert_eq!(info["source"], "update_plan");
+        assert_eq!(info["can_update_latest"], false);
+        assert_eq!(info["items"][0]["content"], "Step A");
+        assert_eq!(info["items"][0]["status"], "completed");
+        assert_eq!(info["items"][1]["content"], "Step B");
+        assert_eq!(info["items"][1]["status"], "completed");
+        assert_eq!(info["items"][2]["content"], "Step C");
+        assert_eq!(info["items"][2]["status"], "in_progress");
+
+        let legacy_p = root.join("projects/-tmp-proj/legacy-todo.jsonl");
+        let legacy_rows = vec![
+            json!({"type":"user","uuid":"lu1","parentUuid":null,"message":{"role":"user","content":"hi"}}),
+            json!({"type":"assistant","uuid":"la1","parentUuid":"lu1","message":{"role":"assistant","content":[{"type":"tool_use","id":"lt1","name":"TodoWrite","input":{"todos":[{"content":"Legacy one","status":"in_progress"},{"content":"Legacy two","status":"done"}]}}]}}),
+        ];
+        let legacy_raw = legacy_rows
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap() + "\n")
+            .collect::<String>();
+        fs::write(&legacy_p, legacy_raw).unwrap();
+        let legacy_info = provider
+            .call(
+                "claude_tasks_info",
+                &json!({"cid":"legacy-todo"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(legacy_info["has_plan"], true);
+        assert_eq!(legacy_info["source"], "todo_write");
+        assert_eq!(legacy_info["can_update_latest"], false);
+        assert_eq!(legacy_info["items"][0]["content"], "Legacy one");
+        assert_eq!(legacy_info["items"][0]["status"], "in_progress");
+        assert_eq!(legacy_info["items"][1]["content"], "Legacy two");
+        assert_eq!(legacy_info["items"][1]["status"], "completed");
+
+        let append_res = provider
+            .call(
+                "save_claude_tasks",
+                &json!({
+                    "cid": "tasks-session",
+                    "revision": info["revision"],
+                    "mode": "append",
+                    "items": [
+                        {"content": " New task 1 ", "status": "completed"},
+                        {"content": "New task 2", "status": "in_progress"}
+                    ]
+                }),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(append_res["mode"], "append");
+        assert_eq!(append_res["count"], 2);
+        let append_bdir = PathBuf::from(append_res["backup"].as_str().unwrap());
+
+        let after_append_lines = j::read_lines(&p).unwrap();
+        assert_eq!(after_append_lines.len(), rows.len() + 2);
+        let asst: Value =
+            serde_json::from_slice(&after_append_lines[after_append_lines.len() - 2].raw).unwrap();
+        let usr: Value =
+            serde_json::from_slice(&after_append_lines[after_append_lines.len() - 1].raw).unwrap();
+        assert_eq!(asst["type"], "assistant");
+        assert_eq!(asst["parentUuid"], "a4");
+        assert_eq!(asst["cwd"], "/tmp/proj");
+        assert_eq!(asst["version"], "1.2.3");
+        assert_eq!(asst["gitBranch"], "main");
+        assert_eq!(asst["slug"], "demo");
+        assert_eq!(asst["entrypoint"], "desktop");
+        assert_eq!(asst["message"]["model"], "claude-sonnet-4-5");
+        let tu = &asst["message"]["content"][0];
+        assert_eq!(tu["type"], "tool_use");
+        assert_eq!(tu["name"], "mcp__ccd_turn__update_plan");
+        assert_eq!(tu["input"]["scope"], "continuation");
+        let tid = tu["id"].as_str().unwrap();
+        assert_eq!(
+            asst["wireToolInputs"][tid]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(usr["type"], "user");
+        assert_eq!(usr["parentUuid"], asst["uuid"]);
+        assert_eq!(usr["sourceToolAssistantUUID"], asst["uuid"]);
+        assert_eq!(usr["message"]["content"][0]["tool_use_id"], tid);
+        assert_eq!(
+            usr["message"]["content"][0]["content"][0]["text"],
+            "Plan shown (2 steps)."
+        );
+        assert_eq!(usr["toolUseResult"][0]["text"], "Plan shown (2 steps).");
+
+        let info2 = provider
+            .call(
+                "claude_tasks_info",
+                &json!({"cid":"tasks-session"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(info2["can_update_latest"], true);
+        let after_append_bytes = fs::read(&p).unwrap();
+
+        let update_res = provider
+            .call(
+                "save_claude_tasks",
+                &json!({
+                    "cid": "tasks-session",
+                    "revision": info2["revision"],
+                    "mode": "update_latest",
+                    "items": [
+                        {"content": "Updated 1", "status": "completed"},
+                        {"content": "Updated 2", "status": "completed"},
+                        {"content": "Updated 3", "status": "pending"}
+                    ]
+                }),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(update_res["mode"], "update_latest");
+        assert_eq!(update_res["count"], 3);
+        let update_bdir = PathBuf::from(update_res["backup"].as_str().unwrap());
+
+        let after_update_lines = j::read_lines(&p).unwrap();
+        assert_eq!(after_update_lines.len(), rows.len() + 2);
+        let asst_u: Value =
+            serde_json::from_slice(&after_update_lines[after_update_lines.len() - 2].raw).unwrap();
+        let usr_u: Value =
+            serde_json::from_slice(&after_update_lines[after_update_lines.len() - 1].raw).unwrap();
+        assert_eq!(
+            asst_u["message"]["content"][0]["input"]["items"][0]["content"],
+            "Updated 1"
+        );
+        assert_eq!(
+            asst_u["wireToolInputs"][tid]["items"][2]["content"],
+            "Updated 3"
+        );
+        assert_eq!(
+            usr_u["message"]["content"][0]["content"][0]["text"],
+            "Plan shown (3 steps)."
+        );
+        assert_eq!(usr_u["toolUseResult"][0]["text"], "Plan shown (3 steps).");
+
+        let info3 = provider
+            .call(
+                "claude_tasks_info",
+                &json!({"cid":"tasks-session"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(info3["items"].as_array().unwrap().len(), 3);
+        assert_eq!(info3["items"][2]["content"], "Updated 3");
+        assert_eq!(info3["items"][2]["status"], "pending");
+
+        provider
+            .call(
+                "restore",
+                &json!({"backup_dir": update_bdir}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&p).unwrap(), after_append_bytes);
+
+        provider
+            .call(
+                "restore",
+                &json!({"backup_dir": append_bdir}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn subagent_delete_backup_restores_jsonl_and_meta_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude");
+        let sub_dir = root.join("projects/proj-a/parent-1/subagents");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let sub_path = sub_dir.join("agent-sub1.jsonl");
+        let meta_path = sub_dir.join("agent-sub1.meta.json");
+        let row = json!({
+            "type": "user",
+            "uuid": "su1",
+            "parentUuid": null,
+            "sessionId": "parent-1",
+            "isSidechain": true,
+            "agentId": "agent-sub1",
+            "timestamp": "2026-12-28T10:00:00Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "Subagent task"}]}
+        });
+        let raw = format!("{}\n", serde_json::to_string(&row).unwrap());
+        let meta_raw = r#"{"description":"Subagent desc","agentType":"worker"}"#;
+        fs::write(&sub_path, &raw).unwrap();
+        fs::write(&meta_path, meta_raw).unwrap();
+
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root,
+            backup_root: dir.path().join("backups"),
+        });
+        let cid = "parent-1__agent-sub1";
+        let del = provider
+            .call("delete_conv", &json!({"cid": cid}), &OpContext::default())
+            .unwrap();
+        assert!(!sub_path.exists());
+        assert!(!meta_path.exists());
+        let bdir = PathBuf::from(del["backup"].as_str().unwrap());
+        assert!(bdir.join("subagent.meta.json").is_file());
+
+        provider
+            .call(
+                "restore",
+                &json!({"backup_dir": bdir}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(&sub_path).unwrap(), raw);
+        assert_eq!(fs::read_to_string(&meta_path).unwrap(), meta_raw);
+    }
+
+    #[test]
+    fn read_claude_tasks_handles_large_assistant_line_crossing_chunk_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large-plan.jsonl");
+        let pad = "x".repeat(20 * 1024);
+        let rows = vec![
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": null,
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": pad},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_big",
+                            "name": "mcp__ccd_turn__update_plan",
+                            "input": {
+                                "items": [
+                                    {"content": "Large boundary step", "status": "in_progress"}
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u2",
+                "parentUuid": "a1",
+                "isSidechain": false,
+                "message": {"role": "user", "content": [{"type": "text", "text": "a".repeat(20 * 1024)}]}
+            }),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let state = read_claude_tasks(&path, false).unwrap();
+        assert!(state.has_plan);
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].content, "Large boundary step");
+        assert_eq!(state.items[0].status, "in_progress");
+    }
+
+    #[test]
+    fn subagent_tasks_info_save_and_system_notice_preserve_sidechain_and_agent_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude");
+        let sub_dir = root.join("projects/proj-s/parent-s/subagents");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let sub_path = sub_dir.join("agent-sub2.jsonl");
+        let rows = vec![json!({
+            "type": "assistant",
+            "uuid": "sa1",
+            "parentUuid": null,
+            "sessionId": "parent-s",
+            "isSidechain": true,
+            "agentId": "agent-sub2",
+            "cwd": "/tmp/sub",
+            "version": "1.0",
+            "gitBranch": "main",
+            "entrypoint": "cli",
+            "userType": "external",
+            "slug": "sub-slug",
+            "message": {
+                "role": "assistant",
+                "model": "claude-test",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_sub1",
+                    "name": "mcp__ccd_turn__update_plan",
+                    "input": {
+                        "items": [{"content": "Sub task 1", "status": "pending"}]
+                    }
+                }]
+            }
+        })];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&sub_path, &raw).unwrap();
+
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root,
+            backup_root: dir.path().join("backups"),
+        });
+        let cid = "parent-s__agent-sub2";
+        let info = provider
+            .call(
+                "claude_tasks_info",
+                &json!({"cid": cid}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(info["has_plan"], true);
+        assert_eq!(info["items"][0]["content"], "Sub task 1");
+
+        let save = provider
+            .call(
+                "save_claude_tasks",
+                &json!({
+                    "cid": cid,
+                    "revision": info["revision"],
+                    "mode": "append",
+                    "items": [{"content": "Sub task 2", "status": "in_progress"}]
+                }),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let after_save: Vec<Value> = j::read_lines(&sub_path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        let new_asst = &after_save[after_save.len() - 2];
+        let new_user = &after_save[after_save.len() - 1];
+        assert_eq!(new_asst["sessionId"], "parent-s");
+        assert_eq!(new_asst["isSidechain"], true);
+        assert_eq!(new_asst["agentId"], "agent-sub2");
+        assert_eq!(new_user["sessionId"], "parent-s");
+        assert_eq!(new_user["isSidechain"], true);
+        assert_eq!(new_user["agentId"], "agent-sub2");
+
+        provider
+            .call(
+                "add_system_notice",
+                &json!({
+                    "cid": cid,
+                    "revision": save["revision"],
+                    "notice_type": "warning",
+                    "text": "Subagent notice"
+                }),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let after_notice: Vec<Value> = j::read_lines(&sub_path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        let notice = after_notice.last().unwrap();
+        assert_eq!(notice["sessionId"], "parent-s");
+        assert_eq!(notice["isSidechain"], true);
+        assert_eq!(notice["agentId"], "agent-sub2");
+    }
+
+    #[test]
+    fn apply_slim_relinks_logical_parent_and_leaf_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude");
+        let proj = root.join("projects/p");
+        fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("slim-dag.jsonl");
+        let rows = vec![
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "message": {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "t1",
+                "parentUuid": "u1",
+                "logicalParentUuid": "u1",
+                "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"}]}
+            }),
+            json!({
+                "type": "system",
+                "uuid": "s1",
+                "parentUuid": "t1",
+                "logicalParentUuid": "t1",
+                "leafUuid": "t1",
+                "subtype": "compact_boundary"
+            }),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root,
+            backup_root: dir.path().join("backups"),
+        });
+        let res = provider
+            .call(
+                "apply_slim",
+                &json!({"cid": "slim-dag", "remove_thinking": true, "trim_heavy_tools": false}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(res["changed"], true);
+        let after: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1]["parentUuid"], "u1");
+        assert_eq!(after[1]["logicalParentUuid"], "u1");
+        assert_eq!(after[1]["leafUuid"], "u1");
+    }
+
+    #[test]
+    fn delete_batch_rejects_misaligned_offset_without_corrupting_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude_sandbox");
+        let proj = root.join("projects/p");
+        fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("misaligned.jsonl");
+        let rows = vec![
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "message": {"role": "user", "content": "First line"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Second line"}]}
+            }),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root,
+            backup_root: dir.path().join("backups"),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        let err = provider
+            .call(
+                "delete_batch",
+                &json!({"cid": "misaligned", "keys": ["b5", format!("b{}", lines[1].offset)]}),
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("не граница строки"));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn rewrite_plan_tail_preserves_system_reminder_text_block() {
+        let rows = vec![
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_plan_1",
+                        "name": "mcp__ccd_turn__update_plan",
+                        "input": {"items": [{"content": "Old step", "status": "pending"}]}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_plan_1",
+                        "content": [
+                            {"type": "text", "text": "Plan shown (1 steps)."},
+                            {"type": "text", "text": "<system-reminder>Keep this reminder intact</system-reminder>"}
+                        ]
+                    }]
+                },
+                "toolUseResult": [
+                    {"type": "text", "text": "Plan shown (1 steps)."},
+                    {"type": "text", "text": "<system-reminder>Keep this result reminder</system-reminder>"}
+                ]
+            }),
+        ];
+        let mut src = Vec::new();
+        for r in &rows {
+            src.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            src.push(b'\n');
+        }
+        let mut out = Vec::new();
+        let mut tool_id = Some("toolu_plan_1".to_owned());
+        let new_items = vec![
+            json!({"content": "Step 1", "status": "completed"}),
+            json!({"content": "Step 2", "status": "in_progress"}),
+        ];
+        rewrite_plan_tail(
+            std::io::Cursor::new(&src),
+            &mut out,
+            0,
+            &new_items,
+            &mut tool_id,
+            "Plan shown (2 steps).",
+        )
+        .unwrap();
+        let parsed: Vec<Value> = out
+            .split(|&b| b == b'\n')
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::from_slice(s).unwrap())
+            .collect();
+        let tr_content = parsed[1]["message"]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tr_content[0]["text"], "Plan shown (2 steps).");
+        assert_eq!(
+            tr_content[1]["text"],
+            "<system-reminder>Keep this reminder intact</system-reminder>"
+        );
+        let tur = parsed[1]["toolUseResult"].as_array().unwrap();
+        assert_eq!(tur[0]["text"], "Plan shown (2 steps).");
+        assert_eq!(
+            tur[1]["text"],
+            "<system-reminder>Keep this result reminder</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn partial_tail_backup_is_not_inspectable_and_backup_entries_bails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude_sandbox");
+        let proj = root.join("projects/p");
+        fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("partial-sess.jsonl");
+        let line = json!({
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": null,
+            "message": {"role": "user", "content": "Hello"}
+        });
+        let raw = format!("{}\n", serde_json::to_string(&line).unwrap());
+        fs::write(&path, raw.as_bytes()).unwrap();
+        let backup_root = dir.path().join("backups");
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root,
+            backup_root: backup_root.clone(),
+        });
+        let bdir = provider
+            .tail_backup_path(
+                &path,
+                "partial-sess",
+                "web_edit",
+                10,
+                raw.len() as u64,
+                Some(&raw.as_bytes()[10..]),
+            )
+            .unwrap();
+        let list = provider
+            .call(
+                "backups",
+                &json!({"cid": "partial-sess"}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let b = &list["groups"][0]["backups"][0];
+        assert_eq!(b["inspectable"], false);
+        assert_eq!(b["restorable"], true);
+        let err = provider
+            .call(
+                "backup_entries",
+                &json!({"backup_dir": bdir.to_string_lossy()}),
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("частичной резервной копии"));
+    }
+
+    #[test]
+    fn delete_batch_and_single_preserve_duplicate_uuid_and_validate_cycle_before_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude_sandbox");
+        let proj = root.join("projects/p");
+        fs::create_dir_all(&proj).unwrap();
+        let path = proj.join("dup-head.jsonl");
+        let rows = vec![
+            json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"Head keep"}}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"Mid"}]}}),
+            json!({"type":"user","uuid":"u1","parentUuid":"a1","message":{"role":"user","content":"Dup tail"}}),
+            json!({"type":"assistant","uuid":"a2","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"After dup"}]}}),
+        ];
+        let mut raw = Vec::new();
+        for r in &rows {
+            raw.extend_from_slice(serde_json::to_string(r).unwrap().as_bytes());
+            raw.push(b'\n');
+        }
+        fs::write(&path, &raw).unwrap();
+        let backup_root = dir.path().join("backups");
+        let provider = ClaudeProvider::new(ProviderPaths {
+            id: "claude".into(),
+            name: "Claude".into(),
+            short: "CL".into(),
+            root: root.clone(),
+            backup_root: backup_root.clone(),
+        });
+        let lines = j::read_lines(&path).unwrap();
+        provider
+            .call(
+                "delete_batch",
+                &json!({"cid": "dup-head", "keys": [format!("b{}", lines[2].offset)]}),
+                &OpContext::default(),
+            )
+            .unwrap();
+        let after: Vec<Value> = j::read_lines(&path)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.obj().unwrap())
+            .collect();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[2]["parentUuid"], "u1");
+
+        let cycle_path = proj.join("cycle-single.jsonl");
+        let cycle_line = json!({"type":"user","uuid":"cyc1","parentUuid":"cyc1","message":{"role":"user","content":"Cycle"}});
+        fs::write(
+            &cycle_path,
+            format!("{}\n", serde_json::to_string(&cycle_line).unwrap()),
+        )
+        .unwrap();
+        let err = provider
+            .call(
+                "delete_single",
+                &json!({"cid": "cycle-single", "key": "b0"}),
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("циклическая ссылка"));
+        assert!(!backup_root.join("cycle-single").exists());
     }
 }

@@ -997,3 +997,55 @@ fn startup_convs_parallel_scan_and_opencode_antigravity_hinted_search_work() {
         );
     }
 }
+
+#[test]
+fn antigravity_and_opencode_visit_entry_sizes_match_visit_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = Service::new(AppPaths::isolated(dir.path()), Arc::new(|_| {})).unwrap();
+    let doc = json!({
+        "meta": {
+            "source_provider": "fixture",
+            "source_id": "size-parity",
+            "title": "Size Parity",
+            "directory": ""
+        },
+        "entries": [
+            {"kind": "user", "subtype": "prompt", "text": "Привет мир с юникодом", "ts": "2026-12-28T10:00:00Z"},
+            {"kind": "assistant", "subtype": "reply", "text": "Ответ модели с текстом", "ts": "2026-12-28T10:00:01Z"},
+            {"kind": "tool", "subtype": "thinking", "tool": "thinking", "label": "thinking", "text": "Размышления 12345", "ts": "2026-12-28T10:00:02Z"},
+            {"kind": "tool", "subtype": "tool_use", "tool": "shell", "label": "shell", "text": "echo parity", "ts": "2026-12-28T10:00:03Z"},
+            {"kind": "tool", "subtype": "tool_result", "tool": "shell", "label": "shell", "text": "parity\n", "ts": "2026-12-28T10:00:04Z"},
+            {"kind": "error", "subtype": "error", "label": "err", "text": "sample error text", "ts": "2026-12-28T10:00:05Z"}
+        ]
+    });
+    for pid in ["antigravity", "opencode"] {
+        let prov = svc.provider(pid).unwrap();
+        let imp = converter::import_doc_to_provider(&doc, prov.as_ref(), None, true).unwrap();
+        let cid = imp["cid"].as_str().unwrap().to_owned();
+        let mut full = Vec::new();
+        prov.visit_entries(&cid, &mut |e| {
+            full.push((
+                e.key.to_owned(),
+                e.kind.to_owned(),
+                e.subtype.to_owned(),
+                e.label.to_owned(),
+                e.text.len(),
+            ));
+            true
+        })
+        .unwrap();
+        let mut sized = Vec::new();
+        prov.visit_entry_sizes(&cid, &mut |e| {
+            sized.push((
+                e.key.to_owned(),
+                e.kind.to_owned(),
+                e.subtype.to_owned(),
+                e.label.to_owned(),
+                e.bytes,
+            ));
+            true
+        })
+        .unwrap();
+        assert_eq!(sized, full, "{pid}: visit_entry_sizes mismatch");
+    }
+}

@@ -4,10 +4,30 @@ use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Statu
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
+    cell::Cell,
     collections::HashMap,
     io::{Read, Write},
     time::Instant,
 };
+
+thread_local! {
+    static WORKER_LIMIT: Cell<usize> = const { Cell::new(0) };
+}
+
+struct WorkerLimitGuard(usize);
+
+impl Drop for WorkerLimitGuard {
+    fn drop(&mut self) {
+        WORKER_LIMIT.with(|cell| cell.set(self.0));
+    }
+}
+
+pub fn with_worker_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    let prev = WORKER_LIMIT.with(|cell| cell.replace(limit));
+    let _guard = WorkerLimitGuard(prev);
+    f()
+}
 
 const MAGIC: &[u8; 8] = b"K1TTYP1\0";
 const PREFIX_SIZE: usize = 72;
@@ -23,7 +43,14 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    ::hex::encode(bytes)
+}
+fn field_str<'a>(v: &'a Value, name: &str) -> Cow<'a, str> {
+    match &v[name] {
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Null => Cow::Borrowed(""),
+        other => Cow::Owned(other.to_string()),
+    }
 }
 fn string(v: &Value) -> String {
     match v {
@@ -134,33 +161,45 @@ fn encode_lzma(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 fn encode_block(raw: &[u8], preset: &str) -> Result<(String, Vec<u8>)> {
-    let mut best = ("store".to_owned(), raw.to_vec());
     let level = match preset {
         "fast" => 6,
         "ultra" => 22,
         _ => 19,
     };
     let (zstd, lzma) = if preset == "ultra" {
-        std::thread::scope(|scope| -> Result<_> {
-            let zstd = scope.spawn(|| encode_zstd(raw, level));
-            let lzma = encode_lzma(raw)?;
-            let zstd = zstd
-                .join()
-                .map_err(|_| anyhow::anyhow!("Сбой потока сжатия"))??;
-            Ok((zstd, Some(lzma)))
-        })?
+        if WORKER_LIMIT.with(Cell::get) == 1 {
+            (encode_zstd(raw, level)?, Some(encode_lzma(raw)?))
+        } else {
+            std::thread::scope(|scope| -> Result<_> {
+                let zstd = scope.spawn(|| encode_zstd(raw, level));
+                let lzma = encode_lzma(raw)?;
+                let zstd = zstd
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Сбой потока сжатия"))??;
+                Ok((zstd, Some(lzma)))
+            })?
+        }
     } else {
         (encode_zstd(raw, level)?, None)
     };
-    if zstd.len() < best.1.len() {
-        best = ("zstd".into(), zstd);
+    let mut best_codec = "store";
+    let mut best_len = raw.len();
+    let mut best_data: Option<Vec<u8>> = None;
+    if zstd.len() < best_len {
+        best_codec = "zstd";
+        best_len = zstd.len();
+        best_data = Some(zstd);
     }
     if let Some(lzma) = lzma {
-        if lzma.len() < best.1.len() {
-            best = ("lzma2".into(), lzma);
+        if lzma.len() < best_len {
+            best_codec = "lzma2";
+            best_data = Some(lzma);
         }
     }
-    Ok(best)
+    Ok((
+        best_codec.to_owned(),
+        best_data.unwrap_or_else(|| raw.to_vec()),
+    ))
 }
 fn decode_block(codec: &str, packed: &[u8], expected: usize) -> Result<Vec<u8>> {
     ensure!(
@@ -195,13 +234,13 @@ fn decode_block(codec: &str, packed: &[u8], expected: usize) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-fn intern(map: &mut HashMap<String, usize>, strings: &mut Vec<String>, s: String) -> usize {
-    if let Some(i) = map.get(&s) {
-        return *i;
+fn intern(map: &mut HashMap<String, usize>, strings: &mut Vec<String>, s: &str) -> usize {
+    if let Some(&i) = map.get(s) {
+        return i;
     }
     let i = strings.len();
-    strings.push(s.clone());
-    map.insert(s, i);
+    strings.push(s.to_owned());
+    map.insert(s.to_owned(), i);
     i
 }
 
@@ -220,31 +259,32 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
     );
     let mut strings = vec![String::new()];
     let mut intern_map = HashMap::from([(String::new(), 0)]);
-    let mut columns: Vec<Vec<usize>> = (0..6).map(|_| Vec::new()).collect();
-    let mut deltas: Vec<Option<i64>> = Vec::new();
-    let mut body_ids: Vec<i64> = Vec::new();
+    let mut columns: Vec<Vec<usize>> = (0..6).map(|_| Vec::with_capacity(entries.len())).collect();
+    let mut deltas: Vec<Option<i64>> = Vec::with_capacity(entries.len());
+    let mut body_ids: Vec<i64> = Vec::with_capacity(entries.len());
     let mut unique_bodies: Vec<Vec<u8>> = Vec::new();
     let mut body_hashes = HashMap::new();
     let mut body_groups: Vec<(String, String)> = Vec::new();
     let mut previous = 0i64;
     let (mut total_body, mut exact_dedup, mut total_expanded) = (0usize, 0usize, 0usize);
     for entry in entries {
-        let kind = if field(entry, "kind").is_empty() {
-            "assistant".into()
+        let kind_raw = field_str(entry, "kind");
+        let kind = if kind_raw.is_empty() {
+            "assistant"
         } else {
-            field(entry, "kind")
+            kind_raw.as_ref()
         };
         for (i, key) in ["kind", "subtype", "label", "tool", "status", "code"]
             .iter()
             .enumerate()
         {
             let value = if i == 0 {
-                kind.clone()
+                Cow::Borrowed(kind)
             } else {
-                field(entry, key)
+                field_str(entry, key)
             };
             reserve_reconstructed(&mut total_expanded, value.len(), MAX_TOTAL)?;
-            columns[i].push(intern(&mut intern_map, &mut strings, value));
+            columns[i].push(intern(&mut intern_map, &mut strings, value.as_ref()));
         }
         let ms = timestamp_ms(&entry["ts"]);
         if ms != 0 {
@@ -254,37 +294,47 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
         } else {
             deltas.push(None);
         }
-        let text = field(entry, "text").into_bytes();
-        total_body = checked_add(total_body, text.len())?;
-        reserve_reconstructed(&mut total_expanded, text.len(), MAX_TOTAL)?;
-        if text.is_empty() {
+        let text = field_str(entry, "text");
+        let text_bytes = text.as_bytes();
+        total_body = checked_add(total_body, text_bytes.len())?;
+        reserve_reconstructed(&mut total_expanded, text_bytes.len(), MAX_TOTAL)?;
+        if text_bytes.is_empty() {
             body_ids.push(-1);
             continue;
         }
-        let hash = digest(&text);
+        let hash = digest(text_bytes);
         let bid = if let Some(bid) = body_hashes.get(&hash) {
-            exact_dedup += text.len();
+            exact_dedup += text_bytes.len();
             *bid
         } else {
             let id = unique_bodies.len();
-            let tool = if field(entry, "tool").is_empty() {
-                field(entry, "subtype")
-            } else {
-                field(entry, "tool")
+            let tool = {
+                let t = field_str(entry, "tool");
+                if t.is_empty() {
+                    field_str(entry, "subtype").into_owned()
+                } else {
+                    t.into_owned()
+                }
             };
-            unique_bodies.push(text);
+            let owned = match text {
+                Cow::Owned(s) => s.into_bytes(),
+                Cow::Borrowed(s) => s.as_bytes().to_vec(),
+            };
+            unique_bodies.push(owned);
             body_hashes.insert(hash, id);
-            body_groups.push((kind, tool));
+            body_groups.push((kind.to_owned(), tool));
             id
         };
         body_ids.push(bid as i64);
     }
+    drop(body_hashes);
+    drop(intern_map);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut chunk_hashes = HashMap::new();
     let mut chunk_groups = Vec::new();
-    let mut body_chunks: Vec<Vec<usize>> = Vec::new();
+    let mut body_chunks: Vec<Vec<usize>> = Vec::with_capacity(unique_bodies.len());
     let mut chunk_dedup = 0usize;
-    for (bi, body) in unique_bodies.iter().enumerate() {
+    for (body, (kind_group, tool_group)) in unique_bodies.into_iter().zip(body_groups.into_iter()) {
         let mut refs = Vec::new();
         for chunk in body.chunks(CHUNK_SIZE) {
             let hash = digest(chunk);
@@ -295,19 +345,29 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
                 let cid = chunks.len();
                 chunks.push(chunk.to_vec());
                 chunk_hashes.insert(hash, cid);
-                chunk_groups.push((body_groups[bi].0.clone(), body_groups[bi].1.clone(), cid));
+                chunk_groups.push((kind_group.clone(), tool_group.clone(), cid));
                 cid
             };
             refs.push(cid);
         }
         body_chunks.push(refs);
     }
+    drop(chunk_hashes);
     let meta = doc["meta"].as_object().cloned().unwrap_or_default();
     let col_obj = json!({"meta":meta,"strings":strings,"kinds":columns[0],"subtypes":columns[1],
         "labels":columns[2],"tools":columns[3],"statuses":columns[4],"codes":columns[5],
         "ts_deltas":deltas,"body_ids":body_ids,"body_chunks":body_chunks});
+    drop(meta);
+    drop(strings);
+    drop(columns);
+    drop(deltas);
+    drop(body_ids);
+    drop(body_chunks);
     let col_bytes = serde_json::to_vec(&col_obj)?;
-    let stored_bytes = chunks.iter().try_fold(col_bytes.len(), |total, chunk| {
+    drop(col_obj);
+    let col_bytes_len = col_bytes.len();
+    let unique_chunks_len = chunks.len();
+    let stored_bytes = chunks.iter().try_fold(col_bytes_len, |total, chunk| {
         checked_add(total, chunk.len())
     })?;
     ensure!(
@@ -332,35 +392,67 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
         loc
     };
     let col_locs: Vec<_> = col_bytes.chunks(CHUNK_SIZE).map(&mut append).collect();
-    let mut chunk_locs = vec![[0usize; 3]; chunks.len()];
+    drop(col_bytes);
+    let mut chunk_locs = vec![[0usize; 3]; unique_chunks_len];
     chunk_groups.sort();
     for (_, _, cid) in chunk_groups {
         chunk_locs[cid] = append(&chunks[cid]);
     }
-    let mut blocks = Vec::new();
-    let mut encoded = Vec::new();
+    drop(chunks);
+    let mut blocks = Vec::with_capacity(raw_blocks.len());
+    let mut encoded = Vec::with_capacity(raw_blocks.len());
     let mut codec_counts = serde_json::Map::new();
     let mut offset = HEADER_SIZE;
-    let workers = std::thread::available_parallelism()
+    let mut workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .min(6);
-    for batch in raw_blocks.chunks(workers) {
-        let results = std::thread::scope(|scope| -> Result<Vec<_>> {
-            let tasks: Vec<_> = batch
-                .iter()
-                .map(|block| scope.spawn(move || encode_block(block, preset)))
-                .collect();
-            tasks
+    let cap = WORKER_LIMIT.with(Cell::get);
+    if cap > 0 {
+        workers = workers.min(cap);
+    }
+    workers = workers.max(1);
+    let encode_one = |block: Vec<u8>| -> Result<(usize, String, String, Vec<u8>)> {
+        let raw_len = block.len();
+        let hash = hex(&digest(&block));
+        let (codec, packed) = encode_block(&block, preset)?;
+        drop(block);
+        Ok((raw_len, hash, codec, packed))
+    };
+    let mut raw_iter = raw_blocks.into_iter();
+    loop {
+        let mut batch = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            match raw_iter.next() {
+                Some(block) => batch.push(block),
+                None => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let results: Vec<(usize, String, String, Vec<u8>)> = if batch.len() == 1 || workers == 1 {
+            batch
                 .into_iter()
-                .map(|task| {
-                    task.join()
-                        .map_err(|_| anyhow::anyhow!("Сбой потока сжатия"))?
-                })
-                .collect()
-        })?;
-        for (block, (codec, packed)) in batch.iter().zip(results) {
-            blocks.push(json!({"o":offset,"p":packed.len(),"r":block.len(),"c":codec,"h":hex(&digest(block))}));
+                .map(&encode_one)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            std::thread::scope(|scope| -> Result<Vec<_>> {
+                let tasks: Vec<_> = batch
+                    .into_iter()
+                    .map(|block| scope.spawn(move || encode_one(block)))
+                    .collect();
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        task.join()
+                            .map_err(|_| anyhow::anyhow!("Сбой потока сжатия"))?
+                    })
+                    .collect()
+            })?
+        };
+        for (raw_len, hash, codec, packed) in results {
+            blocks.push(json!({"o":offset,"p":packed.len(),"r":raw_len,"c":codec,"h":hash}));
             let count = codec_counts
                 .get(&codec)
                 .and_then(Value::as_u64)
@@ -372,7 +464,7 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
         }
     }
     let raw_bytes =
-        (total_body + col_bytes.len()).max(doc["meta"]["raw_size"].as_u64().unwrap_or(0) as usize);
+        (total_body + col_bytes_len).max(doc["meta"]["raw_size"].as_u64().unwrap_or(0) as usize);
     let dedup_bytes = exact_dedup + chunk_dedup;
     let index = json!({"format":"K1TTY-PACK","version":1,"preset":preset,
         "created_at":Utc::now().to_rfc3339_opts(SecondsFormat::Micros,true),"include_tools":include_tools,
@@ -381,7 +473,7 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
             "user_count":entries.iter().filter(|e| e["kind"]=="user").count(),
             "assistant_count":entries.iter().filter(|e| e["kind"]=="assistant").count(),"raw_bytes":raw_bytes},
         "col_locs":col_locs,"chunk_locs":chunk_locs,"blocks":blocks,
-        "stats":{"dedup_bytes":dedup_bytes,"unique_chunks":chunks.len(),"codecs":codec_counts}});
+        "stats":{"dedup_bytes":dedup_bytes,"unique_chunks":unique_chunks_len,"codecs":codec_counts}});
     let index_raw = serde_json::to_vec(&index)?;
     ensure!(
         index_raw.len() <= MAX_INDEX,
@@ -390,7 +482,7 @@ pub fn pack_chat(doc: &Value, preset: &str, include_tools: bool) -> Result<(Vec<
     let mut zlib = ZlibEncoder::new(Vec::new(), Compression::best());
     zlib.write_all(&index_raw)?;
     let index_packed = zlib.finish()?;
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(checked_add(offset, index_packed.len())?);
     output.extend_from_slice(MAGIC);
     output.extend_from_slice(&1u16.to_le_bytes());
     output.extend_from_slice(&(u16::from(include_tools)).to_le_bytes());
@@ -520,7 +612,7 @@ fn unpack_chat_with_limit(data: &[u8], reconstruction_limit: usize) -> Result<Va
     );
     let mut total = 0usize;
     let mut previous_end = HEADER_SIZE;
-    let mut blocks = Vec::new();
+    let mut block_specs: Vec<(&str, &[u8], usize, &str)> = Vec::with_capacity(metas.len());
     for bm in metas {
         let (offset, packed_len, raw_len) = (size(&bm["o"])?, size(&bm["p"])?, size(&bm["r"])?);
         let end = checked_add(offset, packed_len)?;
@@ -534,27 +626,61 @@ fn unpack_chat_with_limit(data: &[u8], reconstruction_limit: usize) -> Result<Va
             total <= MAX_TOTAL,
             "Распакованный архив превышает лимит 2 ГиБ"
         );
-        let block = decode_block(
-            bm["c"].as_str().context("Некорректный кодек")?,
-            &data[offset..end],
-            raw_len,
-        )?;
-        ensure!(
-            hex(&digest(&block)) == field(bm, "h"),
-            "Повреждён блок данных (SHA-256 не совпал)"
-        );
-        blocks.push(block);
+        let codec = bm["c"].as_str().context("Некорректный кодек")?;
+        let expected_hash = bm["h"].as_str().unwrap_or("");
+        block_specs.push((codec, &data[offset..end], raw_len, expected_hash));
     }
-    let mut col_bytes = Vec::new();
-    for loc in array(&index, "col_locs")? {
-        let bytes = location(loc, &blocks)?;
-        ensure!(
-            checked_add(col_bytes.len(), bytes.len())? <= MAX_TOTAL,
-            "Слишком большая таблица записей"
-        );
-        col_bytes.extend_from_slice(bytes);
+    let decode_and_verify =
+        |codec: &str, packed: &[u8], raw_len: usize, expected_hash: &str| -> Result<Vec<u8>> {
+            let block = decode_block(codec, packed, raw_len)?;
+            ensure!(
+                hex(&digest(&block)) == expected_hash,
+                "Повреждён блок данных (SHA-256 не совпал)"
+            );
+            Ok(block)
+        };
+    let mut blocks = Vec::with_capacity(block_specs.len());
+    if block_specs.len() <= 1 {
+        for (codec, packed, raw_len, expected_hash) in block_specs {
+            blocks.push(decode_and_verify(codec, packed, raw_len, expected_hash)?);
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(6);
+        for batch in block_specs.chunks(workers) {
+            let decoded = std::thread::scope(|scope| -> Result<Vec<Vec<u8>>> {
+                let tasks: Vec<_> = batch
+                    .iter()
+                    .map(|&(codec, packed, raw_len, expected_hash)| {
+                        scope
+                            .spawn(move || decode_and_verify(codec, packed, raw_len, expected_hash))
+                    })
+                    .collect();
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        task.join()
+                            .map_err(|_| anyhow::anyhow!("Сбой потока распаковки"))?
+                    })
+                    .collect()
+            })?;
+            blocks.extend(decoded);
+        }
+    }
+    let col_locs = array(&index, "col_locs")?;
+    let mut col_total = 0usize;
+    for loc in col_locs {
+        col_total = checked_add(col_total, location(loc, &blocks)?.len())?;
+        ensure!(col_total <= MAX_TOTAL, "Слишком большая таблица записей");
+    }
+    let mut col_bytes = Vec::with_capacity(col_total);
+    for loc in col_locs {
+        col_bytes.extend_from_slice(location(loc, &blocks)?);
     }
     let cols: Value = serde_json::from_slice(&col_bytes).context("Повреждена таблица записей")?;
+    drop(col_bytes);
     let strings = array(&cols, "strings")?;
     let kinds = array(&cols, "kinds")?;
     ensure!(kinds.len() <= MAX_ENTRIES, "Слишком много записей в архиве");
@@ -578,19 +704,26 @@ fn unpack_chat_with_limit(data: &[u8], reconstruction_limit: usize) -> Result<Va
     }
     let body_chunks = array(&cols, "body_chunks")?;
     let chunk_locs = array(&index, "chunk_locs")?;
+    let mut bid_refs = vec![0u32; body_chunks.len()];
+    for val in columns[7] {
+        let bid = val.as_i64().context("Некорректный номер сообщения")?;
+        if bid >= 0 {
+            let idx = usize::try_from(bid)?;
+            let slot = bid_refs.get_mut(idx).context("Неизвестное сообщение")?;
+            *slot = slot.saturating_add(1);
+        }
+    }
     let mut body_cache: HashMap<usize, String> = HashMap::new();
     let mut entries = Vec::with_capacity(kinds.len());
     let mut ms = 0i64;
     let mut reconstructed = 0usize;
     for i in 0..kinds.len() {
-        let mut fields = Vec::new();
-        for col in &columns[..6] {
-            fields.push(
-                strings
-                    .get(size(&col[i])?)
-                    .and_then(Value::as_str)
-                    .context("Некорректная ссылка на строку")?,
-            );
+        let mut fields = [""; 6];
+        for (fi, col) in columns[..6].iter().enumerate() {
+            fields[fi] = strings
+                .get(size(&col[i])?)
+                .and_then(Value::as_str)
+                .context("Некорректная ссылка на строку")?;
         }
         for field in &fields {
             reserve_reconstructed(&mut reconstructed, field.len(), reconstruction_limit)?;
@@ -611,9 +744,17 @@ fn unpack_chat_with_limit(data: &[u8], reconstruction_limit: usize) -> Result<Va
             String::new()
         } else {
             let bid = usize::try_from(bid)?;
-            if let Some(text) = body_cache.get(&bid) {
+            let rem = bid_refs.get_mut(bid).context("Неизвестное сообщение")?;
+            let remaining_before = *rem;
+            *rem = rem.saturating_sub(1);
+            let cached = if remaining_before == 1 {
+                body_cache.remove(&bid)
+            } else {
+                body_cache.get(&bid).cloned()
+            };
+            if let Some(text) = cached {
                 reserve_reconstructed(&mut reconstructed, text.len(), reconstruction_limit)?;
-                text.clone()
+                text
             } else {
                 let refs = body_chunks
                     .get(bid)
@@ -635,13 +776,24 @@ fn unpack_chat_with_limit(data: &[u8], reconstruction_limit: usize) -> Result<Va
                     let part = location(loc, &blocks)?;
                     bytes.extend_from_slice(part);
                 }
-                reserve_reconstructed(
-                    &mut reconstructed,
-                    lossy_utf8_len(&bytes)?,
-                    reconstruction_limit,
-                )?;
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                body_cache.insert(bid, text.clone());
+                let text = match String::from_utf8(bytes) {
+                    Ok(s) => {
+                        reserve_reconstructed(&mut reconstructed, s.len(), reconstruction_limit)?;
+                        s
+                    }
+                    Err(err) => {
+                        let bytes = err.into_bytes();
+                        reserve_reconstructed(
+                            &mut reconstructed,
+                            lossy_utf8_len(&bytes)?,
+                            reconstruction_limit,
+                        )?;
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                };
+                if remaining_before > 1 {
+                    body_cache.insert(bid, text.clone());
+                }
                 text
             }
         };
@@ -740,5 +892,131 @@ mod tests {
             corrupt[HEADER_SIZE] ^= 1;
             assert!(unpack_chat(&corrupt).is_err());
         }
+    }
+
+    #[test]
+    fn multiblock_parallel_unpack_roundtrips_and_detects_corruption() {
+        let entries = (0..180)
+            .map(|i| {
+                let mut payload = String::with_capacity(60 * 1024);
+                let chunk = format!("block_{i}_payload_");
+                while payload.len() < 60 * 1024 {
+                    payload.push_str(&chunk);
+                }
+                payload.truncate(60 * 1024);
+                json!({
+                    "kind": if i % 2 == 0 { "user" } else { "assistant" },
+                    "subtype": "text",
+                    "text": payload,
+                    "ts": format!("2026-12-28T00:{:02}:{:02}Z", (i / 60) % 60, i % 60)
+                })
+            })
+            .collect::<Vec<_>>();
+        let doc = json!({
+            "meta": {"title": "MultiBlock Test", "source_provider": "codex"},
+            "entries": entries
+        });
+        let (packed, _) = pack_chat(&doc, "fast", true).unwrap();
+        let (index, _) = read_header_index(&packed).unwrap();
+        let blocks = index["blocks"].as_array().unwrap();
+        assert!(blocks.len() > 1, "expected > 1 block, got {}", blocks.len());
+
+        let out = unpack_chat(&packed).unwrap();
+        let decoded = out["entries"].as_array().unwrap();
+        assert_eq!(decoded.len(), 180);
+        for i in [0usize, 1, 89, 179] {
+            assert_eq!(decoded[i]["text"], doc["entries"][i]["text"]);
+        }
+
+        let second_off = blocks[1]["o"].as_u64().unwrap() as usize;
+        let mut corrupt = packed;
+        corrupt[second_off] ^= 1;
+        assert!(unpack_chat(&corrupt).is_err());
+    }
+
+    #[test]
+    fn unpack_handles_single_ref_and_multi_ref_bodies() {
+        let unique = "unique-single-ref-body-content";
+        let shared = "shared-multi-ref-body-content";
+        let doc = json!({
+            "meta": {"title": "RefCount Test", "source_provider": "codex"},
+            "entries": [
+                {"kind": "user", "subtype": "text", "text": unique, "ts": "2026-12-28T00:00:01Z"},
+                {"kind": "assistant", "subtype": "text", "text": shared, "ts": "2026-12-28T00:00:02Z"},
+                {"kind": "user", "subtype": "text", "text": shared, "ts": "2026-12-28T00:00:03Z"},
+                {"kind": "assistant", "subtype": "text", "text": shared, "ts": "2026-12-28T00:00:04Z"}
+            ]
+        });
+        let (packed, _) = pack_chat(&doc, "balanced", true).unwrap();
+        let out = unpack_chat_with_limit(&packed, MAX_TOTAL).unwrap();
+        let decoded = out["entries"].as_array().unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0]["text"], unique);
+        assert_eq!(decoded[1]["text"], shared);
+        assert_eq!(decoded[2]["text"], shared);
+        assert_eq!(decoded[3]["text"], shared);
+    }
+
+    #[test]
+    fn with_worker_limit_roundtrips_identically_and_restores_on_panic() {
+        let entries = (0..180)
+            .map(|i| {
+                let mut payload = String::with_capacity(60 * 1024);
+                let chunk = format!("limit_block_{i}_data_");
+                while payload.len() < 60 * 1024 {
+                    payload.push_str(&chunk);
+                }
+                payload.truncate(60 * 1024);
+                json!({
+                    "kind": if i % 2 == 0 { "user" } else { "assistant" },
+                    "subtype": "text",
+                    "text": payload,
+                    "ts": format!("2026-12-28T01:{:02}:{:02}Z", (i / 60) % 60, i % 60)
+                })
+            })
+            .collect::<Vec<_>>();
+        let doc = json!({
+            "meta": {"title": "Worker Limit Test", "source_provider": "codex"},
+            "entries": entries
+        });
+
+        let (default_bytes, _) = pack_chat(&doc, "fast", true).unwrap();
+        let (limited_bytes, _) = with_worker_limit(1, || pack_chat(&doc, "fast", true)).unwrap();
+        assert_eq!(WORKER_LIMIT.with(Cell::get), 0);
+
+        let (default_index, _) = read_header_index(&default_bytes).unwrap();
+        let (limited_index, _) = read_header_index(&limited_bytes).unwrap();
+        assert!(default_index["blocks"].as_array().unwrap().len() > 1);
+        assert_eq!(default_index["blocks"], limited_index["blocks"]);
+
+        let default_out = unpack_chat(&default_bytes).unwrap();
+        let limited_out = unpack_chat(&limited_bytes).unwrap();
+        assert_eq!(default_out["meta"], limited_out["meta"]);
+        assert_eq!(default_out["entries"], limited_out["entries"]);
+
+        let small_doc = json!({
+            "meta": {"title": "Ultra Limit Test", "source_provider": "claude"},
+            "entries": [
+                {"kind": "user", "text": "Repeated payload ".repeat(500), "ts": "2026-12-28T02:00:00Z"},
+                {"kind": "assistant", "text": "Repeated payload ".repeat(500), "ts": "2026-12-28T02:00:01Z"},
+                {"kind": "tool", "subtype": "thinking", "text": "", "ts": null}
+            ]
+        });
+        let (ultra_default, _) = pack_chat(&small_doc, "ultra", true).unwrap();
+        let (ultra_limited, _) =
+            with_worker_limit(1, || pack_chat(&small_doc, "ultra", true)).unwrap();
+        assert_eq!(
+            unpack_chat(&ultra_default).unwrap()["entries"],
+            unpack_chat(&ultra_limited).unwrap()["entries"]
+        );
+
+        let panic_res = std::panic::catch_unwind(|| {
+            with_worker_limit(2, || {
+                assert_eq!(WORKER_LIMIT.with(Cell::get), 2);
+                panic!("intentional unwind");
+            })
+        });
+        assert!(panic_res.is_err());
+        assert_eq!(WORKER_LIMIT.with(Cell::get), 0);
     }
 }

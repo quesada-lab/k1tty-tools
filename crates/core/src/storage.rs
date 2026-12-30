@@ -115,7 +115,7 @@ pub fn read_json(path: &Path) -> Result<Value> {
 
 pub fn read_jsonl(path: &Path) -> Result<Vec<Value>> {
     use std::io::BufRead;
-    let input = std::io::BufReader::new(fs::File::open(path)?);
+    let input = std::io::BufReader::with_capacity(256 * 1024, fs::File::open(path)?);
     let mut out = Vec::new();
     for line in input.split(b'\n') {
         let line = line?;
@@ -143,12 +143,32 @@ pub fn backup_path(root: &Path, requested: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+fn normalize_cache_key(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(stripped.replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(stripped)
+    }
+}
+
 fn backup_size_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, u64)>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, u64)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn cached_backup_size(bdir: &Path) -> u64 {
+    let key = normalize_cache_key(bdir);
     let meta_path = bdir.join("backup.meta.json");
     let sig = fs::metadata(&meta_path).ok().map(|m| {
         let len = m.len();
@@ -164,7 +184,7 @@ pub fn cached_backup_size(bdir: &Path) -> u64 {
         let cache = backup_size_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(&(clen, cmtime, csize)) = cache.get(bdir) {
+        if let Some(&(clen, cmtime, csize)) = cache.get(&key) {
             if clen == len && cmtime == mtime {
                 return csize;
             }
@@ -178,16 +198,17 @@ pub fn cached_backup_size(bdir: &Path) -> u64 {
         if cache.len() >= 4096 {
             cache.clear();
         }
-        cache.insert(bdir.to_path_buf(), (len, mtime, sz));
+        cache.insert(key, (len, mtime, sz));
     }
     sz
 }
 
 pub fn evict_backup_size_cache(bdir: &Path) {
+    let key = normalize_cache_key(bdir);
     backup_size_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(bdir);
+        .remove(&key);
 }
 
 pub fn backup_summary(paths: &crate::provider::ProviderPaths) -> Value {
@@ -246,8 +267,9 @@ pub fn backup_summary(paths: &crate::provider::ProviderPaths) -> Value {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (bdir, sig) in probed {
+            let key = normalize_cache_key(&bdir);
             if let Some((len, mtime)) = sig {
-                if let Some(&(clen, cmtime, csize)) = cache.get(&bdir) {
+                if let Some(&(clen, cmtime, csize)) = cache.get(&key) {
                     if clen == len && cmtime == mtime {
                         bytes += csize;
                         continue;
@@ -270,7 +292,7 @@ pub fn backup_summary(paths: &crate::provider::ProviderPaths) -> Value {
         for (bdir, sig, sz) in computed {
             bytes += sz;
             if let Some((len, mtime)) = sig {
-                cache.insert(bdir, (len, mtime, sz));
+                cache.insert(normalize_cache_key(&bdir), (len, mtime, sz));
             }
         }
     }
@@ -310,4 +332,64 @@ pub fn delete_all_backups(paths: &crate::provider::ProviderPaths) -> Result<Valu
         }
     }
     Ok(json!({"provider":paths.id,"name":paths.name,"deleted_count":count,"freed_bytes":freed}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cache_key_strips_windows_verbatim_prefixes() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_cache_key(Path::new(r"\\?\C:\backups\cid\snap")),
+                PathBuf::from(r"c:\backups\cid\snap")
+            );
+            assert_eq!(
+                normalize_cache_key(Path::new("C:/Backups/CID/Snap")),
+                PathBuf::from(r"c:\backups\cid\snap")
+            );
+            assert_eq!(
+                normalize_cache_key(Path::new(r"\\?\UNC\server\share\snap")),
+                PathBuf::from(r"\\server\share\snap")
+            );
+            assert_eq!(
+                normalize_cache_key(Path::new("/tmp/backups/snap")),
+                PathBuf::from(r"\tmp\backups\snap")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_cache_key(Path::new(r"\\?\C:\backups\cid\snap")),
+                PathBuf::from(r"C:\backups\cid\snap")
+            );
+            assert_eq!(
+                normalize_cache_key(Path::new(r"\\?\UNC\server\share\snap")),
+                PathBuf::from(r"\\server\share\snap")
+            );
+            assert_eq!(
+                normalize_cache_key(Path::new("/tmp/backups/snap")),
+                PathBuf::from("/tmp/backups/snap")
+            );
+        }
+    }
+
+    #[test]
+    fn backup_size_cache_hits_and_evicts_across_verbatim_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bdir = tmp.path().join("snap");
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(bdir.join("backup.meta.json"), b"{}").unwrap();
+        fs::write(bdir.join("data.bin"), vec![1u8; 128]).unwrap();
+        let verbatim = PathBuf::from(format!(r"\\?\{}", bdir.to_string_lossy()));
+        let key = normalize_cache_key(&bdir);
+        let sz = cached_backup_size(&bdir);
+        assert_eq!(sz, 130);
+        assert!(backup_size_cache().lock().unwrap().contains_key(&key));
+        assert_eq!(cached_backup_size(&verbatim), 130);
+        evict_backup_size_cache(&verbatim);
+        assert!(!backup_size_cache().lock().unwrap().contains_key(&key));
+    }
 }

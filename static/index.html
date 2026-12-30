@@ -6,7 +6,6 @@
 <title>K1tty Tools</title>
 <script src="/static/appearance.js"></script>
 <link rel="stylesheet" href="/static/fonts/fonts.css">
-<link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
 <link rel="stylesheet" href="/static/style.css">
 <link rel="stylesheet" href="/static/design.css">
 <link rel="stylesheet" href="/static/appearance.css">
@@ -67,6 +66,7 @@
   <symbol id="i-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
   <symbol id="i-pin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
   <symbol id="i-check-square" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-list-checks" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></symbol>
   <symbol id="i-command" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></symbol>
   <symbol id="i-gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/></symbol>
@@ -576,6 +576,11 @@
             <section class="insp-section" id="inspActionsSec">
               <div class="insp-sec-lbl" data-i18n="inspector_tools">Действия</div>
               <div class="insp-card insp-group">
+                <button class="insp-row-btn hidden" id="threadTasksBtn" data-i18n-title="tasks_title" title="Список задач">
+                  <span class="insp-row-ico"><svg class="ico"><use href="#i-list-checks"/></svg></span>
+                  <span class="insp-row-lbl" data-i18n="tasks_btn">Задачи</span>
+                  <span class="insp-arrow" aria-hidden="true"><svg class="ico"><use href="#i-chev-right"/></svg></span>
+                </button>
                 <button class="insp-row-btn hidden" id="threadNoticesBtn" data-i18n-title="notices_title" title="Системные уведомления">
                   <span class="insp-row-ico"><svg class="ico"><use href="#i-info"/></svg></span>
                   <span class="insp-row-lbl" data-i18n="notices_btn">Уведомления</span>
@@ -992,6 +997,57 @@
       <div class="spacer"></div>
       <button class="btn" data-close="noticeModal" data-i18n="cancel">Отмена</button>
       <button class="btn primary" id="noticeApplyBtn" disabled><svg class="ico"><use href="#i-plus"/></svg><span data-i18n="notices_add">Добавить</span></button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="tasksModal">
+  <div class="modal modal-md tasks-manager" role="dialog" aria-modal="true" aria-labelledby="tasksModalTitle">
+    <div class="modal-head tasks-head">
+      <div class="modal-title-wrap">
+        <svg class="ico"><use href="#i-list-checks"/></svg>
+        <h3 id="tasksModalTitle" data-i18n="tasks_title">Список задач</h3>
+        <span class="tasks-count-badge hidden" id="tasksCountBadge">0/0</span>
+      </div>
+      <button class="btn icon-only ghost" data-close="tasksModal" data-i18n-aria="close" aria-label="Закрыть"><svg class="ico"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="tasks-summary">
+      <div class="tasks-summary-top">
+        <span class="tasks-chat-title" id="tasksChatTitle"></span>
+        <span class="tasks-source-tag hidden" id="tasksSourceTag"></span>
+        <span class="tasks-progress-text" id="tasksProgressText"></span>
+      </div>
+      <div class="tasks-progress-track" aria-hidden="true">
+        <span class="tasks-progress-fill" id="tasksProgressFill"></span>
+        <span class="tasks-progress-active" id="tasksProgressActive"></span>
+      </div>
+      <div class="tasks-load-state" id="tasksLoadState" role="status"></div>
+    </div>
+    <div class="tasks-list" id="tasksList"></div>
+    <div class="tasks-add-bar">
+      <input type="text" id="tasksQuickInput" class="text-input tasks-quick-input" data-i18n-placeholder="tasks_add_ph" placeholder="Новая задача или вставьте список строк..." autocomplete="off" spellcheck="false">
+      <button type="button" class="btn sm" id="tasksAddBtn">
+        <svg class="ico"><use href="#i-plus"/></svg>
+        <span data-i18n="tasks_add_btn">Добавить</span>
+      </button>
+    </div>
+    <div class="tasks-mode-row hidden" id="tasksModeRow">
+      <span class="tasks-mode-lbl" id="tasksModeLabel" data-i18n="tasks_mode_lbl">Режим сохранения</span>
+      <div class="tasks-mode-seg" id="tasksModeSeg" role="radiogroup" aria-labelledby="tasksModeLabel">
+        <button type="button" class="tasks-mode-btn" data-task-mode="append" role="radio" aria-checked="true" data-i18n="tasks_mode_append">Новая запись</button>
+        <button type="button" class="tasks-mode-btn" data-task-mode="update_latest" role="radio" aria-checked="false" data-i18n="tasks_mode_update">Обновить последнюю</button>
+      </div>
+    </div>
+    <div class="tasks-hint" id="tasksHint"></div>
+    <div class="tasks-error hidden" id="tasksError" role="alert"></div>
+    <div class="modal-foot tasks-foot">
+      <button type="button" class="btn icon-only ghost hidden" id="tasksReloadBtn" data-i18n-title="refresh" data-i18n-aria="refresh" title="Обновить" aria-label="Обновить"><svg class="ico"><use href="#i-refresh"/></svg></button>
+      <div class="spacer"></div>
+      <button type="button" class="btn" data-close="tasksModal" data-i18n="cancel">Отмена</button>
+      <button type="button" class="btn primary" id="tasksSaveBtn" disabled>
+        <svg class="ico"><use href="#i-check"/></svg>
+        <span data-i18n="tasks_save">Сохранить</span>
+      </button>
     </div>
   </div>
 </div>
@@ -1532,7 +1588,6 @@
 <div class="toast" id="toast"></div>
 
 <script src="/static/winter.js"></script>
-<script src="/static/vendor/katex/katex.min.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/pixel-cat.js"></script>
 </body>

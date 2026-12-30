@@ -1,6 +1,6 @@
 use crate::{
     pack,
-    provider::{OpContext, Provider},
+    provider::{OpContext, Provider, ProviderPaths},
     storage::atomic_write,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -33,6 +33,16 @@ pub fn import_doc_to_provider(
     dst: &dyn Provider,
     title: Option<&str>,
     include_tools: bool,
+) -> Result<Value> {
+    import_doc_to_provider_inner(doc, dst, title, include_tools, &OpContext::default())
+}
+
+fn import_doc_to_provider_inner(
+    doc: &Value,
+    dst: &dyn Provider,
+    title: Option<&str>,
+    include_tools: bool,
+    ctx: &OpContext,
 ) -> Result<Value> {
     dst.assert_writable(None)?;
     let p = dst.paths();
@@ -74,7 +84,9 @@ pub fn import_doc_to_provider(
             p.root.display()
         )
     })?;
-    let _ = dst.call("convs", &json!({"refresh":true}), &OpContext::default());
+    if let Some(cid) = result["cid"].as_str().filter(|s| !s.is_empty()) {
+        let _ = dst.after_external_import(cid, ctx);
+    }
     Ok(result)
 }
 
@@ -93,28 +105,30 @@ pub fn convert_chat(
         "В выбранном диалоге нет сообщений для конвертации."
     );
     ctx.phase("write");
-    let mut result = import_doc_to_provider(&doc, dst, title, include_tools)?;
+    let mut result = import_doc_to_provider_inner(&doc, dst, title, include_tools, ctx)?;
     result["source_provider"] = json!(src.paths().id);
     result["source_id"] = json!(cid);
     ctx.phase("done");
     Ok(result)
 }
 
-pub fn export_to_k1tty_bytes(
-    src: &dyn Provider,
+pub fn pack_exported_doc(
+    doc: &Value,
+    src_paths: &ProviderPaths,
     cid: &str,
     preset: &str,
     include_tools: bool,
 ) -> Result<(Vec<u8>, Value, String)> {
-    let doc = export_provider_chat(src, cid, include_tools)?;
     ensure!(
         doc["entries"].as_array().is_some_and(|e| !e.is_empty()),
         "В выбранном диалоге нет сообщений для экспорта."
     );
-    let (bytes, mut stats) = pack::pack_chat(&doc, preset, include_tools)?;
+    let (bytes, mut stats) = pack::pack_chat(doc, preset, include_tools)?;
     let title = nonempty(s(&doc["meta"], "title")).unwrap_or_else(|| shorten(cid, 12));
-    let re =
-        regex::Regex::new(r"[^A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9._ -]+").expect("static filename pattern");
+    static SAFE_NAME_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = SAFE_NAME_RE.get_or_init(|| {
+        regex::Regex::new(r"[^A-Za-zА-Яа-яЁёІіЇїЄєҐґ0-9._ -]+").expect("static filename pattern")
+    });
     let safe = shorten(
         re.replace_all(&title, "_").trim_matches([' ', '.', '_']),
         60,
@@ -125,13 +139,35 @@ pub fn export_to_k1tty_bytes(
         safe
     };
     stats["title"] = json!(title);
-    stats["source_provider"] = json!(src.paths().id);
+    stats["source_provider"] = json!(src_paths.id);
     stats["source_id"] = json!(cid);
     Ok((
         bytes,
         stats,
-        format!("{safe}_{}.k1tty", src.paths().short.to_lowercase()),
+        format!("{safe}_{}.k1tty", src_paths.short.to_lowercase()),
     ))
+}
+
+pub fn import_unpacked_doc(
+    doc: &Value,
+    dst: &dyn Provider,
+    title: Option<&str>,
+    include_tools: bool,
+) -> Result<Value> {
+    let mut result = import_doc_to_provider(doc, dst, title, include_tools)?;
+    result["source_provider"] = json!(s(&doc["meta"], "source_provider"));
+    result["pack_info"] = doc["pack_info"].clone();
+    Ok(result)
+}
+
+pub fn export_to_k1tty_bytes(
+    src: &dyn Provider,
+    cid: &str,
+    preset: &str,
+    include_tools: bool,
+) -> Result<(Vec<u8>, Value, String)> {
+    let doc = export_provider_chat(src, cid, include_tools)?;
+    pack_exported_doc(&doc, src.paths(), cid, preset, include_tools)
 }
 
 pub fn import_k1tty_bytes(
@@ -141,10 +177,7 @@ pub fn import_k1tty_bytes(
     include_tools: bool,
 ) -> Result<Value> {
     let doc = pack::unpack_chat(raw)?;
-    let mut result = import_doc_to_provider(&doc, dst, title, include_tools)?;
-    result["source_provider"] = json!(s(&doc["meta"], "source_provider"));
-    result["pack_info"] = doc["pack_info"].clone();
-    Ok(result)
+    import_unpacked_doc(&doc, dst, title, include_tools)
 }
 
 fn s(v: &Value, key: &str) -> String {

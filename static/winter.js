@@ -6,11 +6,15 @@
   const isReduced = () => window.K1ttyAppearance?.isReducedMotion?.() ?? !!reducedMedia?.matches;
   let lastReduced = isReduced();
 
-  let enabled = true;
+  let enabled = false;
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved === "0") enabled = false;
-  } catch {}
+    if (saved === "1") enabled = true;
+    else if (saved === "0") enabled = false;
+    else enabled = !!window.K1ttyAppearance?.getSettings?.()?.snow;
+  } catch {
+    enabled = !!window.K1ttyAppearance?.getSettings?.()?.snow;
+  }
 
   const glow = document.createElement("div");
   glow.id = "winterAtmosphere";
@@ -304,15 +308,19 @@
     }
     if (fadeRafId) { cancelAnimationFrame(fadeRafId); fadeRafId = 0; }
     document.body.classList.toggle("winter-theme", enabled);
-    if (enabled && !isReduced() && !document.hidden) {
-      syncSize();
-      canvas.classList.remove("hidden");
-      fadeRafId = requestAnimationFrame(() => {
-        fadeRafId = 0;
-        if (enabled && !document.hidden && !isReduced()) canvas.classList.add("visible");
-      });
-      if (!windowBlurred) startLoop();
+    if (enabled && !isReduced()) {
+      attachListeners();
+      if (!document.hidden) {
+        syncSize();
+        canvas.classList.remove("hidden");
+        fadeRafId = requestAnimationFrame(() => {
+          fadeRafId = 0;
+          if (enabled && !document.hidden && !isReduced()) canvas.classList.add("visible");
+        });
+        if (!windowBlurred) startLoop();
+      }
     } else {
+      if (!enabled) detachListeners();
       stopLoop();
       canvas.classList.remove("visible");
       if (!ctx) { canvas.classList.add("hidden"); return; }
@@ -327,7 +335,8 @@
     window.K1ttyCat?.refresh?.();
   }
 
-  window.addEventListener("pointermove", (ev) => {
+  let listenersAttached = false;
+  function onPointerMove(ev) {
     if (!enabled || document.hidden || isReduced() || windowBlurred) return;
     if (lastPtrX > -1000) {
       pointerVx = Math.max(-180, Math.min(180, (ev.clientX - lastPtrX) * 6));
@@ -335,15 +344,13 @@
     lastPtrX = ev.clientX;
     pointerX = ev.clientX;
     pointerY = ev.clientY;
-  }, { passive: true });
-
-  window.addEventListener("pointerleave", () => {
+  }
+  function onPointerLeave() {
     pointerX = -9999;
     pointerY = -9999;
     lastPtrX = -9999;
-  }, { passive: true });
-
-  document.addEventListener("scroll", (ev) => {
+  }
+  function onScroll(ev) {
     if (!enabled || document.hidden || isReduced() || windowBlurred) return;
     const id = ev.target?.id;
     if (id === "feedScroll" || id === "convList") {
@@ -360,39 +367,62 @@
         startLoop();
       }, 260);
     }
-  }, { capture: true, passive: true });
-
-  window.addEventListener("resize", () => {
+  }
+  function onResize() {
     if (!enabled || document.hidden || isReduced() || resizeRafId) return;
     resizeRafId = requestAnimationFrame(() => {
       resizeRafId = 0;
       if (enabled && !document.hidden && !isReduced()) syncSize();
     });
-  }, { passive: true });
-
-  window.addEventListener("blur", () => {
+  }
+  function onBlur() {
     windowBlurred = true;
     stopLoop();
-  });
-
-  window.addEventListener("focus", () => {
+  }
+  function onFocus() {
     if (!windowBlurred) return;
     windowBlurred = false;
     if (enabled && !document.hidden && !isReduced()) {
       syncSize();
       startLoop();
     }
-  });
+  }
+  function attachListeners() {
+    if (listenersAttached) return;
+    listenersAttached = true;
+    windowBlurred = typeof document.hasFocus === "function" ? !document.hasFocus() : false;
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("pointerleave", onPointerLeave, { passive: true });
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("resize", onResize, { passive: true });
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+  }
+  function detachListeners() {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    windowBlurred = false;
+    window.removeEventListener?.("pointermove", onPointerMove);
+    window.removeEventListener?.("pointerleave", onPointerLeave);
+    document.removeEventListener?.("scroll", onScroll, { capture: true });
+    window.removeEventListener?.("resize", onResize);
+    window.removeEventListener?.("blur", onBlur);
+    window.removeEventListener?.("focus", onFocus);
+    pointerX = -9999;
+    pointerY = -9999;
+    lastPtrX = -9999;
+  }
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopLoop();
       if (fadeRafId) { cancelAnimationFrame(fadeRafId); fadeRafId = 0; }
-    } else if (enabled && !isReduced() && !windowBlurred) {
+    } else if (enabled && !isReduced()) {
+      attachListeners();
       syncSize();
       canvas.classList.remove("hidden");
       if (!isReduced()) canvas.classList.add("visible");
-      startLoop();
+      if (!windowBlurred) startLoop();
     }
   });
 
@@ -401,9 +431,14 @@
     if (lastReduced === reduced) return;
     lastReduced = reduced;
     if (reduced) {
+      detachListeners();
       stopLoop();
       if (fadeRafId) { cancelAnimationFrame(fadeRafId); fadeRafId = 0; }
       canvas.classList.remove("visible");
+      canvas.width = 0;
+      canvas.height = 0;
+      w = 0;
+      h = 0;
     } else if (enabled && !document.hidden) {
       applyState(enabled, false);
     }

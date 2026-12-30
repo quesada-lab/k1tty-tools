@@ -1,6 +1,6 @@
 use crate::pbwire::{self, bytes_at, encode_field, parse_fields, string_at};
 use crate::provider::{
-    truncate_preview_item, EntryRef, OpContext, Provider, ProviderPaths, SearchHint,
+    truncate_preview_item, EntryRef, EntrySize, OpContext, Provider, ProviderPaths, SearchHint,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -8,9 +8,11 @@ use regex::Regex;
 use rusqlite::{params, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, FileTimes},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,9 +21,29 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+struct AgLineIdx {
+    offset: u64,
+    len: u32,
+    step_index: i64,
+    is_dialogue: bool,
+    is_dialogue_nonempty: bool,
+}
+
+#[derive(Clone)]
+enum CachedEntries {
+    Indexed {
+        path: PathBuf,
+        rows: Arc<Vec<AgLineIdx>>,
+        types: Arc<HashMap<i64, i64>>,
+    },
+    Materialized {
+        items: Arc<Vec<Value>>,
+    },
+}
+
 struct CachedTurns {
     sig: Vec<(u128, u64)>,
-    items: Arc<Vec<Value>>,
+    data: CachedEntries,
     turns: usize,
     last_used: u64,
 }
@@ -97,12 +119,23 @@ fn key_idx(d: &Value) -> Result<i64> {
         .parse()
         .context("Недопустимый номер шага")
 }
+fn ro_meta(db: &Path) -> Result<Connection> {
+    let con = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    con.busy_timeout(Duration::from_secs(5))?;
+    Ok(con)
+}
 fn ro(db: &Path) -> Result<Connection> {
     let con = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     con.busy_timeout(Duration::from_secs(30))?;
+    let _ = con.execute_batch(
+        "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000; PRAGMA mmap_size = 268435456;",
+    );
     Ok(con)
 }
 fn rw(db: &Path) -> Result<Connection> {
@@ -487,7 +520,7 @@ fn restore_db_safe(src: &Path, dst: &Path) -> Result<()> {
         let backup = rusqlite::backup::Backup::new(&src_con, &mut dst_con)?;
         backup.run_to_completion(128, Duration::from_millis(5), None)?;
     }
-    let check: String = dst_con.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    let check: String = dst_con.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     ensure!(check == "ok", "quick_check после восстановления: {check}");
     wal_checkpoint_passive(&dst_con);
     Ok(())
@@ -500,7 +533,11 @@ fn visit_jsonl_values_filtered(
     let Ok(file) = File::open(path) else {
         return;
     };
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let cap = file
+        .metadata()
+        .map(|m| (m.len() as usize).clamp(8192, 512 * 1024))
+        .unwrap_or(64 * 1024);
+    let mut reader = BufReader::with_capacity(cap, file);
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -529,17 +566,6 @@ fn visit_jsonl_values_filtered(
 }
 fn visit_jsonl_values(path: &Path, f: impl FnMut(Value) -> bool) {
     visit_jsonl_values_filtered(path, |_| true, f);
-}
-fn read_lines(path: &Path) -> Vec<String> {
-    fs::read(path)
-        .map(|b| {
-            String::from_utf8_lossy(&b)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 fn read_values(path: &Path) -> Vec<Value> {
     let mut out = Vec::new();
@@ -574,17 +600,670 @@ fn local_time(ts: f64) -> String {
         .map(|d| d.with_timezone(&Local).format("%d.%m.%Y %H:%M").to_string())
         .unwrap_or_default()
 }
+fn kind_str(s: &str) -> &'static str {
+    match s {
+        "USER_INPUT" => "user",
+        "PLANNER_RESPONSE" => "assistant",
+        "GENERIC" => "tool",
+        "CHECKPOINT" => "compact",
+        "SYSTEM_MESSAGE" => "system",
+        "ERROR" | "ERROR_MESSAGE" => "error",
+        _ => "other",
+    }
+}
 fn kind(t: &Value) -> &'static str {
     match t.as_str() {
-        Some("USER_INPUT") => "user",
-        Some("PLANNER_RESPONSE") => "assistant",
-        Some("GENERIC") => "tool",
-        Some("CHECKPOINT") => "compact",
-        Some("SYSTEM_MESSAGE") => "system",
-        Some("ERROR" | "ERROR_MESSAGE") => "error",
-        Some(_) => "other",
+        Some(s) => kind_str(s),
         None => kind_num(num(t)),
     }
+}
+struct ProbeStepIndex(i64);
+impl<'de> serde::Deserialize<'de> for ProbeStepIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProbeStepIndex;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("step_index")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(i64::try_from(v).unwrap_or(-1_000_000_000)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(v as i64))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(v.parse().unwrap_or(-1_000_000_000)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(-1_000_000_000))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(-1_000_000_000))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeStepIndex(-1_000_000_000))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeStepIndex(-1_000_000_000))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeStepIndex(-1_000_000_000))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+struct ProbeKind(&'static str);
+impl<'de> serde::Deserialize<'de> for ProbeKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProbeKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("type")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind(kind_str(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind(kind_num(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind(kind_num(
+                    i64::try_from(v).unwrap_or(-1_000_000_000),
+                )))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind(kind_num(v as i64)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind("other"))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind("other"))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeKind("other"))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeKind("other"))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeKind("other"))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+struct ProbeNonEmpty<'a>(bool, PhantomData<&'a ()>);
+impl<'de: 'a, 'a> serde::Deserialize<'de> for ProbeNonEmpty<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V<'a>(PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for V<'a> {
+            type Value = ProbeNonEmpty<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("text")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(!v.trim().is_empty(), PhantomData))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(!v.trim().is_empty(), PhantomData))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeNonEmpty(false, PhantomData))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+struct ProbeToolName(bool);
+impl<'de> serde::Deserialize<'de> for ProbeToolName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProbeToolName;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool name")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(!v.is_empty()))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(false))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolName(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeToolName(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeToolName(false))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+struct ProbeToolEntry(bool);
+impl<'de> serde::Deserialize<'de> for ProbeToolEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProbeToolEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool entry")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut has = false;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k == "name" {
+                        let name: ProbeToolName = map.next_value()?;
+                        has = name.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ProbeToolEntry(has))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeToolEntry(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeToolEntry(false))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+struct ProbeHasTools(bool);
+impl<'de> serde::Deserialize<'de> for ProbeHasTools {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProbeHasTools;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tool_calls")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut has = false;
+                while let Some(item) = seq.next_element::<ProbeToolEntry>()? {
+                    if item.0 {
+                        has = true;
+                    }
+                }
+                Ok(ProbeHasTools(has))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeHasTools(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeHasTools(false))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+struct ProbeTypeInfo<'a>(&'static str, Option<Cow<'a, str>>);
+impl<'de: 'a, 'a> serde::Deserialize<'de> for ProbeTypeInfo<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V<'a>(PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for V<'a> {
+            type Value = ProbeTypeInfo<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("type")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo(kind_str(v), Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo(kind_str(v), Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo(kind_num(v), None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo(
+                    kind_num(i64::try_from(v).unwrap_or(-1_000_000_000)),
+                    None,
+                ))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo(kind_num(v as i64), None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo("other", None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo("other", None))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTypeInfo("other", None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeTypeInfo("other", None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeTypeInfo("other", None))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+struct ProbeTextStats<'a>(usize, bool, PhantomData<&'a ()>);
+impl<'de: 'a, 'a> serde::Deserialize<'de> for ProbeTextStats<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V<'a>(PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for V<'a> {
+            type Value = ProbeTextStats<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("text")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(v.len(), !v.trim().is_empty(), PhantomData))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(v.len(), !v.trim().is_empty(), PhantomData))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeTextStats(0, false, PhantomData))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+struct ProbeTrimmedLen<'a>(usize, PhantomData<&'a ()>);
+impl<'de: 'a, 'a> serde::Deserialize<'de> for ProbeTrimmedLen<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V<'a>(PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for V<'a> {
+            type Value = ProbeTrimmedLen<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("thinking")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(v.trim().len(), PhantomData))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(v.trim().len(), PhantomData))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ProbeTrimmedLen(0, PhantomData))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+#[derive(serde::Deserialize)]
+struct AgSizeProbe<'a> {
+    #[serde(default)]
+    step_index: Option<ProbeStepIndex>,
+    #[serde(rename = "type", default, borrow)]
+    step_type: Option<ProbeTypeInfo<'a>>,
+    #[serde(default, borrow)]
+    content: Option<ProbeTextStats<'a>>,
+    #[serde(default, borrow)]
+    thinking: Option<ProbeTrimmedLen<'a>>,
+    #[serde(default)]
+    tool_calls: Option<ProbeHasTools>,
+}
+#[derive(serde::Deserialize)]
+struct AgIdxProbe<'a> {
+    #[serde(default)]
+    step_index: Option<ProbeStepIndex>,
+    #[serde(rename = "type", default)]
+    step_type: Option<ProbeKind>,
+    #[serde(default, borrow)]
+    content: Option<ProbeNonEmpty<'a>>,
+    #[serde(default, borrow)]
+    thinking: Option<ProbeNonEmpty<'a>>,
+    #[serde(default)]
+    tool_calls: Option<ProbeHasTools>,
+}
+fn scan_history_index(path: &Path) -> (Vec<AgLineIdx>, usize) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), 0);
+    };
+    let cap = file
+        .metadata()
+        .map(|m| (m.len() as usize).clamp(8192, 512 * 1024))
+        .unwrap_or(64 * 1024);
+    let mut reader = BufReader::with_capacity(cap, file);
+    let mut buf = Vec::new();
+    let mut rows = Vec::new();
+    let mut turns = 0usize;
+    let mut offset = 0u64;
+    let mut line_idx = 0usize;
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line_offset = offset;
+        offset += n as u64;
+        let mut lead = 0usize;
+        while lead < buf.len() && buf[lead].is_ascii_whitespace() {
+            lead += 1;
+        }
+        let mut end = buf.len();
+        while end > lead && buf[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if lead == end {
+            continue;
+        }
+        let slice = &buf[lead..end];
+        let Ok(len) = u32::try_from(slice.len()) else {
+            continue;
+        };
+        if let Ok(probe) = serde_json::from_slice::<AgIdxProbe<'_>>(slice) {
+            let orig_kind = probe.step_type.map(|t| t.0).unwrap_or("other");
+            let is_user = orig_kind == "user";
+            if line_idx == 0 || is_user {
+                turns += 1;
+            }
+            line_idx += 1;
+            let content_nonempty = probe.content.is_some_and(|c| c.0);
+            let thinking_nonempty = probe.thinking.is_some_and(|t| t.0);
+            let has_tools = probe.tool_calls.is_some_and(|t| t.0);
+            let tool_only = orig_kind == "assistant" && !content_nonempty && has_tools;
+            let thinking_only =
+                orig_kind == "assistant" && !content_nonempty && !has_tools && thinking_nonempty;
+            let entry_kind = if tool_only || thinking_only || orig_kind == "tool" {
+                "tool"
+            } else {
+                orig_kind
+            };
+            let is_dialogue = matches!(entry_kind, "user" | "assistant");
+            let is_dialogue_nonempty = is_dialogue && content_nonempty;
+            rows.push(AgLineIdx {
+                offset: line_offset + lead as u64,
+                len,
+                step_index: probe.step_index.map(|s| s.0).unwrap_or(-1_000_000_000),
+                is_dialogue,
+                is_dialogue_nonempty,
+            });
+        }
+    }
+    (rows, turns)
 }
 fn kind_num(t: i64) -> &'static str {
     match t {
@@ -731,6 +1410,310 @@ fn format_tool_calls(e: &Value, always_name: bool) -> String {
         .join("\n\n")
 }
 
+fn line_has_step_index_pred(line: &[u8], mut pred: impl FnMut(i64) -> bool) -> bool {
+    const KEY: &[u8] = b"\"step_index\"";
+    let mut pos = 0;
+    while pos + KEY.len() <= line.len() {
+        let Some(rel) = line[pos..].windows(KEY.len()).position(|w| w == KEY) else {
+            return false;
+        };
+        let mut cur = pos + rel + KEY.len();
+        while cur < line.len() && line[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if line.get(cur) != Some(&b':') {
+            pos = cur;
+            continue;
+        }
+        cur += 1;
+        while cur < line.len() && line[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        let quoted = line.get(cur) == Some(&b'"');
+        let num_start = if quoted { cur + 1 } else { cur };
+        let mut num_end = num_start;
+        if line.get(num_end) == Some(&b'-') {
+            num_end += 1;
+        }
+        let digits_start = num_end;
+        while num_end < line.len() && line[num_end].is_ascii_digit() {
+            num_end += 1;
+        }
+        if num_end > digits_start {
+            let after = if quoted {
+                (line.get(num_end) == Some(&b'"')).then_some(num_end + 1)
+            } else {
+                Some(num_end)
+            };
+            if let Some(after) = after {
+                if after >= line.len()
+                    || matches!(line[after], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    if let Ok(s) = std::str::from_utf8(&line[num_start..num_end]) {
+                        if let Ok(val) = s.parse::<i64>() {
+                            if pred(val) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = cur;
+    }
+    false
+}
+
+fn line_has_step_index(line: &[u8], idx: i64) -> bool {
+    line_has_step_index_pred(line, |cand| cand == idx)
+}
+
+fn split_transcript_chunks(src: &Path, chunks_dir: &Path) -> Result<()> {
+    fs::create_dir_all(chunks_dir)?;
+    let mut reader = File::open(src)?;
+    let mut buf = vec![0u8; 102400];
+    let mut existing_buf = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = std::io::Read::read(&mut reader, &mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let chunk_path = chunks_dir.join(format!("{idx:08}.jsonl"));
+        let mut unchanged = false;
+        if let Ok(mut ef) = File::open(&chunk_path) {
+            if ef
+                .metadata()
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == filled as u64)
+            {
+                existing_buf.resize(filled, 0);
+                if ef.read_exact(&mut existing_buf).is_ok()
+                    && existing_buf.as_slice() == &buf[..filled]
+                {
+                    unchanged = true;
+                }
+            }
+        }
+        if !unchanged {
+            fs::write(&chunk_path, &buf[..filled])?;
+        }
+        idx += 1;
+        if filled < buf.len() {
+            break;
+        }
+    }
+    for p in file_list(chunks_dir) {
+        if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let keep = p.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+            stem.len() == 8
+                && stem.bytes().all(|b| b.is_ascii_digit())
+                && stem.parse::<usize>().ok().is_some_and(|n| n < idx)
+        });
+        if !keep {
+            remove_file_retry(&p)?;
+        }
+    }
+    Ok(())
+}
+
+fn raw_step_info(raw: &[u8]) -> Option<(i64, bool)> {
+    let mut obj = crate::jsonl::RawObject::at(raw, 0)?;
+    let mut step_index = -1_000_000_000i64;
+    let mut is_user = false;
+    while let Some((key, val)) = obj.next_field()? {
+        if key == b"step_index" {
+            if let Some((end, n)) = crate::jsonl::raw_u64(raw, val) {
+                step_index = i64::try_from(n).ok()?;
+                obj.set_pos(end);
+                continue;
+            }
+            if raw.get(val) == Some(&b'-') {
+                if let Some((end, n)) = crate::jsonl::raw_u64(raw, val + 1) {
+                    step_index = i64::try_from(n).ok()?.checked_neg()?;
+                    obj.set_pos(end);
+                    continue;
+                }
+            }
+            if let Some((end, bytes)) = crate::jsonl::raw_plain_str_with_end(raw, val) {
+                let s = std::str::from_utf8(bytes).ok()?;
+                step_index = s.parse::<i64>().ok()?;
+                obj.set_pos(end);
+                continue;
+            }
+            return None;
+        }
+        if key == b"type" {
+            if let Some((end, bytes)) = crate::jsonl::raw_plain_str_with_end(raw, val) {
+                is_user = bytes == b"USER_INPUT";
+                obj.set_pos(end);
+                continue;
+            }
+            return None;
+        }
+        obj.skip(val)?;
+    }
+    Some((step_index, is_user))
+}
+
+fn rewrite_transcript_streaming(
+    src: &Path,
+    chunks_dir: &Path,
+    always_write: bool,
+    mut transform: impl FnMut(&[u8]) -> Result<(Option<Vec<u8>>, bool)>,
+) -> Result<bool> {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::create_dir_all(parent)?;
+    #[cfg(windows)]
+    let tmp_parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    #[cfg(not(windows))]
+    let tmp_parent = parent.to_path_buf();
+    let reader_file = File::open(src)?;
+    let reader_cap = reader_file
+        .metadata()
+        .map(|m| (m.len() as usize).clamp(8192, 512 * 1024))
+        .unwrap_or(64 * 1024);
+    let mut reader = BufReader::with_capacity(reader_cap, reader_file);
+    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_parent)?;
+    if let Ok(meta) = fs::metadata(src) {
+        if meta.is_file() {
+            let _ = tmp.as_file().set_permissions(meta.permissions());
+        }
+    }
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, &mut tmp);
+    let mut buf = Vec::new();
+    let mut any_changed = false;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let mut slice = buf.as_slice();
+        while slice.last().is_some_and(|b| matches!(*b, b'\r' | b'\n')) {
+            slice = &slice[..slice.len() - 1];
+        }
+        if slice.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let (out_opt, changed) = transform(slice)?;
+        if changed {
+            any_changed = true;
+        }
+        if let Some(out_line) = out_opt {
+            writer.write_all(&out_line)?;
+            writer.write_all(b"\n")?;
+        }
+    }
+    if !always_write && !any_changed {
+        return Ok(false);
+    }
+    writer.flush()?;
+    drop(writer);
+    tmp.as_file().sync_all()?;
+    drop(reader);
+    #[cfg(windows)]
+    let dest = tmp_parent.join(src.file_name().unwrap_or_default());
+    #[cfg(not(windows))]
+    let dest = src.to_path_buf();
+    #[cfg(not(windows))]
+    {
+        tmp.persist(&dest).map_err(|pe| pe.error)?;
+    }
+    #[cfg(windows)]
+    {
+        let mut pending = Some(tmp);
+        for attempt in 0..4 {
+            let cur = pending.take().expect("tempfile present");
+            match cur.persist(&dest) {
+                Ok(_) => break,
+                Err(pe) => {
+                    let retryable = pe.error.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(pe.error.raw_os_error(), Some(5 | 32 | 33 | 145));
+                    if !retryable {
+                        return Err(pe.error.into());
+                    }
+                    if attempt < 3 {
+                        pending = Some(pe.file);
+                        std::thread::sleep(Duration::from_millis(40));
+                        continue;
+                    }
+                    if !dest.is_file() {
+                        return Err(pe.error.into());
+                    }
+                    pending = Some(pe.file);
+                    break;
+                }
+            }
+        }
+        if let Some(mut fallback_tmp) = pending {
+            fallback_tmp.as_file_mut().seek(SeekFrom::Start(0))?;
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&dest)?;
+            std::io::copy(fallback_tmp.as_file_mut(), &mut out)?;
+            out.sync_all()?;
+        }
+    }
+    split_transcript_chunks(&dest, chunks_dir)?;
+    Ok(any_changed)
+}
+
+fn collect_protected_refs_from_str(text: &str, out: &mut BTreeSet<i64>) {
+    static STEP_RE: OnceLock<Regex> = OnceLock::new();
+    static TASK_RE: OnceLock<Regex> = OnceLock::new();
+    let step = STEP_RE.get_or_init(|| Regex::new(r"steps/(\d+)/output\.txt").unwrap());
+    let task = TASK_RE.get_or_init(|| Regex::new(r"task-(\d+)\.log").unwrap());
+    for re in [step, task] {
+        for c in re.captures_iter(text) {
+            if let Ok(n) = c[1].parse() {
+                out.insert(n);
+            }
+        }
+    }
+}
+
+fn collect_protected_refs_from_value(v: &Value, out: &mut BTreeSet<i64>) {
+    if let Some(c) = v.get("content").and_then(Value::as_str) {
+        collect_protected_refs_from_str(c, out);
+    }
+    if let Some(tc) = v.get("tool_calls") {
+        let s = tc.to_string();
+        collect_protected_refs_from_str(&s, out);
+    }
+}
+
+fn leak_fragment(text: &str) -> Option<String> {
+    if text.chars().count() > 120 {
+        Some(
+            text.chars()
+                .skip(40)
+                .take(80)
+                .collect::<String>()
+                .replace('\n', " "),
+        )
+    } else {
+        None
+    }
+}
+
 impl AntigravityProvider {
     pub fn new(paths: ProviderPaths) -> Self {
         Self {
@@ -832,25 +1815,34 @@ impl AntigravityProvider {
         let Ok(file) = File::open(&path) else {
             return None;
         };
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
-        let mut buf = String::new();
-        let needle = idx.to_string();
+        let cap = file
+            .metadata()
+            .map(|m| (m.len() as usize).clamp(8192, 512 * 1024))
+            .unwrap_or(64 * 1024);
+        let mut reader = BufReader::with_capacity(cap, file);
+        let mut buf = Vec::new();
         loop {
             buf.clear();
-            let Ok(n) = reader.read_line(&mut buf) else {
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
                 break;
             };
             if n == 0 {
                 break;
             }
-            if !buf.contains(&needle) {
+            if !line_has_step_index(&buf, idx) {
                 continue;
             }
-            let line = buf.trim();
-            if line.is_empty() {
+            let mut slice = buf.as_slice();
+            while slice.first().is_some_and(u8::is_ascii_whitespace) {
+                slice = &slice[1..];
+            }
+            while slice.last().is_some_and(u8::is_ascii_whitespace) {
+                slice = &slice[..slice.len() - 1];
+            }
+            if slice.is_empty() {
                 continue;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Ok(v) = serde_json::from_slice::<Value>(slice) {
                 if num(&v["step_index"]) == idx {
                     return Some(v);
                 }
@@ -928,13 +1920,13 @@ impl AntigravityProvider {
             Err(err) => Err(err),
         }
     }
-    fn maybe_auto_restart_hub(
+    fn restart_hub_with_flag(
         &self,
         cid: Option<&str>,
-        ctx: &OpContext,
+        enabled: bool,
         warns: &mut Vec<String>,
     ) -> (bool, Vec<u32>) {
-        if !ctx.auto_restart_hub {
+        if !enabled {
             return (false, Vec::new());
         }
         let Ok(res) = self.restart_hub(cid) else {
@@ -944,10 +1936,6 @@ impl AntigravityProvider {
             wal_checkpoint_truncate(&self.summaries());
             return (false, Vec::new());
         };
-        if let Some(c) = cid {
-            wal_checkpoint_truncate(&self.db(c));
-        }
-        wal_checkpoint_truncate(&self.summaries());
         let pids: Vec<u32> = res["pids"]
             .as_array()
             .map(|arr| {
@@ -971,6 +1959,14 @@ impl AntigravityProvider {
             self.paths.name
         ));
         (true, pids)
+    }
+    fn maybe_auto_restart_hub(
+        &self,
+        cid: Option<&str>,
+        ctx: &OpContext,
+        warns: &mut Vec<String>,
+    ) -> (bool, Vec<u32>) {
+        self.restart_hub_with_flag(cid, ctx.auto_restart_hub, warns)
     }
     fn unlock_db(&self, cid: &str) -> Result<Value> {
         safe_id(cid)?;
@@ -1151,9 +2147,53 @@ impl AntigravityProvider {
         };
         json!({"id":self.paths.id,"name":self.paths.name,"short":self.paths.short,"available":avail,"writable":avail&&!blocked,"blocked":blocked,"running":running,"test":self.test_mode(),"appdata":self.paths.root,"backups_root":self.paths.backup_root,"note":note})
     }
+    fn titles_with_counts(&self) -> (BTreeMap<String, (String, Option<i64>)>, u128) {
+        let mut out = BTreeMap::new();
+        let sum_path = self.summaries();
+        let wal_path = PathBuf::from(format!("{}-wal", sum_path.display()));
+        let file_mtime = |p: &Path| {
+            fs::metadata(p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        };
+        let sum_mtime = file_mtime(&sum_path).max(file_mtime(&wal_path));
+        if let Ok(con) = ro_meta(&sum_path) {
+            if let Ok(mut stmt) =
+                con.prepare("SELECT conversation_id,title,step_count FROM conversation_summaries")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    let id = sql_text(&r.get::<_, SqlValue>(0)?);
+                    let title = sql_text(&r.get::<_, SqlValue>(1)?);
+                    let cnt = r.get::<_, Option<i64>>(2).ok().flatten();
+                    Ok((id, title, cnt))
+                }) {
+                    for (id, title, cnt) in rows.flatten() {
+                        out.insert(id, (title, cnt));
+                    }
+                }
+            } else if let Ok(mut stmt) =
+                con.prepare("SELECT conversation_id,title FROM conversation_summaries")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        sql_text(&r.get::<_, SqlValue>(0)?),
+                        sql_text(&r.get::<_, SqlValue>(1)?),
+                    ))
+                }) {
+                    for (id, title) in rows.flatten() {
+                        out.insert(id, (title, None));
+                    }
+                }
+            }
+        }
+        (out, sum_mtime)
+    }
     fn titles(&self) -> BTreeMap<String, String> {
         let mut titles = BTreeMap::new();
-        if let Ok(con) = ro(&self.summaries()) {
+        if let Ok(con) = ro_meta(&self.summaries()) {
             if let Ok(mut stmt) =
                 con.prepare("SELECT conversation_id,title FROM conversation_summaries")
             {
@@ -1172,8 +2212,8 @@ impl AntigravityProvider {
         titles
     }
     fn convs(&self) -> Result<Value> {
-        let (titles, raw_files) = std::thread::scope(|s| {
-            let h_titles = s.spawn(|| self.titles());
+        let ((titles_meta, sum_nanos), raw_files) = std::thread::scope(|s| {
+            let h_titles = s.spawn(|| self.titles_with_counts());
             let h_files = s.spawn(|| file_list(&self.conv_dir()));
             (h_titles.join().unwrap(), h_files.join().unwrap())
         });
@@ -1187,18 +2227,22 @@ impl AntigravityProvider {
                 Some((p, cid))
             })
             .collect();
-        let meta_probe = |(p, cid): &(PathBuf, String)| -> Option<(PathBuf, String, u64, f64, Vec<(u128, u64)>)> {
+        let meta_probe = |(p, cid): &(PathBuf, String)| -> Option<(PathBuf, String, u64, f64, u128, u64, Vec<(u128, u64)>)> {
             let meta = fs::metadata(p).ok()?;
             let len = meta.len();
             let mtime_dur = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            let nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
-            let ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
+            let db_nanos = mtime_dur.map(|d| d.as_nanos()).unwrap_or(0);
+            let db_ts = mtime_dur.map(|d| d.as_secs_f64()).unwrap_or(0.);
             let wal = PathBuf::from(format!("{}-wal", p.display()));
-            let sig = vec![(nanos, len), stat_signature(&wal)];
-            Some((p.clone(), cid.clone(), len, ts, sig))
+            let (wal_nanos, wal_len) = stat_signature(&wal);
+            let wal_ts = wal_nanos as f64 / 1_000_000_000.0;
+            let total_len = len.saturating_add(wal_len);
+            let ts = db_ts.max(wal_ts);
+            let sig = vec![(db_nanos, len), (wal_nanos, wal_len)];
+            Some((p.clone(), cid.clone(), total_len, ts, db_nanos, wal_len, sig))
         };
         let probed: Vec<_> = if db_files.len() >= 16 {
             crate::jsonl::parallel_for_each(&db_files, meta_probe)
@@ -1212,7 +2256,18 @@ impl AntigravityProvider {
         let mut misses: Vec<usize> = Vec::new();
         {
             let cache = self.count_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (idx, (_, cid, _, _, sig)) in probed.iter().enumerate() {
+            for (idx, (_, cid, _, _, db_nanos, wal_len, sig)) in probed.iter().enumerate() {
+                if *wal_len == 0
+                    && sum_nanos > 0
+                    && db_nanos.saturating_add(2_000_000_000) < sum_nanos
+                {
+                    if let Some((_, Some(sc))) = titles_meta.get(cid) {
+                        if *sc > 0 {
+                            counts[idx] = Some(Some(*sc));
+                            continue;
+                        }
+                    }
+                }
                 if let Some((old_sig, count)) = cache.get(cid) {
                     if old_sig == sig {
                         counts[idx] = Some(*count);
@@ -1225,7 +2280,7 @@ impl AntigravityProvider {
         if !misses.is_empty() {
             let queried = if misses.len() >= 4 {
                 crate::jsonl::parallel_for_each(&misses, |&idx| {
-                    let count = ro(&probed[idx].0).ok().and_then(|con| {
+                    let count = ro_meta(&probed[idx].0).ok().and_then(|con| {
                         con.query_row("SELECT count(*) FROM steps", [], |r| r.get::<_, i64>(0))
                             .ok()
                     });
@@ -1235,7 +2290,7 @@ impl AntigravityProvider {
                 misses
                     .iter()
                     .map(|&idx| {
-                        let count = ro(&probed[idx].0).ok().and_then(|con| {
+                        let count = ro_meta(&probed[idx].0).ok().and_then(|con| {
                             con.query_row("SELECT count(*) FROM steps", [], |r| r.get::<_, i64>(0))
                                 .ok()
                         });
@@ -1245,14 +2300,20 @@ impl AntigravityProvider {
             };
             let mut cache = self.count_cache.lock().unwrap_or_else(|e| e.into_inner());
             for (idx, count) in queried {
-                cache.insert(probed[idx].1.clone(), (probed[idx].4.clone(), count));
+                cache.insert(probed[idx].1.clone(), (probed[idx].6.clone(), count));
                 counts[idx] = Some(count);
             }
         }
         let mut rows = Vec::with_capacity(probed.len());
-        for ((_, cid, len, ts, _), count_slot) in probed.into_iter().zip(counts) {
+        for ((_, cid, len, ts, _, _, _), count_slot) in probed.into_iter().zip(counts) {
             let count = count_slot.flatten();
-            rows.push(json!({"provider":self.paths.id,"id":cid,"title":titles.get(&cid).filter(|s|!s.is_empty()).cloned().unwrap_or_else(||format!("Диалог {}",cid.chars().take(8).collect::<String>())),"subtitle":count.map(|n|format!("шагов: {n}")).unwrap_or_else(||"SQLite + transcript".into()),"badge":count.map(|n|format!("{n} ш.")).unwrap_or_else(||self.paths.short.clone()),"size":len,"mtime":local_time(ts),"mtime_ts":ts,"writable":true}));
+            let title = titles_meta
+                .get(&cid)
+                .map(|(t, _)| t.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Диалог {}", cid.chars().take(8).collect::<String>()));
+            rows.push(json!({"provider":self.paths.id,"id":cid,"title":title,"subtitle":count.map(|n|format!("шагов: {n}")).unwrap_or_else(||"SQLite + transcript".into()),"badge":count.map(|n|format!("{n} ш.")).unwrap_or_else(||self.paths.short.clone()),"size":len,"mtime":local_time(ts),"mtime_ts":ts,"writable":true}));
         }
         rows.sort_by(|a, b| {
             b["mtime_ts"]
@@ -1262,8 +2323,22 @@ impl AntigravityProvider {
         });
         Ok(json!(rows))
     }
+    #[cfg(test)]
     fn db_types(&self, cid: &str) -> BTreeMap<i64, i64> {
         let mut map = BTreeMap::new();
+        if let Ok(c) = ro(&self.db(cid)) {
+            if let Ok(mut s) = c.prepare("SELECT idx,step_type FROM steps") {
+                if let Ok(rows) = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+                    for (idx, t) in rows.flatten() {
+                        map.insert(idx, t);
+                    }
+                }
+            }
+        }
+        map
+    }
+    fn db_types_map(&self, cid: &str) -> HashMap<i64, i64> {
+        let mut map = HashMap::new();
         if let Ok(c) = ro(&self.db(cid)) {
             if let Ok(mut s) = c.prepare("SELECT idx,step_type FROM steps") {
                 if let Ok(rows) = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
@@ -1374,7 +2449,80 @@ impl AntigravityProvider {
         };
         (idx, orig_kind, k, subtype, label, text, tool_field)
     }
-    fn entry(&self, e: &Value, types: &BTreeMap<i64, i64>, readonly: bool) -> Value {
+    fn entry_size_fields(&self, e: &Value) -> (i64, &'static str, String, String, usize) {
+        let orig_kind = kind(&e["type"]);
+        let idx = num(&e["step_index"]);
+        let tools = tool_names(e);
+        let content = txt(e, "content");
+        let thinking = txt(e, "thinking").trim();
+        let tool_only = orig_kind == "assistant" && content.trim().is_empty() && !tools.is_empty();
+        let thinking_only = orig_kind == "assistant"
+            && content.trim().is_empty()
+            && tools.is_empty()
+            && !thinking.is_empty();
+        if tool_only {
+            let head = tools.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let extra = if tools.len() > 3 {
+                format!(" (+{})", tools.len() - 3)
+            } else {
+                String::new()
+            };
+            let calls_text = format_tool_calls(e, false);
+            let bytes = if !thinking.is_empty() && !calls_text.is_empty() {
+                calls_text.len() + "\n\n[thinking]\n".len() + thinking.len()
+            } else if !calls_text.is_empty() {
+                calls_text.len()
+            } else {
+                tools.iter().map(String::len).sum::<usize>() + tools.len().saturating_sub(1) * 2
+            };
+            (
+                idx,
+                "tool",
+                "tool_use".to_owned(),
+                format!("Инструмент: {head}{extra}"),
+                bytes,
+            )
+        } else if thinking_only {
+            (
+                idx,
+                "tool",
+                "thinking".to_owned(),
+                "Размышления".to_owned(),
+                thinking.len(),
+            )
+        } else if orig_kind == "tool" {
+            let mut label = "Вывод инструмента".to_owned();
+            if !tools.is_empty() {
+                label.push_str(": ");
+                label.push_str(&tools.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+            }
+            (idx, "tool", "tool_result".to_owned(), label, content.len())
+        } else {
+            let mut label = self.label(orig_kind);
+            if !tools.is_empty() && orig_kind != "user" {
+                label.push_str(": ");
+                label.push_str(&tools.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+            }
+            let bytes = if orig_kind == "assistant" && !tools.is_empty() {
+                let calls_text = format_tool_calls(e, true);
+                if calls_text.is_empty() {
+                    content.len()
+                } else {
+                    content.len() + 2 + calls_text.len()
+                }
+            } else {
+                content.len()
+            };
+            (
+                idx,
+                orig_kind,
+                e["type"].as_str().unwrap_or(orig_kind).to_lowercase(),
+                label,
+                bytes,
+            )
+        }
+    }
+    fn entry(&self, e: &Value, types: &HashMap<i64, i64>, readonly: bool) -> Value {
         let (idx, orig_kind, k, subtype, label, text, tool_field) = self.entry_fields(e);
         let stype = types.get(&idx);
         let content = txt(e, "content");
@@ -1399,7 +2547,37 @@ impl AntigravityProvider {
         }
         json!({"key":idx.to_string(),"step_index":e["step_index"],"kind":k,"subtype":subtype,"label":label,"text":text,"ts":txt(e,"created_at"),"tool":tool_field,"status":e["status"],"in_db":readonly||stype.is_some(),"actions":actions})
     }
-    fn flat_entries(&self, cid: &str) -> (Arc<Vec<Value>>, usize) {
+    fn read_indexed_rows(
+        &self,
+        path: &Path,
+        rows: &[&AgLineIdx],
+        types: &HashMap<i64, i64>,
+    ) -> Vec<Value> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut file) = File::open(path) else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            buf.resize(row.len as usize, 0);
+            if file.seek(SeekFrom::Start(row.offset)).is_err() {
+                continue;
+            }
+            if file.read_exact(&mut buf).is_err() {
+                continue;
+            }
+            if let Ok(e) = serde_json::from_slice::<Value>(&buf) {
+                let mut item = self.entry(&e, types, false);
+                truncate_preview_item(&mut item);
+                out.push(item);
+            }
+        }
+        out
+    }
+    fn cached_entries(&self, cid: &str) -> (CachedEntries, usize) {
         let history_path = self.history_path(cid);
         let db_path = self.db(cid);
         let sig = vec![
@@ -1411,7 +2589,7 @@ impl AntigravityProvider {
             let mut cache = self.turns_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.get_mut(cid).filter(|c| c.sig == sig) {
                 cached.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
-                return (Arc::clone(&cached.items), cached.turns);
+                return (cached.data.clone(), cached.turns);
             }
         }
         let build_lock = {
@@ -1433,24 +2611,38 @@ impl AntigravityProvider {
             let mut cache = self.turns_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.get_mut(cid).filter(|c| c.sig == sig) {
                 cached.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
-                return (Arc::clone(&cached.items), cached.turns);
+                return (cached.data.clone(), cached.turns);
             }
         }
-        let types = self.db_types(cid);
-        let mut turns = 0usize;
-        let mut entries = Vec::new();
-        let mut idx = 0usize;
-        visit_jsonl_values(&history_path, |e| {
-            if idx == 0 || kind(&e["type"]) == "user" {
-                turns += 1;
-            }
-            idx += 1;
-            let mut item = self.entry(&e, &types, false);
-            truncate_preview_item(&mut item);
-            entries.push(item);
-            true
+        let (types_map, (rows, mut turns)) = std::thread::scope(|s| {
+            let h_types = s.spawn(|| self.db_types_map(cid));
+            let hist = scan_history_index(&history_path);
+            (h_types.join().unwrap(), hist)
         });
-        let entries = Arc::new(entries);
+        let types = Arc::new(types_map);
+        let data = if rows.is_empty() && db_path.is_file() {
+            let mut entries = Vec::new();
+            let mut idx = 0usize;
+            turns = 0;
+            for e in self.db_history_fallback(cid) {
+                if idx == 0 || kind(&e["type"]) == "user" {
+                    turns += 1;
+                }
+                idx += 1;
+                let mut item = self.entry(&e, &types, false);
+                truncate_preview_item(&mut item);
+                entries.push(item);
+            }
+            CachedEntries::Materialized {
+                items: Arc::new(entries),
+            }
+        } else {
+            CachedEntries::Indexed {
+                path: history_path,
+                rows: Arc::new(rows),
+                types,
+            }
+        };
         let tick = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
         let mut cache = self.turns_cache.lock().unwrap_or_else(|e| e.into_inner());
         while cache.len() >= 4 {
@@ -1468,12 +2660,88 @@ impl AntigravityProvider {
             cid.to_owned(),
             CachedTurns {
                 sig,
-                items: Arc::clone(&entries),
+                data: data.clone(),
                 turns,
                 last_used: tick,
             },
         );
-        (entries, turns)
+        (data, turns)
+    }
+    #[cfg(test)]
+    fn flat_entries(&self, cid: &str) -> (Arc<Vec<Value>>, usize) {
+        let (data, turns) = self.cached_entries(cid);
+        match data {
+            CachedEntries::Materialized { items } => (items, turns),
+            CachedEntries::Indexed { path, rows, types } => {
+                let refs: Vec<&AgLineIdx> = rows.iter().collect();
+                let items = self.read_indexed_rows(&path, &refs, &types);
+                (Arc::new(items), turns)
+            }
+        }
+    }
+    fn page_indexed(
+        &self,
+        path: &Path,
+        rows: &[AgLineIdx],
+        types: &HashMap<i64, i64>,
+        d: &Value,
+    ) -> (Vec<Value>, usize, usize, usize, bool) {
+        let tools = d["include_tools"].as_bool().unwrap_or(false);
+        let around = d["around_key"].as_str().filter(|s| !s.is_empty());
+        let around_target = around.and_then(|k| {
+            let parsed = k.parse::<i64>().ok()?;
+            (parsed.to_string() == k).then_some(parsed)
+        });
+        let filtered: Vec<&AgLineIdx> = rows
+            .iter()
+            .filter(|row| {
+                tools || around_target == Some(row.step_index) || row.is_dialogue_nonempty
+            })
+            .collect();
+        let total = filtered.len();
+        let limit = d["limit"].as_u64().unwrap_or(80).clamp(1, 150) as usize;
+        if let Some(target_idx) = around_target {
+            if let Some(idx) = filtered.iter().position(|row| row.step_index == target_idx) {
+                let after_limit = (limit / 2).max(15);
+                let half_items = if tools { 120 } else { limit };
+                let mut end = idx + 1;
+                let mut after_msgs = usize::from(filtered[idx].is_dialogue);
+                while end < total && after_msgs < after_limit && end - idx < half_items {
+                    if filtered[end].is_dialogue {
+                        after_msgs += 1;
+                    }
+                    end += 1;
+                }
+                let before_limit = limit.saturating_sub(after_msgs).max(15);
+                let mut start = idx;
+                let mut before_msgs = 0;
+                while start > 0 && before_msgs < before_limit && idx - start < half_items {
+                    start -= 1;
+                    if filtered[start].is_dialogue {
+                        before_msgs += 1;
+                    }
+                }
+                let items = self.read_indexed_rows(path, &filtered[start..end], types);
+                return (items, before_msgs + after_msgs, total, start, end < total);
+            }
+        }
+        let end = if d["before"].is_null() {
+            total
+        } else {
+            num(&d["before"]).max(0) as usize
+        }
+        .min(total);
+        let max_items = if tools { 350 } else { limit * 2 };
+        let mut start = end;
+        let mut msgs = 0;
+        while start > 0 && msgs < limit && end - start < max_items {
+            start -= 1;
+            if filtered[start].is_dialogue {
+                msgs += 1;
+            }
+        }
+        let items = self.read_indexed_rows(path, &filtered[start..end], types);
+        (items, msgs, total, start, end < total)
     }
     fn page(&self, flat: &[Value], d: &Value) -> (Vec<Value>, usize, usize, usize, bool) {
         let tools = d["include_tools"].as_bool().unwrap_or(false);
@@ -1544,8 +2812,11 @@ impl AntigravityProvider {
         )
     }
     fn entries(&self, cid: &str, d: &Value) -> Result<Value> {
-        let (flat, turns) = self.flat_entries(cid);
-        let (window, msgs, total, start, has_newer) = self.page(&flat, d);
+        let (data, turns) = self.cached_entries(cid);
+        let (window, msgs, total, start, has_newer) = match &data {
+            CachedEntries::Indexed { path, rows, types } => self.page_indexed(path, rows, types, d),
+            CachedEntries::Materialized { items } => self.page(items, d),
+        };
         let status = self.lock_status(Some(cid))?;
         let mut resp = json!({
             "provider": self.paths.id,
@@ -1651,6 +2922,7 @@ impl AntigravityProvider {
             json!({"text":text,"kind":label,"hint":"Текст обновится в SQLite (protobuf) и транскриптах. Перед записью создаётся полная резервная копия.","revision":idx.to_string(),"writable":true,"full_user":false}),
         )
     }
+    #[cfg(test)]
     fn write_transcript(&self, cid: &str, name: &str, lines: &[String]) -> Result<()> {
         let path = self.brain(cid).join("logs").join(name);
         let data = if lines.is_empty() {
@@ -1682,6 +2954,43 @@ impl AntigravityProvider {
             .join(cid)
             .join(format!("{stamp}-delete_conv"));
         fs::create_dir_all(&dir)?;
+        struct MoveGuard {
+            dir: Option<PathBuf>,
+            db_pair: Option<(PathBuf, PathBuf)>,
+            brain_pair: Option<(PathBuf, PathBuf)>,
+        }
+        impl MoveGuard {
+            fn disarm(&mut self) {
+                self.dir = None;
+                self.db_pair = None;
+                self.brain_pair = None;
+            }
+        }
+        impl Drop for MoveGuard {
+            fn drop(&mut self) {
+                let mut all_restored = true;
+                if let Some((src, dst)) = self.brain_pair.take() {
+                    if fs::rename(&dst, &src).is_err() {
+                        all_restored = false;
+                    }
+                }
+                if let Some((src, dst)) = self.db_pair.take() {
+                    if fs::rename(&dst, &src).is_err() {
+                        all_restored = false;
+                    }
+                }
+                if all_restored {
+                    if let Some(dir) = self.dir.take() {
+                        let _ = remove_dir_all_retry(&dir);
+                    }
+                }
+            }
+        }
+        let mut move_guard = MoveGuard {
+            dir: Some(dir.clone()),
+            db_pair: None,
+            brain_pair: None,
+        };
         if self.summaries().is_file() {
             copy_db(&self.summaries(), &dir.join("conversation_summaries.db"))?;
         }
@@ -1714,12 +3023,11 @@ impl AntigravityProvider {
             wal_checkpoint_truncate(&db_src);
             let wal_path = PathBuf::from(format!("{}-wal", db_src.display()));
             let wal_empty = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) == 0;
-            if wal_empty {
+            if wal_empty && fs::rename(&db_src, &db_dst).is_ok() {
+                db_moved = true;
+                move_guard.db_pair = Some((db_src.clone(), db_dst.clone()));
                 let _ = remove_file_retry(&wal_path);
                 let _ = remove_file_retry(&PathBuf::from(format!("{}-shm", db_src.display())));
-                if fs::rename(&db_src, &db_dst).is_ok() {
-                    db_moved = true;
-                }
             }
         }
         if !db_moved {
@@ -1737,13 +3045,20 @@ impl AntigravityProvider {
                 }
                 if fs::rename(&brain_src, &brain_dst).is_ok() {
                     brain_moved = true;
+                    move_guard.brain_pair = Some((brain_src.clone(), brain_dst.clone()));
                 }
             }
             if !brain_moved {
                 copy_tree(&brain_src, &brain_dst)?;
             }
         }
-        let mut meta = json!({"conversation_id":cid,"created":Local::now().to_rfc3339(),"original_db":self.db(cid),"appdata":self.paths.root});
+        let title = self
+            .titles()
+            .get(cid)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_default();
+        let mut meta = json!({"conversation_id":cid,"title":title,"created":Local::now().to_rfc3339(),"original_db":self.db(cid),"appdata":self.paths.root});
         if db_moved || brain_moved {
             meta["moved"] = json!(true);
         }
@@ -1751,6 +3066,7 @@ impl AntigravityProvider {
             &dir.join("backup.meta.json"),
             &serde_json::to_vec_pretty(&meta)?,
         )?;
+        move_guard.disarm();
         Ok((dir, db_moved, brain_moved))
     }
     fn full_backup(&self, cid: &str, tag: &str) -> Result<PathBuf> {
@@ -1790,10 +3106,16 @@ impl AntigravityProvider {
                 fs::copy(&proto, dir.join(fname))?;
             }
         }
+        let title = self
+            .titles()
+            .get(cid)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_default();
         atomic(
             &dir.join("backup.meta.json"),
             &serde_json::to_vec_pretty(
-                &json!({"conversation_id":cid,"created":Local::now().to_rfc3339(),"original_db":self.db(cid),"appdata":self.paths.root}),
+                &json!({"conversation_id":cid,"title":title,"created":Local::now().to_rfc3339(),"original_db":self.db(cid),"appdata":self.paths.root}),
             )?,
         )?;
         Ok(dir)
@@ -1974,7 +3296,7 @@ impl AntigravityProvider {
             "UPDATE steps SET step_payload=? WHERE idx=?",
             params![new_payload, idx],
         )?;
-        let integrity: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        let integrity: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
         ensure!(integrity == "ok", "integrity_check fail: {integrity}");
         tx.commit()?;
         wal_checkpoint_passive(&con);
@@ -1986,11 +3308,17 @@ impl AntigravityProvider {
             if !path.exists() {
                 continue;
             }
-            let mut lines = read_lines(&path);
-            let mut changed = false;
-            for line in &mut lines {
-                let Ok(mut obj) = serde_json::from_str::<Value>(line) else {
-                    continue;
+            let chunks = self
+                .brain(cid)
+                .join("logs/chunks")
+                .join(name.trim_end_matches(".jsonl"));
+            let mut matched_once = false;
+            let changed = rewrite_transcript_streaming(&path, &chunks, false, |raw| {
+                if matched_once || !line_has_step_index(raw, idx) {
+                    return Ok((Some(raw.to_vec()), false));
+                }
+                let Ok(mut obj) = serde_json::from_slice::<Value>(raw) else {
+                    return Ok((Some(raw.to_vec()), false));
                 };
                 if num(&obj["step_index"]) == idx
                     && (txt(&obj, "type") == step_name(stype) || service_spec(stype).is_some())
@@ -2034,13 +3362,12 @@ impl AntigravityProvider {
                         };
                         obj["content"] = json!(content);
                     }
-                    *line = serde_json::to_string(&obj)?;
-                    changed = true;
-                    break;
+                    matched_once = true;
+                    return Ok((Some(serde_json::to_vec(&obj)?), true));
                 }
-            }
+                Ok((Some(raw.to_vec()), false))
+            })?;
             if changed {
-                self.write_transcript(cid, name, &lines)?;
                 updated = true;
             }
         }
@@ -2235,38 +3562,47 @@ impl AntigravityProvider {
             let Ok(offs) = serde_json::from_slice::<Vec<Vec<Value>>>(&sql_bytes(&offsets)) else {
                 continue;
             };
-            let Some(mine) = offs.iter().find(|o| o.len() >= 2 && num(&o[0]) == idx) else {
+            let Some(mine_pos) = offs.iter().position(|o| o.len() >= 2 && num(&o[0]) == idx) else {
                 continue;
             };
             let body_bytes = sql_bytes(&body);
-            let start = num(&mine[1]).max(0) as usize;
+            let start = num(&offs[mine_pos][1]).max(0) as usize;
             ensure!(start <= body_bytes.len(), "Повреждены смещения FTS");
-            let end = offs
+            let mut order: Vec<(usize, i64)> = offs
                 .iter()
-                .filter(|o| o.len() >= 2)
-                .map(|o| num(&o[1]))
-                .filter(|o| *o > start as i64)
-                .min()
-                .map(|n| n.max(0) as usize)
+                .enumerate()
+                .filter(|(_, o)| o.len() >= 2)
+                .map(|(pos, o)| (pos, num(&o[1]).max(0)))
+                .collect();
+            order.sort_by_key(|&(pos, off)| (off, pos));
+            let mine_sorted_idx = order.iter().position(|&(pos, _)| pos == mine_pos).unwrap();
+            let end = order
+                .get(mine_sorted_idx + 1)
+                .map(|&(_, off)| (off as usize).min(body_bytes.len()))
                 .unwrap_or(body_bytes.len())
-                .min(body_bytes.len());
+                .max(start);
             let old_len = end - start;
             let delta = new_bytes.len() as i64 - old_len as i64;
             let mut new_body = body_bytes[..start].to_vec();
             new_body.extend_from_slice(new_bytes);
             new_body.extend_from_slice(&body_bytes[end..]);
+            let shift_set: BTreeSet<usize> = order
+                .iter()
+                .skip(mine_sorted_idx + 1)
+                .map(|&(pos, _)| pos)
+                .collect();
             let mut remapped = 0;
             let new_offsets: Vec<_> = offs
                 .into_iter()
-                .map(|o| {
+                .enumerate()
+                .map(|(pos, o)| {
                     if o.len() < 2 {
                         return o;
                     }
-                    let step = num(&o[0]);
                     let off = num(&o[1]);
-                    let new = if step == idx {
+                    let new = if pos == mine_pos {
                         start as i64
-                    } else if off >= end as i64 {
+                    } else if shift_set.contains(&pos) {
                         remapped += 1;
                         off + delta
                     } else {
@@ -2285,21 +3621,15 @@ impl AntigravityProvider {
         wal_checkpoint_passive(&con);
         Ok(done.unwrap_or_else(||json!({"fts_updated":false,"fts_reason":format!("step {idx} not found in FTS {side} body")})))
     }
-    fn cut_summaries(
+    fn cut_summaries_with_last_user(
         &self,
         cid: &str,
         keep: i64,
         mode: &str,
-        kept: &[Value],
+        last_user: i64,
         db_count: i64,
     ) -> Result<()> {
-        let last_user = kept
-            .iter()
-            .filter(|e| txt(e, "type") == "USER_INPUT")
-            .map(|e| num(&e["step_index"]))
-            .max()
-            .unwrap_or(0)
-            .max(0);
+        let last_user = last_user.max(0);
         if self.summaries().exists() {
             let mut con = rw(&self.summaries())?;
             let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2408,48 +3738,62 @@ impl AntigravityProvider {
             .count();
         (messages, steps, tasks)
     }
-    fn rollback(&self, cid: &str, keep: i64, mode: &str, preview: bool) -> Result<Value> {
+    fn rollback_inner(
+        &self,
+        cid: &str,
+        keep: i64,
+        mode: &str,
+        preview: bool,
+        collect_leaks: bool,
+        precomputed_preview: Option<(usize, usize)>,
+    ) -> Result<(Value, BTreeSet<String>)> {
         ensure!(
             matches!(mode, "head" | "tail"),
             "Недопустимый режим обрезки."
         );
-        let (total_lines, removed_count, kept) = if preview {
-            let mut total_lines = 0usize;
-            let mut removed_count = 0usize;
-            visit_jsonl_values(&self.history_path(cid), |e| {
-                total_lines += 1;
-                if is_removed(num(&e["step_index"]), keep, mode) {
-                    removed_count += 1;
-                }
-                true
-            });
-            (total_lines, removed_count, Vec::new())
-        } else {
-            let entries = self.read_history(cid);
-            let total_lines = entries.len();
-            let kept: Vec<_> = entries
-                .into_iter()
-                .filter(|e| !is_removed(num(&e["step_index"]), keep, mode))
-                .collect();
-            let removed_count = total_lines.saturating_sub(kept.len());
-            (total_lines, removed_count, kept)
-        };
-        let kept_count = total_lines.saturating_sub(removed_count);
-        let con = ro(&self.db(cid))?;
-        let total: i64 = con.query_row("SELECT count(*) FROM steps", [], |r| r.get(0))?;
         let compare = if mode == "tail" { ">" } else { "<" };
-        let to_delete: i64 = con.query_row(
-            &format!("SELECT count(*) FROM steps WHERE idx {compare} ?"),
-            [keep],
-            |r| r.get(0),
-        )?;
-        drop(con);
-        let mut rep = json!({"cid":cid,"keep_step":keep,"mode":mode,"preview_only":preview,"transcript_lines_before":total_lines,"transcript_lines_removed":removed_count,"transcript_lines_kept":kept_count,"db_rows_before":total});
         if preview {
+            let (total_lines, removed_count) = match precomputed_preview {
+                Some(counts) => counts,
+                None => {
+                    let mut total_lines = 0usize;
+                    let mut removed_count = 0usize;
+                    visit_jsonl_values(&self.history_path(cid), |e| {
+                        total_lines += 1;
+                        if is_removed(num(&e["step_index"]), keep, mode) {
+                            removed_count += 1;
+                        }
+                        true
+                    });
+                    (total_lines, removed_count)
+                }
+            };
+            let kept_count = total_lines.saturating_sub(removed_count);
+            let con = ro_meta(&self.db(cid))?;
+            let total: i64 = con.query_row("SELECT count(*) FROM steps", [], |r| r.get(0))?;
+            let to_delete: i64 = con.query_row(
+                &format!("SELECT count(*) FROM steps WHERE idx {compare} ?"),
+                [keep],
+                |r| r.get(0),
+            )?;
+            drop(con);
             let (m, s, t) = self.remove_counts(cid, keep, mode);
-            rep["will_delete"] = json!({"db_rows":to_delete,"transcript_lines":removed_count,"messages_files":m,"steps_output_dirs":s,"task_logs":t});
-            return Ok(rep);
+            let rep = json!({
+                "cid": cid,
+                "keep_step": keep,
+                "mode": mode,
+                "preview_only": true,
+                "transcript_lines_before": total_lines,
+                "transcript_lines_removed": removed_count,
+                "transcript_lines_kept": kept_count,
+                "db_rows_before": total,
+                "will_delete": {"db_rows": to_delete, "transcript_lines": removed_count, "messages_files": m, "steps_output_dirs": s, "task_logs": t}
+            });
+            return Ok((rep, BTreeSet::new()));
         }
+        let con_ro = ro_meta(&self.db(cid))?;
+        let total: i64 = con_ro.query_row("SELECT count(*) FROM steps", [], |r| r.get(0))?;
+        drop(con_ro);
         let mut con = rw(&self.db(cid))?;
         let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(&format!("DELETE FROM steps WHERE idx {compare} ?"), [keep])?;
@@ -2467,6 +3811,7 @@ impl AntigravityProvider {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 r
             };
+            let mut del_gen = tx.prepare_cached("DELETE FROM gen_metadata WHERE idx=?")?;
             for (idx, data) in rows {
                 let attrs = gen_attrs(&data);
                 let last = attrs
@@ -2474,39 +3819,124 @@ impl AntigravityProvider {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(-1);
                 if is_removed(last, keep, mode) {
-                    gen_deleted += tx.execute("DELETE FROM gen_metadata WHERE idx=?", [idx])?;
+                    gen_deleted += del_gen.execute([idx])?;
                 }
             }
         }
-        let integrity: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        let integrity: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
         ensure!(integrity == "ok", "integrity_check fail: {integrity}");
         let (count, max_idx): (i64, Option<i64>) =
             tx.query_row("SELECT count(*),max(idx) FROM steps", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
+        let db_last_user: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(idx), -1) FROM steps WHERE step_type = 14",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(-1);
         tx.commit()?;
         wal_checkpoint_passive(&con);
         drop(con);
-        rep["gen_metadata_removed"] = json!(gen_deleted);
-        rep["integrity_check"] = json!(["ok"]);
-        rep["db_rows_after"] = json!(count);
-        rep["db_max_idx_after"] = json!(max_idx);
-        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+
+        let primary_path = self.history_path(cid);
+        let mut total_lines = 0usize;
+        let mut removed_count = 0usize;
+        let mut last_user = db_last_user;
+        let mut protected = BTreeSet::new();
+        let mut leak_candidates = BTreeSet::new();
+        let mut captured_primary = false;
+        for name in ["transcript_full.jsonl", "transcript.jsonl"] {
             let p = self.brain(cid).join("logs").join(name);
             if !p.exists() {
                 continue;
             }
-            let lines: Vec<_> = read_lines(&p)
-                .into_iter()
-                .filter(|l| {
-                    let idx = serde_json::from_str::<Value>(l)
-                        .map(|v| num(&v["step_index"]))
-                        .unwrap_or(-1_000_000_000);
-                    !is_removed(idx, keep, mode)
-                })
-                .collect();
-            self.write_transcript(cid, name, &lines)?;
+            let capture = !captured_primary && (p == primary_path || !primary_path.exists());
+            let chunks = self
+                .brain(cid)
+                .join("logs/chunks")
+                .join(name.trim_end_matches(".jsonl"));
+            rewrite_transcript_streaming(&p, &chunks, true, |raw| {
+                let needs_refs = capture
+                    && (crate::jsonl::contains_bytes(raw, b"steps/")
+                        || crate::jsonl::contains_bytes(raw, b"steps\\/")
+                        || crate::jsonl::contains_bytes(raw, b"task-"));
+                let fast = if !needs_refs && (!capture || !crate::jsonl::contains_backslash_u(raw))
+                {
+                    raw_step_info(raw)
+                } else {
+                    None
+                };
+                if let Some((sidx, is_user)) = fast {
+                    let removed = is_removed(sidx, keep, mode);
+                    let need_leak =
+                        capture && removed && collect_leaks && leak_candidates.len() < 15;
+                    if !need_leak {
+                        if capture {
+                            total_lines += 1;
+                            if removed {
+                                removed_count += 1;
+                            } else if is_user && sidx > last_user {
+                                last_user = sidx;
+                            }
+                        }
+                        return if removed {
+                            Ok((None, true))
+                        } else {
+                            Ok((Some(raw.to_vec()), false))
+                        };
+                    }
+                }
+                let parsed = serde_json::from_slice::<Value>(raw).ok();
+                let sidx = parsed
+                    .as_ref()
+                    .map(|v| num(&v["step_index"]))
+                    .unwrap_or(-1_000_000_000);
+                let removed = is_removed(sidx, keep, mode);
+                if capture {
+                    total_lines += 1;
+                    if removed {
+                        removed_count += 1;
+                        if collect_leaks && leak_candidates.len() < 15 {
+                            if let Some(v) = parsed.as_ref() {
+                                if let Some(frag) = leak_fragment(txt(v, "content")) {
+                                    leak_candidates.insert(frag);
+                                }
+                            }
+                        }
+                    } else if let Some(v) = parsed.as_ref() {
+                        if kind(&v["type"]) == "user" && sidx > last_user {
+                            last_user = sidx;
+                        }
+                        collect_protected_refs_from_value(v, &mut protected);
+                    }
+                }
+                if removed {
+                    Ok((None, true))
+                } else {
+                    Ok((Some(raw.to_vec()), false))
+                }
+            })?;
+            if capture {
+                captured_primary = true;
+            }
         }
+        let kept_count = total_lines.saturating_sub(removed_count);
+        let mut rep = json!({
+            "cid": cid,
+            "keep_step": keep,
+            "mode": mode,
+            "preview_only": false,
+            "transcript_lines_before": total_lines,
+            "transcript_lines_removed": removed_count,
+            "transcript_lines_kept": kept_count,
+            "db_rows_before": total,
+            "gen_metadata_removed": gen_deleted,
+            "integrity_check": ["ok"],
+            "db_rows_after": count,
+            "db_max_idx_after": max_idx
+        });
         let mdir = self.brain(cid).join("messages");
         let mut removed_msgs = Vec::new();
         let mut kept_msgs = Vec::new();
@@ -2542,7 +3972,7 @@ impl AntigravityProvider {
             }
         }
         rep["messages_removed"] = json!(removed_msgs.len());
-        let protected = protected_refs(&kept, &kept_msgs);
+        protected.extend(protected_refs(&[], &kept_msgs));
         let mut outs = 0;
         let mut tasks = 0;
         for path in file_list(&self.brain(cid).join("steps")) {
@@ -2571,32 +4001,59 @@ impl AntigravityProvider {
         }
         rep["steps_outputs_removed"] = json!(outs);
         rep["task_logs_removed"] = json!(tasks);
-        match self.cut_summaries(cid, keep, mode, &kept, count) {
+        match self.cut_summaries_with_last_user(cid, keep, mode, last_user, count) {
             Ok(()) => rep["summaries_updated"] = json!(true),
             Err(e) => {
                 rep["summaries_updated"] = json!(false);
                 rep["summaries_error"] = json!(e.to_string());
             }
         }
-        Ok(rep)
+        Ok((rep, leak_candidates))
     }
     fn preview_cut(&self, cid: &str, idx: i64, mode: &str) -> Result<Value> {
         let keep = if mode == "tail" { idx - 1 } else { idx };
-        let raw = self.rollback(cid, keep, mode, true)?;
-        let (flat, _) = self.flat_entries(cid);
-        let removed: Vec<_> = flat
-            .iter()
-            .filter(|e| is_removed(num(&e["step_index"]), keep, mode))
-            .collect();
-        let list:Vec<_>=removed.iter().take(25).map(|e|json!({"key":format!("#{}",num(&e["step_index"])),"label":e["label"],"text":txt(e,"text").replace('\n'," ").chars().take(140).collect::<String>()})).collect();
+        let (data, _) = self.cached_entries(cid);
+        let (precomputed, removed_count, sample_items) = match &data {
+            CachedEntries::Indexed { path, rows, types } => {
+                let mut count = 0usize;
+                let mut sample = Vec::with_capacity(25);
+                for row in rows.iter() {
+                    if is_removed(row.step_index, keep, mode) {
+                        count += 1;
+                        if sample.len() < 25 {
+                            sample.push(row);
+                        }
+                    }
+                }
+                (
+                    Some((rows.len(), count)),
+                    count,
+                    self.read_indexed_rows(path, &sample, types),
+                )
+            }
+            CachedEntries::Materialized { items } => {
+                let mut count = 0usize;
+                let mut sample = Vec::with_capacity(25);
+                for item in items.iter() {
+                    if is_removed(num(&item["step_index"]), keep, mode) {
+                        count += 1;
+                        if sample.len() < 25 {
+                            sample.push(item.clone());
+                        }
+                    }
+                }
+                (None, count, sample)
+            }
+        };
+        let (raw, _) = self.rollback_inner(cid, keep, mode, true, false, precomputed)?;
+        let list:Vec<_>=sample_items.iter().map(|e|json!({"key":format!("#{}",num(&e["step_index"])),"label":e["label"],"text":txt(e,"text").replace('\n'," ").chars().take(140).collect::<String>()})).collect();
         Ok(
-            json!({"report":{"provider":self.paths.id,"mode":mode,"steps_count":removed.len(),"raw_count":raw["will_delete"]["db_rows"],"raw_label":"шагов в БД","bytes":null,"extra_label":format!("транскрипт: -{} / -0",raw["will_delete"]["transcript_lines"]),"steps_preview":list,"raw":raw},"revision":format!("{mode}:{keep}"),"writable":true,"hint":"Будут очищены SQLite-база steps, транскрипты, чанки, очередь сообщений, выводы инструментов и FTS5-индекс. Создаётся полная резервная копия."}),
+            json!({"report":{"provider":self.paths.id,"mode":mode,"steps_count":removed_count,"raw_count":raw["will_delete"]["db_rows"],"raw_label":"шагов в БД","bytes":null,"extra_label":format!("транскрипт: -{} / -0",raw["will_delete"]["transcript_lines"]),"steps_preview":list,"raw":raw},"revision":format!("{mode}:{keep}"),"writable":true,"hint":"Будут очищены SQLite-база steps, транскрипты, чанки, очередь сообщений, выводы инструментов и FTS5-индекс. Создаётся полная резервная копия."}),
         )
     }
     fn apply_cut(&self, cid: &str, idx: i64, mode: &str, ctx: &OpContext) -> Result<Value> {
         let keep = if mode == "tail" { idx - 1 } else { idx };
         let (guard, mut warns) = self.write_gate(cid)?;
-        let original = self.read_history(cid);
         let backup = if ctx.auto_backup {
             ctx.phase("backup");
             Some(self.full_backup(cid, "web")?)
@@ -2604,9 +4061,9 @@ impl AntigravityProvider {
             None
         };
         ctx.phase("cut");
-        let result = self.rollback(cid, keep, mode, false);
+        let result = self.rollback_inner(cid, keep, mode, false, backup.is_some(), None);
         drop(guard);
-        let mut rep = match result {
+        let (mut rep, leak_samples) = match result {
             Ok(r) => r,
             Err(error) => {
                 if let Some(b) = &backup {
@@ -2623,17 +4080,7 @@ impl AntigravityProvider {
         rep["backup"] = json!(backup);
         rep["leaks"] = if backup.is_some() {
             ctx.phase("leak");
-            let removed: Vec<_> = original
-                .iter()
-                .filter(|e| is_removed(num(&e["step_index"]), keep, mode))
-                .cloned()
-                .collect();
-            let kept: Vec<_> = original
-                .iter()
-                .filter(|e| !is_removed(num(&e["step_index"]), keep, mode))
-                .cloned()
-                .collect();
-            json!(self.check_leak(cid, &removed, &kept))
+            json!(self.check_leak_samples(cid, leak_samples))
         } else {
             json!([])
         };
@@ -2645,31 +4092,7 @@ impl AntigravityProvider {
         ctx.phase("done");
         Ok(rep)
     }
-    fn check_leak(&self, cid: &str, removed: &[Value], kept: &[Value]) -> Vec<Value> {
-        let kept_text = kept
-            .iter()
-            .map(|e| txt(e, "content").replace('\n', " "))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .to_lowercase();
-        let mut samples = BTreeSet::new();
-        for e in removed {
-            if samples.len() >= 15 {
-                break;
-            }
-            let text = txt(e, "content");
-            if text.chars().count() > 120 {
-                let frag = text
-                    .chars()
-                    .skip(40)
-                    .take(80)
-                    .collect::<String>()
-                    .replace('\n', " ");
-                if !kept_text.contains(&frag.to_lowercase()) {
-                    samples.insert(frag);
-                }
-            }
-        }
+    fn check_leak_samples(&self, cid: &str, samples: BTreeSet<String>) -> Vec<Value> {
         if samples.is_empty() {
             return Vec::new();
         }
@@ -2751,8 +4174,11 @@ impl AntigravityProvider {
             let mut con = rw(&self.db(cid))?;
             let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut db_deleted = 0usize;
-            for &idx in targets {
-                db_deleted += tx.execute("DELETE FROM steps WHERE idx=?", [idx])?;
+            {
+                let mut del_step = tx.prepare_cached("DELETE FROM steps WHERE idx=?")?;
+                for &idx in targets {
+                    db_deleted += del_step.execute([idx])?;
+                }
             }
             if table_exists(&tx, "gen_metadata") {
                 let rows = {
@@ -2767,6 +4193,7 @@ impl AntigravityProvider {
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     r
                 };
+                let mut del_gen = tx.prepare_cached("DELETE FROM gen_metadata WHERE idx=?")?;
                 for (gidx, data) in rows {
                     let attrs = gen_attrs(&data);
                     let last = attrs
@@ -2774,41 +4201,74 @@ impl AntigravityProvider {
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(-1);
                     if targets.contains(&last) {
-                        tx.execute("DELETE FROM gen_metadata WHERE idx=?", [gidx])?;
+                        del_gen.execute([gidx])?;
                     }
                 }
             }
-            let integrity: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            let integrity: String = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
             ensure!(integrity == "ok", "integrity_check fail: {integrity}");
             let db_count: i64 = tx.query_row("SELECT count(*) FROM steps", [], |r| r.get(0))?;
+            let db_last_user: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(idx), -1) FROM steps WHERE step_type = 14",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(-1);
             tx.commit()?;
             wal_checkpoint_passive(&con);
             drop(con);
 
-            let mut kept_entries: Vec<Value> = Vec::new();
+            let mut last_user = db_last_user;
+            let mut protected = BTreeSet::new();
             let mut transcript_captured = false;
             for name in ["transcript_full.jsonl", "transcript.jsonl"] {
                 let p = self.brain(cid).join("logs").join(name);
                 if !p.exists() {
                     continue;
                 }
-                let mut kept_lines = Vec::new();
-                for line in read_lines(&p) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                let capture = !transcript_captured;
+                let chunks = self
+                    .brain(cid)
+                    .join("logs/chunks")
+                    .join(name.trim_end_matches(".jsonl"));
+                rewrite_transcript_streaming(&p, &chunks, true, |raw| {
+                    let needs_refs = capture
+                        && (crate::jsonl::contains_bytes(raw, b"steps/")
+                            || crate::jsonl::contains_bytes(raw, b"steps\\/")
+                            || crate::jsonl::contains_bytes(raw, b"task-"));
+                    let fast =
+                        if !needs_refs && (!capture || !crate::jsonl::contains_backslash_u(raw)) {
+                            raw_step_info(raw)
+                        } else {
+                            None
+                        };
+                    if let Some((sidx, is_user)) = fast {
+                        if targets.contains(&sidx) {
+                            return Ok((None, true));
+                        }
+                        if capture && is_user && sidx > last_user {
+                            last_user = sidx;
+                        }
+                        return Ok((Some(raw.to_vec()), false));
+                    }
+                    if let Ok(v) = serde_json::from_slice::<Value>(raw) {
                         let sidx = num(&v["step_index"]);
                         if targets.contains(&sidx) {
-                            continue;
+                            return Ok((None, true));
                         }
-                        if !transcript_captured {
-                            kept_entries.push(v);
+                        if capture {
+                            if kind(&v["type"]) == "user" && sidx > last_user {
+                                last_user = sidx;
+                            }
+                            collect_protected_refs_from_value(&v, &mut protected);
                         }
                     }
-                    kept_lines.push(line);
-                }
-                if !transcript_captured {
+                    Ok((Some(raw.to_vec()), false))
+                })?;
+                if capture {
                     transcript_captured = true;
                 }
-                self.write_transcript(cid, name, &kept_lines)?;
             }
 
             let mdir = self.brain(cid).join("messages");
@@ -2846,7 +4306,7 @@ impl AntigravityProvider {
                 }
             }
 
-            let protected = protected_refs(&kept_entries, &kept_msgs);
+            protected.extend(protected_refs(&[], &kept_msgs));
             for path in file_list(&self.brain(cid).join("steps")) {
                 if !path.is_dir() {
                     continue;
@@ -2870,13 +4330,7 @@ impl AntigravityProvider {
                 }
             }
 
-            let last_user = kept_entries
-                .iter()
-                .filter(|e| txt(e, "type") == "USER_INPUT")
-                .map(|e| num(&e["step_index"]))
-                .max()
-                .unwrap_or(0)
-                .max(0);
+            let last_user = last_user.max(0);
             if self.summaries().exists() {
                 let mut scon = rw(&self.summaries())?;
                 let stx =
@@ -2895,13 +4349,20 @@ impl AntigravityProvider {
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     v
                 };
-                for (rowid, raw) in rows {
-                    let mut changes = BTreeMap::from([(2, db_count.max(0) as u64)]);
-                    changes.insert(16, last_user as u64);
-                    stx.execute(
+                {
+                    let mut upd_sum = stx.prepare_cached(
                         "UPDATE conversation_summaries SET step_count=?,last_user_input_step_index=?,raw_summary=? WHERE rowid=?",
-                        params![db_count, last_user, pbwire::patch_varints(&raw, &changes), rowid],
                     )?;
+                    for (rowid, raw) in rows {
+                        let mut changes = BTreeMap::from([(2, db_count.max(0) as u64)]);
+                        changes.insert(16, last_user as u64);
+                        upd_sum.execute(params![
+                            db_count,
+                            last_user,
+                            pbwire::patch_varints(&raw, &changes),
+                            rowid
+                        ])?;
+                    }
                 }
                 if table_exists(&stx, "conversations_fts") {
                     let frows = {
@@ -2919,6 +4380,11 @@ impl AntigravityProvider {
                             .collect::<std::result::Result<Vec<_>, _>>()?;
                         v
                     };
+                    let mut del_fts =
+                        stx.prepare_cached("DELETE FROM conversations_fts WHERE rowid=?")?;
+                    let mut upd_fts = stx.prepare_cached(
+                        "UPDATE conversations_fts SET user_step_byte_offsets=?,agent_step_byte_offsets=?,user_body=?,agent_body=? WHERE rowid=?",
+                    )?;
                     for (rowid, uoff, aoff, ubody, abody) in frows {
                         let (nuoff, nubody, u_changed, u_empty) =
                             prune_fts_body(&uoff, &ubody, targets)?;
@@ -2926,12 +4392,9 @@ impl AntigravityProvider {
                             prune_fts_body(&aoff, &abody, targets)?;
                         if u_changed || a_changed {
                             if u_empty && a_empty {
-                                stx.execute(
-                                    "DELETE FROM conversations_fts WHERE rowid=?",
-                                    [rowid],
-                                )?;
+                                del_fts.execute([rowid])?;
                             } else {
-                                stx.execute("UPDATE conversations_fts SET user_step_byte_offsets=?,agent_step_byte_offsets=?,user_body=?,agent_body=? WHERE rowid=?", params![nuoff, naoff, nubody, nabody, rowid])?;
+                                upd_fts.execute(params![nuoff, naoff, nubody, nabody, rowid])?;
                             }
                         }
                     }
@@ -2983,10 +4446,13 @@ impl AntigravityProvider {
         let (guard, mut warns) = self.write_gate(cid)?;
         let mut guard = Some(guard);
         let (mut hub_restarted, mut hub_pids) = (false, Vec::new());
+        let mut pre_restarted = false;
         guard.take();
-        if ctx.auto_restart_hub || (cfg!(windows) && self.is_effective_live_unlocked(cid)) {
-            let (pre_restarted, pre_pids) = self.maybe_auto_restart_hub(Some(cid), ctx, &mut warns);
-            hub_restarted = pre_restarted;
+        let force_hub = cfg!(windows) && self.is_effective_live_unlocked(cid);
+        if ctx.auto_restart_hub || force_hub {
+            let (restarted, pre_pids) = self.restart_hub_with_flag(Some(cid), true, &mut warns);
+            pre_restarted = restarted;
+            hub_restarted = restarted;
             hub_pids = pre_pids;
         }
         let (backup, db_moved) = if ctx.auto_backup {
@@ -3063,12 +4529,19 @@ impl AntigravityProvider {
             .unwrap_or_else(|e| e.into_inner())
             .remove(cid);
         self.invalidate(Some(cid));
-        let (post_restarted, post_pids) = self.maybe_auto_restart_hub(Some(cid), ctx, &mut warns);
-        hub_restarted = hub_restarted || post_restarted;
-        for pid in post_pids {
-            if !hub_pids.contains(&pid) {
-                hub_pids.push(pid);
+        if pre_restarted {
+            wal_checkpoint_truncate(&self.summaries());
+        } else if ctx.auto_restart_hub {
+            let (post_restarted, post_pids) =
+                self.maybe_auto_restart_hub(Some(cid), ctx, &mut warns);
+            hub_restarted = hub_restarted || post_restarted;
+            for pid in post_pids {
+                if !hub_pids.contains(&pid) {
+                    hub_pids.push(pid);
+                }
             }
+        } else {
+            wal_checkpoint_truncate(&self.summaries());
         }
         self.invalidate(Some(cid));
         ctx.phase("done");
@@ -3264,7 +4737,7 @@ impl AntigravityProvider {
         if let Some(title) = live.get(cid).filter(|s| !s.trim().is_empty()) {
             return title.clone();
         }
-        ro(&dir.join("conversation_summaries.db"))
+        ro_meta(&dir.join("conversation_summaries.db"))
             .ok()
             .and_then(|con| {
                 con.query_row(
@@ -3287,9 +4760,6 @@ impl AntigravityProvider {
     }
     fn backups(&self, cid: Option<&str>) -> Result<Value> {
         let titles = self.titles();
-        let mut groups = Vec::new();
-        let mut total_count = 0;
-        let mut total_bytes = 0;
         let dirs = if let Some(id) = cid {
             safe_id(id)?;
             vec![self.paths.backup_root.join(id)]
@@ -3298,35 +4768,60 @@ impl AntigravityProvider {
             d.reverse();
             d
         };
-        for cdir in dirs {
+        let work = |cdir: &PathBuf| -> Option<(Value, usize, u64)> {
             if !cdir.is_dir() {
-                continue;
+                return None;
             }
-            let Some(id) = cdir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+            let id = cdir.file_name()?.to_str()?;
             let mut rows = Vec::new();
             let mut title = titles.get(id).cloned().unwrap_or_default();
-            let mut snapshots = file_list(&cdir);
+            let mut snapshots = file_list(cdir);
             snapshots.reverse();
+            let mut gcount = 0usize;
+            let mut gbytes = 0u64;
             for dir in snapshots {
                 if !dir.is_dir() {
                     continue;
                 }
                 let bytes = crate::storage::cached_backup_size(&dir);
-                total_count += 1;
-                total_bytes += bytes;
+                gcount += 1;
+                gbytes += bytes;
+                let meta = read_value(&dir.join("backup.meta.json"));
                 if title.is_empty() {
-                    let t = self.backup_title(&dir, id, &BTreeMap::new());
-                    if t != id {
-                        title = t;
+                    if let Some(mt) = meta["title"].as_str().filter(|s| !s.trim().is_empty()) {
+                        title = mt.to_owned();
+                    } else {
+                        let t = self.backup_title(&dir, id, &BTreeMap::new());
+                        if t != id {
+                            title = t;
+                        }
                     }
                 }
-                rows.push(json!({"provider":self.paths.id,"cid":id,"dir":dir,"name":dir.file_name().and_then(|n|n.to_str()).unwrap_or_default(),"size":bytes,"meta":read_value(&dir.join("backup.meta.json")),"restorable":true,"inspectable":Self::backup_transcript(&dir,id).is_some()||dir.join(format!("{id}.db")).is_file(),"reason":""}));
+                let restorable = dir.join(format!("{id}.db")).is_file()
+                    && dir.join("backup.meta.json").is_file();
+                rows.push(json!({"provider":self.paths.id,"cid":id,"dir":dir,"name":dir.file_name().and_then(|n|n.to_str()).unwrap_or_default(),"size":bytes,"meta":meta,"restorable":restorable,"inspectable":Self::backup_transcript(&dir,id).is_some()||dir.join(format!("{id}.db")).is_file(),"reason":""}));
             }
-            if !rows.is_empty() {
-                groups.push(json!({"provider":self.paths.id,"cid":id,"title":if title.is_empty(){id.to_owned()}else{title},"backups":rows}));
+            if rows.is_empty() {
+                return None;
             }
+            Some((
+                json!({"provider":self.paths.id,"cid":id,"title":if title.is_empty(){id.to_owned()}else{title},"backups":rows}),
+                gcount,
+                gbytes,
+            ))
+        };
+        let results: Vec<_> = if dirs.len() >= 4 {
+            crate::jsonl::parallel_for_each(&dirs, work)
+        } else {
+            dirs.iter().map(work).collect()
+        };
+        let mut groups = Vec::new();
+        let mut total_count = 0usize;
+        let mut total_bytes = 0u64;
+        for (group, gcount, gbytes) in results.into_iter().flatten() {
+            groups.push(group);
+            total_count += gcount;
+            total_bytes += gbytes;
         }
         Ok(
             json!({"groups":groups,"root":self.paths.backup_root,"total_count":total_count,"total_bytes":total_bytes}),
@@ -3347,7 +4842,7 @@ impl AntigravityProvider {
         safe_id(cid)?;
         let mut flat = Vec::new();
         if let Some(path) = Self::backup_transcript(&p, cid) {
-            let empty_types = BTreeMap::new();
+            let empty_types = HashMap::new();
             visit_jsonl_values(&path, |e| {
                 let mut item = self.entry(&e, &empty_types, true);
                 truncate_preview_item(&mut item);
@@ -3562,19 +5057,20 @@ impl AntigravityProvider {
     }
 }
 
-const AG_FIXED_LABELS: [&str; 10] = [
+const AG_FIXED_LABELS: [&str; 12] = [
     "Вы",
     "Инструмент",
+    "Инструмент: ",
     "Компакция",
     "Система",
     "Ошибка",
     "Прочее",
     "Размышления",
     "Вывод инструмента",
+    "Вывод инструмента: ",
     "[thinking]",
     "Antigravity CLI",
 ];
-const AG_LABEL_PARTS: [&str; 3] = ["Инструмент: ", "Вывод инструмента: ", " (+)"];
 
 impl Provider for AntigravityProvider {
     fn paths(&self) -> &ProviderPaths {
@@ -3588,7 +5084,9 @@ impl Provider for AntigravityProvider {
     ) -> Result<()> {
         let active = !AG_FIXED_LABELS.iter().any(|t| (hint.text_may_match)(t))
             && !(hint.text_may_match)(&self.paths.name)
-            && !AG_LABEL_PARTS.iter().any(|t| hint.shares_char(t));
+            && !hint.shares_char(":(+)")
+            && hint.token.first() != Some(&' ')
+            && hint.token.last() != Some(&' ');
         if !active {
             return self.visit_entries(cid, f);
         }
@@ -3737,6 +5235,135 @@ impl Provider for AntigravityProvider {
         }
         Ok(())
     }
+    fn visit_entry_sizes(&self, cid: &str, f: &mut dyn FnMut(EntrySize<'_>) -> bool) -> Result<()> {
+        safe_id(cid)?;
+        let history_path = self.history_path(cid);
+        let mut visited_any = false;
+        let mut stopped = false;
+        if let Ok(file) = File::open(&history_path) {
+            let cap = file
+                .metadata()
+                .map(|m| (m.len() as usize).clamp(8192, 512 * 1024))
+                .unwrap_or(64 * 1024);
+            let mut reader = BufReader::with_capacity(cap, file);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut slice = buf.as_slice();
+                while slice.first().is_some_and(u8::is_ascii_whitespace) {
+                    slice = &slice[1..];
+                }
+                while slice.last().is_some_and(u8::is_ascii_whitespace) {
+                    slice = &slice[..slice.len() - 1];
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+                let keep = match serde_json::from_slice::<AgSizeProbe<'_>>(slice) {
+                    Ok(probe) if !probe.tool_calls.as_ref().is_some_and(|t| t.0) => {
+                        visited_any = true;
+                        let idx = probe.step_index.map(|s| s.0).unwrap_or(-1_000_000_000);
+                        let (orig_kind, raw_type) = probe
+                            .step_type
+                            .map(|t| (t.0, t.1))
+                            .unwrap_or(("other", None));
+                        let (content_len, content_nonempty) =
+                            probe.content.map(|c| (c.0, c.1)).unwrap_or((0, false));
+                        let thinking_len = probe.thinking.map(|t| t.0).unwrap_or(0);
+                        let thinking_only =
+                            orig_kind == "assistant" && !content_nonempty && thinking_len > 0;
+                        let key_s = idx.to_string();
+                        if thinking_only {
+                            f(EntrySize {
+                                key: &key_s,
+                                kind: "tool",
+                                subtype: "thinking",
+                                label: "Размышления",
+                                bytes: thinking_len,
+                                text: None,
+                            })
+                        } else if orig_kind == "tool" {
+                            f(EntrySize {
+                                key: &key_s,
+                                kind: "tool",
+                                subtype: "tool_result",
+                                label: "Вывод инструмента",
+                                bytes: content_len,
+                                text: None,
+                            })
+                        } else {
+                            let subtype: Cow<'_, str> = match raw_type.as_deref() {
+                                Some("USER_INPUT") => Cow::Borrowed("user_input"),
+                                Some("PLANNER_RESPONSE") => Cow::Borrowed("planner_response"),
+                                Some("CHECKPOINT") => Cow::Borrowed("checkpoint"),
+                                Some("SYSTEM_MESSAGE") => Cow::Borrowed("system_message"),
+                                Some("ERROR") => Cow::Borrowed("error"),
+                                Some("ERROR_MESSAGE") => Cow::Borrowed("error_message"),
+                                Some(s) => Cow::Owned(s.to_lowercase()),
+                                None => Cow::Borrowed(orig_kind),
+                            };
+                            let label = match orig_kind {
+                                "user" => "Вы",
+                                "assistant" => self.paths.name.as_str(),
+                                "tool" => "Инструмент",
+                                "compact" => "Компакция",
+                                "system" => "Система",
+                                "error" => "Ошибка",
+                                _ => "Прочее",
+                            };
+                            f(EntrySize {
+                                key: &key_s,
+                                kind: orig_kind,
+                                subtype: &subtype,
+                                label,
+                                bytes: content_len,
+                                text: None,
+                            })
+                        }
+                    }
+                    _ => {
+                        let Ok(e) = serde_json::from_slice::<Value>(slice) else {
+                            continue;
+                        };
+                        visited_any = true;
+                        let (idx, k, subtype, label, bytes) = self.entry_size_fields(&e);
+                        let key_s = idx.to_string();
+                        f(EntrySize {
+                            key: &key_s,
+                            kind: k,
+                            subtype: &subtype,
+                            label: &label,
+                            bytes,
+                            text: None,
+                        })
+                    }
+                };
+                if !keep {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if !visited_any && !stopped && self.db(cid).is_file() {
+            return self.visit_entries(cid, &mut |e| {
+                f(EntrySize {
+                    key: e.key,
+                    kind: e.kind,
+                    subtype: e.subtype,
+                    label: e.label,
+                    bytes: e.text.len(),
+                    text: Some(e.text),
+                })
+            });
+        }
+        Ok(())
+    }
     fn read_entry_text(&self, cid: &str, key: &str) -> Result<Option<String>> {
         safe_id(cid)?;
         let Ok(idx) = key.parse::<i64>() else {
@@ -3747,25 +5374,138 @@ impl Provider for AntigravityProvider {
             return Ok(Some(text));
         }
         if let Ok((stype, payload)) = self.step(cid, idx) {
-            let text = match stype {
-                14 => string_at(&payload, &[19, 2]),
-                15 => string_at(&payload, &[20, 8])
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| string_at(&payload, &[20, 1]))
-                    .or_else(|| string_at(&payload, &[20, 3])),
-                _ => service_text(stype, &payload).map(|(_, s)| s).or_else(|| {
-                    let summary = payload_summary(stype, &payload);
-                    let t = if txt(&summary, "text").is_empty() {
-                        txt(&summary, "args")
-                    } else {
-                        txt(&summary, "text")
-                    };
-                    (!t.is_empty()).then(|| t.to_owned())
-                }),
-            };
-            return Ok(text);
+            return Ok(step_payload_text(stype, &payload));
         }
         Ok(None)
+    }
+    fn read_entry_texts(&self, cid: &str, keys: &[&str]) -> Result<HashMap<String, String>> {
+        safe_id(cid)?;
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut remaining: HashMap<i64, Vec<&str>> = HashMap::with_capacity(keys.len());
+        for &key in keys {
+            if let Ok(idx) = key.parse::<i64>() {
+                remaining.entry(idx).or_default().push(key);
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(keys.len());
+        let history_path = self.history_path(cid);
+        let db_path = self.db(cid);
+        let sig = vec![
+            stat_signature(&history_path),
+            stat_signature(&db_path),
+            stat_signature(&PathBuf::from(format!("{}-wal", db_path.display()))),
+        ];
+        let cached_idx = {
+            let mut cache = self.turns_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get_mut(cid).filter(|c| c.sig == sig).and_then(|c| {
+                c.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed) + 1;
+                match &c.data {
+                    CachedEntries::Indexed { path, rows, .. } => {
+                        Some((path.clone(), Arc::clone(rows)))
+                    }
+                    CachedEntries::Materialized { .. } => None,
+                }
+            })
+        };
+        if let Some((path, rows)) = cached_idx {
+            if let Ok(mut file) = File::open(&path) {
+                let mut targets: Vec<(i64, u64, u32)> = Vec::new();
+                for &idx in remaining.keys() {
+                    if let Some(row) = rows.iter().find(|r| r.step_index == idx) {
+                        targets.push((idx, row.offset, row.len));
+                    }
+                }
+                targets.sort_unstable_by_key(|&(_, offset, _)| offset);
+                let mut buf = Vec::new();
+                for (idx, offset, len) in targets {
+                    buf.resize(len as usize, 0);
+                    if file.seek(SeekFrom::Start(offset)).is_err()
+                        || file.read_exact(&mut buf).is_err()
+                    {
+                        continue;
+                    }
+                    if let Ok(e) = serde_json::from_slice::<Value>(&buf) {
+                        if num(&e["step_index"]) == idx {
+                            let (_, _, _, _, _, text, _) = self.entry_fields(&e);
+                            if let Some(orig_keys) = remaining.remove(&idx) {
+                                for orig_key in orig_keys {
+                                    out.insert(orig_key.to_owned(), text.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Ok(file) = File::open(&history_path) {
+            let cap = file
+                .metadata()
+                .map(|m| (m.len() as usize).clamp(8192, 512 * 1024))
+                .unwrap_or(64 * 1024);
+            let mut reader = BufReader::with_capacity(cap, file);
+            let mut buf = Vec::new();
+            while !remaining.is_empty() {
+                buf.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                if !line_has_step_index_pred(&buf, |cand| remaining.contains_key(&cand)) {
+                    continue;
+                }
+                let mut slice = buf.as_slice();
+                while slice.first().is_some_and(u8::is_ascii_whitespace) {
+                    slice = &slice[1..];
+                }
+                while slice.last().is_some_and(u8::is_ascii_whitespace) {
+                    slice = &slice[..slice.len() - 1];
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+                if let Ok(e) = serde_json::from_slice::<Value>(slice) {
+                    let sidx = num(&e["step_index"]);
+                    if let Some(orig_keys) = remaining.remove(&sidx) {
+                        let (_, _, _, _, _, text, _) = self.entry_fields(&e);
+                        for orig_key in orig_keys {
+                            out.insert(orig_key.to_owned(), text.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !remaining.is_empty() && db_path.is_file() {
+            if let Ok(con) = ro(&db_path) {
+                if let Ok(mut stmt) =
+                    con.prepare("SELECT step_type,step_payload FROM steps WHERE idx=?")
+                {
+                    for (idx, orig_keys) in remaining {
+                        if let Ok(Some((stype, payload))) = stmt
+                            .query_row([idx], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+                                ))
+                            })
+                            .optional()
+                        {
+                            if let Some(text) = step_payload_text(stype, &payload) {
+                                for orig_key in orig_keys {
+                                    out.insert(orig_key.to_owned(), text.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
     fn probe_lock(&self, cid: Option<&str>) -> Result<Option<String>> {
         if let Some(cid) = cid {
@@ -3851,14 +5591,20 @@ impl Provider for AntigravityProvider {
             .unwrap_or(0);
         let wal = PathBuf::from(format!("{}-wal", db.display()));
         let (wal_mtime, wal_len) = stat_signature(&wal);
-        Some(format!("{db_len}:{db_mtime}:{wal_len}:{wal_mtime}"))
+        let history = self.history_path(cid);
+        let hist_name = history
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let (hist_mtime, hist_len) = stat_signature(&history);
+        Some(format!(
+            "{db_len}:{db_mtime}:{wal_len}:{wal_mtime}:{hist_name}:{hist_len}:{hist_mtime}"
+        ))
     }
     fn after_external_import(&self, cid: &str, ctx: &OpContext) -> Result<()> {
         safe_id(cid)?;
         if ctx.auto_restart_hub {
             let _ = self.maybe_auto_restart_hub(Some(cid), ctx, &mut Vec::new());
-            wal_checkpoint_truncate(&self.db(cid));
-            wal_checkpoint_truncate(&self.summaries());
         }
         self.invalidate(Some(cid));
         Ok(())
@@ -3866,12 +5612,7 @@ impl Provider for AntigravityProvider {
     fn call(&self, op: &str, d: &Value, ctx: &OpContext) -> Result<Value> {
         match op {
             "state" => Ok(self.state()),
-            "convs" => {
-                if d["refresh"].as_bool().unwrap_or(false) {
-                    self.invalidate(None);
-                }
-                self.convs()
-            }
+            "convs" => self.convs(),
             "backups" => self.backups(d["cid"].as_str().filter(|s| !s.is_empty())),
             "backup_entries" => self.backup_entries(Path::new(required(d, "backup_dir")?), d),
             "restore" => {
@@ -3925,6 +5666,25 @@ impl Provider for AntigravityProvider {
             }
             _ => bail!("Неизвестная операция {op} для {}", self.paths.name),
         }
+    }
+}
+
+fn step_payload_text(stype: i64, payload: &[u8]) -> Option<String> {
+    match stype {
+        14 => string_at(payload, &[19, 2]),
+        15 => string_at(payload, &[20, 8])
+            .filter(|s| !s.is_empty())
+            .or_else(|| string_at(payload, &[20, 1]))
+            .or_else(|| string_at(payload, &[20, 3])),
+        _ => service_text(stype, payload).map(|(_, s)| s).or_else(|| {
+            let summary = payload_summary(stype, payload);
+            let t = if txt(&summary, "text").is_empty() {
+                txt(&summary, "args")
+            } else {
+                txt(&summary, "text")
+            };
+            (!t.is_empty()).then(|| t.to_owned())
+        }),
     }
 }
 
@@ -4628,5 +6388,216 @@ mod tests {
             .collect();
         assert_eq!(restored_idxs, vec![0, 1, 2, 3]);
         assert_eq!(p.read_history(CID).len(), 4);
+    }
+
+    #[test]
+    fn flat_entries_falls_back_to_sqlite_when_transcript_missing() {
+        let (_tmp, p) = fixture();
+        let logs = p.brain(CID).join("logs");
+        remove_dir_all_retry(&logs).unwrap();
+        let (entries, turns) = p.flat_entries(CID);
+        assert!(!entries.is_empty());
+        assert!(turns >= 1);
+        assert!(entries.iter().any(|e| e["kind"] == "user"));
+        assert!(entries.iter().any(|e| e["kind"] == "assistant"));
+    }
+
+    #[test]
+    fn indexed_entries_match_materialized_pagination() {
+        let (_tmp, p) = fixture();
+        let raw_lines = vec![
+            json!({"step_index":0,"type":"USER_INPUT","content":"<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n<USER_REQUEST>\nhello zero\n</USER_REQUEST>","created_at":"2026-07-25T12:00:00Z","status":"DONE"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","content":"","thinking":"private thought","tool_calls":[],"created_at":"2026-07-25T12:00:01Z","status":"DONE"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","content":"   ","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo hi"}}],"created_at":"2026-07-25T12:00:02Z","status":"DONE"}),
+            json!({"step_index":3,"type":"GENERIC","content":"hi","tool_calls":[{"name":"run_command"}],"created_at":"2026-07-25T12:00:03Z","status":"DONE"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","content":"","thinking":"","tool_calls":[],"created_at":"2026-07-25T12:00:04Z","status":"DONE"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","content":"","thinking":"","tool_calls":[{"name":""}],"created_at":"2026-07-25T12:00:05Z","status":"DONE"}),
+            json!({"step_index":6,"type":"PLANNER_RESPONSE","content":"answer six","tool_calls":[{"name":"read_file","args":{"Path":"a.rs"}}],"created_at":"2026-07-25T12:00:06Z","status":"DONE"}),
+            json!({"step_index":7,"type":14,"content":"user seven","created_at":"2026-07-25T12:00:07Z","status":"DONE"}),
+            json!({"step_index":8,"type":15,"content":"answer eight","created_at":"2026-07-25T12:00:08Z","status":"DONE"}),
+            json!({"step_index":9,"type":"SYSTEM_MESSAGE","content":"sys notice","created_at":"2026-07-25T12:00:09Z","status":"DONE"}),
+            json!({"step_index":10,"type":"USER_INPUT","content":"user ten","created_at":"2026-07-25T12:00:10Z","status":"DONE"}),
+            json!({"step_index":11,"type":"PLANNER_RESPONSE","content":"answer eleven","created_at":"2026-07-25T12:00:11Z","status":"DONE"}),
+        ];
+        let mut body = String::new();
+        for (i, line) in raw_lines.iter().enumerate() {
+            if i == 3 {
+                body.push_str("  ");
+            }
+            body.push_str(&line.to_string());
+            if i % 2 == 0 {
+                body.push_str("\r\n");
+            } else {
+                body.push('\n');
+            }
+        }
+        let log_path = p.history_path(CID);
+        fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        fs::write(&log_path, body.as_bytes()).unwrap();
+        p.invalidate(Some(CID));
+
+        let (cached, turns) = p.cached_entries(CID);
+        assert!(matches!(cached, CachedEntries::Indexed { .. }));
+        let (mat, mat_turns) = p.flat_entries(CID);
+        assert_eq!(turns, mat_turns);
+
+        let check = |params: Value| {
+            let resp = p.entries(CID, &params).unwrap();
+            let (window, msgs, total, start, has_newer) = p.page(&mat, &params);
+            let expected_turns = if window.is_empty() {
+                json!([])
+            } else {
+                json!([{ "items": window }])
+            };
+            let expected_cursor = if start > 0 {
+                json!(start.to_string())
+            } else {
+                Value::Null
+            };
+            assert_eq!(resp["turns"], expected_turns, "turns mismatch for {params}");
+            assert_eq!(resp["page_msgs"], json!(msgs), "msgs mismatch for {params}");
+            assert_eq!(
+                resp["total_label"],
+                json!(format!("ходов: {turns} · записей: {total}")),
+                "total mismatch for {params}"
+            );
+            assert_eq!(
+                resp["cursor"], expected_cursor,
+                "cursor mismatch for {params}"
+            );
+            assert_eq!(
+                resp["has_more"],
+                json!(start > 0),
+                "has_more mismatch for {params}"
+            );
+            assert_eq!(
+                resp.get("has_newer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                has_newer,
+                "has_newer mismatch for {params}"
+            );
+            resp
+        };
+
+        for include_tools in [false, true] {
+            for limit in [1, 2, 3, 5, 150] {
+                let mut before = Value::Null;
+                loop {
+                    let resp = check(json!({
+                        "limit": limit,
+                        "before": before,
+                        "include_tools": include_tools,
+                    }));
+                    if resp["cursor"].is_null() {
+                        break;
+                    }
+                    before = resp["cursor"].clone();
+                }
+            }
+            for target in ["0", "1", "2", "3", "4", "5", "6", "7", "11", "01", "999"] {
+                check(json!({
+                    "limit": 3,
+                    "around_key": target,
+                    "include_tools": include_tools,
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn fts_replace_handles_zero_byte_step_without_overwriting_neighbor() {
+        let (_tmp, p) = fixture();
+        let con = rw(&p.summaries()).unwrap();
+        con.execute(
+            "UPDATE conversations_fts SET user_step_byte_offsets=?, user_body=? WHERE conversation_id=?",
+            params![json!([[0, 0], [2, 0], [4, 6]]).to_string(), "hello\nworld\n", CID],
+        )
+        .unwrap();
+        drop(con);
+        let rep = p.fts_replace(CID, 0, "user", b"abc\n").unwrap();
+        assert_eq!(rep["fts_updated"], true);
+        let con = ro(&p.summaries()).unwrap();
+        let (offs_s, body): (String, String) = con
+            .query_row(
+                "SELECT user_step_byte_offsets, user_body FROM conversations_fts WHERE conversation_id=?",
+                [CID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(body, "abc\nhello\nworld\n");
+        let offs: Vec<Vec<i64>> = serde_json::from_str(&offs_s).unwrap();
+        assert_eq!(offs, vec![vec![0, 0], vec![2, 4], vec![4, 10]]);
+    }
+
+    #[test]
+    fn line_has_step_index_handles_spaced_colons_and_string_indices() {
+        assert!(line_has_step_index(
+            br#"{"step_index":5,"type":"USER_INPUT"}"#,
+            5
+        ));
+        assert!(line_has_step_index(
+            br#"{"step_index" : 5, "type": "USER_INPUT"}"#,
+            5
+        ));
+        assert!(line_has_step_index(
+            br#"{"step_index" : "5", "type": "USER_INPUT"}"#,
+            5
+        ));
+        assert!(line_has_step_index(br#"{"step_index":"5"}"#, 5));
+        assert!(line_has_step_index(br#"{"step_index": -2}"#, -2));
+        assert!(line_has_step_index(br#"{"step_index": "-2"}"#, -2));
+        assert!(!line_has_step_index(br#"{"step_index": 50}"#, 5));
+        assert!(!line_has_step_index(br#"{"step_index": "50"}"#, 5));
+        assert!(line_has_step_index(
+            br#"{"content":"\"step_index\" not here","step_index" : "7"}"#,
+            7
+        ));
+    }
+
+    #[test]
+    fn content_signature_updates_when_transcript_changes_and_sizes_match_entries() {
+        let (_tmp, p) = fixture();
+        let sig_before = p.content_signature(CID).unwrap();
+        let hist = p.history_path(CID);
+        let mut content = fs::read_to_string(&hist).unwrap();
+        content.push_str(
+            &json!({"step_index":9,"type":"PLANNER_RESPONSE","content":"","thinking":"deep thought","created_at":"2026-07-25T12:00:09Z"}).to_string(),
+        );
+        content.push('\n');
+        fs::write(&hist, &content).unwrap();
+        let sig_after = p.content_signature(CID).unwrap();
+        assert_ne!(sig_before, sig_after);
+
+        let mut from_entries: Vec<(String, String, String, String, usize)> = Vec::new();
+        p.visit_entries(CID, &mut |e| {
+            from_entries.push((
+                e.key.to_owned(),
+                e.kind.to_owned(),
+                e.subtype.to_owned(),
+                e.label.to_owned(),
+                e.text.len(),
+            ));
+            true
+        })
+        .unwrap();
+        let mut from_sizes: Vec<(String, String, String, String, usize)> = Vec::new();
+        p.visit_entry_sizes(CID, &mut |e| {
+            from_sizes.push((
+                e.key.to_owned(),
+                e.kind.to_owned(),
+                e.subtype.to_owned(),
+                e.label.to_owned(),
+                e.bytes,
+            ));
+            true
+        })
+        .unwrap();
+        assert_eq!(from_sizes, from_entries);
+
+        let texts = p.read_entry_texts(CID, &["0", "9", "999"]).unwrap();
+        assert!(texts.get("0").is_some_and(|s| !s.is_empty()));
+        assert_eq!(texts.get("9").map(String::as_str), Some("deep thought"));
+        assert!(!texts.contains_key("999"));
     }
 }

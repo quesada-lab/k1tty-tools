@@ -182,6 +182,19 @@ pub trait Provider: Send + Sync {
     fn read_entry_text(&self, _cid: &str, _key: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    fn read_entry_texts(
+        &self,
+        cid: &str,
+        keys: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut out = std::collections::HashMap::with_capacity(keys.len());
+        for &key in keys {
+            if let Ok(Some(text)) = self.read_entry_text(cid, key) {
+                out.insert(key.to_owned(), text);
+            }
+        }
+        Ok(out)
+    }
     fn probe_lock(&self, _cid: Option<&str>) -> Result<Option<String>> {
         Ok(None)
     }

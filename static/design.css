@@ -375,16 +375,30 @@ img, a, .topbar, .drawer-head { -webkit-user-drag: none; }
  
 .thread-transition-overlay {
   position: absolute;
-  top: 12px;
-  right: 20px;
+  inset: 0;
   z-index: 28;
   pointer-events: none;
+}
+.thread-transition-indicator {
+  position: absolute;
+  top: 12px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 8px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--txt-2);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
   opacity: 0;
   visibility: hidden;
   transition: opacity var(--motion-duration) var(--ease), visibility 0s linear 160ms;
 }
-.thread-transition-overlay.is-visible { opacity: 1; visibility: visible; transition-delay: 0s; }
-.thread-transition-indicator { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 8px 12px; font-size: 12px; line-height: 16px; color: var(--txt-2); background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; }
+.thread-transition-overlay.is-visible .thread-transition-indicator { opacity: 1; visibility: visible; transition-delay: 0s; }
 .thread-transition-spinner { width: 14px; height: 14px; color: var(--txt-2); }
 .thread-transition-overlay.is-visible .thread-transition-spinner { animation: spinAnim 1s linear infinite; }
 .chat-wrap[aria-busy="true"][data-loading-kind="open"] .feed-scroll { pointer-events: none; }
@@ -430,8 +444,8 @@ html[data-k1tty-platform="linux"] body.window-maximized, html[data-k1tty-platfor
   .ov-bk-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .ov-bk-panel > .ov-panel-head, .ov-bk-actions { grid-column: 1 / -1; }
   .ov-bk-panel > .backup-setting { grid-column: 1; border-right: 1px solid var(--border); }
-  .ov-bk-panel > .disk-split-wrap { grid-column: 1; grid-row: 3; border-right: 1px solid var(--border); border-bottom: 0; }
-  .ov-bk-grid { grid-column: 2; grid-row: 2 / 4; }
+  .ov-bk-panel > .disk-split-wrap { grid-column: 1; grid-row: 4; border-right: 1px solid var(--border); }
+  .ov-bk-grid { grid-column: 2; grid-row: 2 / 5; }
   .ov-head { align-items: flex-start; }
   .ov-head-actions .btn { font-size: 12px; }
   .ov-stat-card { padding: 16px; }

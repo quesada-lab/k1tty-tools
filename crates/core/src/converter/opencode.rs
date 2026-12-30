@@ -41,6 +41,34 @@ fn table_cols(c: &Connection, table: &str) -> Result<HashSet<String>> {
     Ok(rows)
 }
 
+fn col_i64(r: &rusqlite::Row<'_>, idx: usize) -> Option<i64> {
+    use rusqlite::types::ValueRef;
+    match r.get_ref(idx).ok()? {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Integer(n) => Some(n),
+        ValueRef::Real(n) => n.is_finite().then_some(n as i64),
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim();
+            if s.is_empty() {
+                return None;
+            }
+            s.parse::<i64>()
+                .ok()
+                .or_else(|| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(|n| n as i64)
+                })
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|d| d.timestamp_millis())
+                })
+        }
+    }
+}
+
 fn detect_schema(c: &Connection) -> Result<Schema> {
     let tables = table_set(c)?;
     let has_v1 =
@@ -57,17 +85,27 @@ fn detect_schema(c: &Connection) -> Result<Schema> {
         return Ok(Schema::V1);
     }
     let (v2_count, v2_max): (i64, i64) = c.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM session_v2",
+        "SELECT COUNT(*), MAX(CASE WHEN typeof(time_updated) IN ('integer','real') THEN time_updated END), MAX(CASE WHEN typeof(time_updated)='text' THEN time_updated END) FROM session_v2",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| {
+            let cnt = col_i64(r, 0).unwrap_or(0);
+            let max_num = col_i64(r, 1).unwrap_or(0);
+            let max_txt = col_i64(r, 2).unwrap_or(0);
+            Ok((cnt, max_num.max(max_txt)))
+        },
     )?;
     if v2_count == 0 {
         return Ok(Schema::V1);
     }
     let (v1_count, v1_max): (i64, i64) = c.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(time_updated), 0) FROM session",
+        "SELECT COUNT(*), MAX(CASE WHEN typeof(time_updated) IN ('integer','real') THEN time_updated END), MAX(CASE WHEN typeof(time_updated)='text' THEN time_updated END) FROM session",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| {
+            let cnt = col_i64(r, 0).unwrap_or(0);
+            let max_num = col_i64(r, 1).unwrap_or(0);
+            let max_txt = col_i64(r, 2).unwrap_or(0);
+            Ok((cnt, max_num.max(max_txt)))
+        },
     )?;
     if v1_count == 0 || v2_max >= v1_max {
         Ok(Schema::V2)
@@ -169,12 +207,12 @@ fn select_or_create_project(
         "NULL"
     };
     let order_expr = if pcols.contains("time_active") {
-        "COALESCE(time_active, 0) DESC, time_updated DESC"
+        "COALESCE(CAST(time_active AS INTEGER), 0) DESC, COALESCE(CAST(time_updated AS INTEGER), 0) DESC"
     } else {
-        "time_updated DESC"
+        "COALESCE(CAST(time_updated AS INTEGER), 0) DESC"
     };
     let sql = format!(
-        "SELECT id, worktree, {archived_expr}, {active_expr}, COALESCE(time_updated, 0) FROM project ORDER BY {order_expr}"
+        "SELECT id, worktree, {archived_expr}, {active_expr}, COALESCE(CAST(time_updated AS INTEGER), 0) FROM project ORDER BY {order_expr}"
     );
     let mut q = tx.prepare(&sql)?;
     let rows = q
@@ -182,9 +220,9 @@ fn select_or_create_project(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
+                col_i64(r, 2),
+                col_i64(r, 3).unwrap_or(0),
+                col_i64(r, 4).unwrap_or(0),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -218,13 +256,13 @@ fn select_or_create_project(
                 .map(|(id, wt, _, _, _)| (id.as_str(), wt.as_str()))
                 .collect();
             if let Ok(mut sq) = tx.prepare(&format!(
-                "SELECT project_id, directory, COALESCE(time_updated, 0) FROM \"{sess_table}\" {not_arch} ORDER BY time_updated DESC"
+                "SELECT project_id, directory, COALESCE(CAST(time_updated AS INTEGER), 0) FROM \"{sess_table}\" {not_arch} ORDER BY CAST(time_updated AS INTEGER) DESC"
             )) {
                 if let Ok(srows) = sq.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
+                        col_i64(r, 2).unwrap_or(0),
                     ))
                 }) {
                     for (pid, sdir, supd) in srows.flatten() {
@@ -406,12 +444,14 @@ fn select_or_create_project(
 fn template_v2(c: &Connection) -> Value {
     let mut tpl = json!({"version":"2.2.5","agent":"build","model_id":"nemotron-3.5-super-vl-free","provider_id":"opencode","variant":"default"});
     let scols = table_cols(c, "session_v2").unwrap_or_default();
+    let mut recent_sid: Option<String> = None;
     if scols.contains("agent") && scols.contains("model") {
-        if let Ok((version, agent, model)) = c.query_row(
-            "SELECT version,agent,model FROM session_v2 WHERE agent IS NOT NULL AND model IS NOT NULL AND slug NOT LIKE 'imported-%' ORDER BY time_updated DESC LIMIT 1",
+        if let Ok((sid, version, agent, model)) = c.query_row(
+            "SELECT id,version,agent,model FROM session_v2 WHERE agent IS NOT NULL AND model IS NOT NULL AND slug NOT LIKE 'imported-%' ORDER BY CAST(time_updated AS INTEGER) DESC LIMIT 1",
             [],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
         ) {
+            recent_sid = Some(sid);
             if !version.is_empty() {
                 tpl["version"] = json!(version);
             }
@@ -427,23 +467,44 @@ fn template_v2(c: &Connection) -> Value {
                 }
             }
         }
-    } else if let Ok(version) = c.query_row(
-        "SELECT version FROM session_v2 WHERE slug NOT LIKE 'imported-%' ORDER BY time_updated DESC LIMIT 1",
+    } else if let Ok((sid, version)) = c.query_row(
+        "SELECT id,version FROM session_v2 WHERE slug NOT LIKE 'imported-%' ORDER BY CAST(time_updated AS INTEGER) DESC LIMIT 1",
         [],
-        |r| r.get::<_, String>(0),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ) {
+        recent_sid = Some(sid);
         if !version.is_empty() {
             tpl["version"] = json!(version);
         }
     }
-    if let Ok(data) = c.query_row(
-        "SELECT data FROM session_message WHERE type='assistant' AND data LIKE '%\"variant\"%' ORDER BY time_created DESC LIMIT 1",
-        [],
-        |r| r.get::<_, String>(0),
-    ) {
-        if let Ok(data) = serde_json::from_str::<Value>(&data) {
-            if !s(&data["model"], "variant").is_empty() {
-                tpl["variant"] = data["model"]["variant"].clone();
+    let mut found_variant = false;
+    if let Some(sid) = recent_sid.as_deref() {
+        if let Ok(mut q) = c.prepare(
+            "SELECT data FROM session_message WHERE session_id=? AND type='assistant' ORDER BY seq DESC LIMIT 20",
+        ) {
+            if let Ok(rows) = q.query_map([sid], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                        if !s(&data["model"], "variant").is_empty() {
+                            tpl["variant"] = data["model"]["variant"].clone();
+                            found_variant = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !found_variant {
+        if let Ok(data) = c.query_row(
+            "SELECT data FROM (SELECT data FROM session_message WHERE type='assistant' ORDER BY time_created DESC LIMIT 100) WHERE data LIKE '%\"variant\"%' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(data) = serde_json::from_str::<Value>(&data) {
+                if !s(&data["model"], "variant").is_empty() {
+                    tpl["variant"] = data["model"]["variant"].clone();
+                }
             }
         }
     }
@@ -502,10 +563,18 @@ struct WriterV2<'a> {
 
 impl WriterV2<'_> {
     fn insert(&mut self, mid: &str, kind: &str, start: i64, end: i64, data: &Value) -> Result<()> {
-        self.c.execute(
+        let mut stmt = self.c.prepare_cached(
             "INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES (?,?,?,?,?,?,?)",
-            params![mid, self.sid, kind, self.seq, start, end, serde_json::to_string(data)?],
         )?;
+        stmt.execute(params![
+            mid,
+            self.sid,
+            kind,
+            self.seq,
+            start,
+            end,
+            serde_json::to_string(data)?
+        ])?;
         self.seq += 1;
         self.prev = Some(mid.to_string());
         Ok(())
@@ -575,18 +644,31 @@ impl WriterV1<'_> {
         out
     }
     fn insert_msg(&self, mid: &str, start: i64, end: i64, data: &Value) -> Result<()> {
-        self.c.execute(
+        let mut stmt = self.c.prepare_cached(
             "INSERT INTO message(id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?)",
-            params![mid, self.sid, start, end, serde_json::to_string(data)?],
         )?;
+        stmt.execute(params![
+            mid,
+            self.sid,
+            start,
+            end,
+            serde_json::to_string(data)?
+        ])?;
         Ok(())
     }
     fn insert_part(&mut self, mid: &str, start: i64, end: i64, data: &Value) -> Result<()> {
         let pid = self.next_part_id(start);
-        self.c.execute(
+        let mut stmt = self.c.prepare_cached(
             "INSERT INTO part(id,message_id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?,?)",
-            params![pid, mid, self.sid, start, end, serde_json::to_string(data)?],
         )?;
+        stmt.execute(params![
+            pid,
+            mid,
+            self.sid,
+            start,
+            end,
+            serde_json::to_string(data)?
+        ])?;
         Ok(())
     }
     fn ensure_parent_user(&mut self, ms: i64) -> Result<()> {

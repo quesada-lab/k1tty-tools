@@ -136,10 +136,22 @@ fn template(root: &Path) -> Value {
     tpl
 }
 fn newest_local_json(dir: &Path) -> Option<PathBuf> {
-    recent_files(dir, usize::MAX, "json").into_iter().find(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("local_"))
-    })
+    walkdir::WalkDir::new(dir)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy();
+            name.starts_with("local_") && name.ends_with(".json")
+        })
+        .filter_map(|e| {
+            let m = e.metadata().ok()?.modified().ok()?;
+            Some((m, e.into_path()))
+        })
+        .max_by_key(|(m, _)| *m)
+        .map(|(_, p)| p)
 }
 
 fn find_desktop_in_base(base: &Path) -> Option<(PathBuf, Option<PathBuf>, Value)> {
@@ -474,10 +486,6 @@ pub(super) fn import(
             continue;
         }
         if kind == "tool" {
-            if tools::is_tool_result_entry(e) {
-                i += 1;
-                continue;
-            }
             let inv = tools::consume_tool_pair(&entries, &times, &mut i);
             let call_ts = iso(inv.ts_call);
             let res_ts = iso(inv.ts_result.max(inv.ts_call));
